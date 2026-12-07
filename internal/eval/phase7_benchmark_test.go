@@ -3,10 +3,12 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -250,5 +252,310 @@ func TestPhase7LiveBenchmarkSuiteBudgetCeilingAndPairedDelta(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("expected exactly 1 outbound provider call before suite ceiling halted slice 2, got %d", calls.Load())
+	}
+}
+
+func TestPhase7LiveBenchmarkFailsClosedWhenAllModelCallsFail(t *testing.T) {
+	tmpRoot := t.TempDir()
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+	for _, id := range []string{"p1_fail", "p2_fail"} {
+		pDir := filepath.Join(indDir, id, "pkg")
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", id, err)
+		}
+		if err := os.WriteFile(filepath.Join(indDir, id, "go.mod"), []byte("module example.com/"+id+"\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\nfunc Run(x int) error { return nil }\n"), 0o600); err != nil {
+			t.Fatalf("write svc.go: %v", err)
+		}
+		m := IndependentProjectManifest{
+			ProjectID:   id,
+			Language:    "go",
+			Description: "Failing provider test slice " + id,
+		}
+		b, _ := json.MarshalIndent(m, "", "  ")
+		if err := os.WriteFile(filepath.Join(orcDir, id+".json"), b, 0o600); err != nil {
+			t.Fatalf("write oracle %s: %v", id, err)
+		}
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, `{"error":{"message":"simulated upstream 500 failure"}}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mock": {
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: srv.URL,
+			APIKey:  "sk-mock-failing-provider",
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:    "mock-failing",
+			Family:   "openai",
+			Provider: "mock",
+			Model:    "gpt-mock",
+			Pricing: &types.ModelPricing{
+				InputPer1M:      0.5,
+				OutputPer1M:     0.5,
+				FixedPerCallUSD: 0.01,
+			},
+		},
+	}
+
+	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 5.0)
+	if err == nil {
+		t.Fatalf("expected non-nil error when every live model attempt fails with HTTP 500, got nil (report=%+v)", rep)
+	}
+	if rep != nil {
+		t.Fatalf("expected nil report on fail-closed all-failed live benchmark, got %+v", rep)
+	}
+	if calls.Load() < 1 {
+		t.Fatalf("expected at least 1 outbound provider attempt before failing closed, got %d", calls.Load())
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "zero projects completed model reasoning") {
+		t.Fatalf("expected fail-closed error context, got: %v", err)
+	}
+}
+
+func TestPhase7LiveBenchmarkPairedPerspectiveParity(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	srcFixture := filepath.Join(repoRoot, "testdata", "benchmarks_independent", "01_go_invoice_service")
+	srcOracle := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles", "01_go_invoice_service.json")
+	oracleBytes, err := os.ReadFile(srcOracle)
+	if err != nil {
+		t.Fatalf("read oracle 01: %v", err)
+	}
+
+	tmpRoot := t.TempDir()
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	if err := copyDirRecursive(srcFixture, filepath.Join(indDir, "01_go_invoice_service")); err != nil {
+		t.Fatalf("copy fixture 01: %v", err)
+	}
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orcDir, "01_go_invoice_service.json"), oracleBytes, 0o600); err != nil {
+		t.Fatalf("write oracle 01: %v", err)
+	}
+
+	// Mock model returning valid schema with ZERO extra discoveries so paired arms MUST match identically
+	// across ALL perspectives — including "architecture" which FEATURE_IMPLEMENTATION would otherwise omit.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		payload := map[string]any{
+			"opportunities":   []any{},
+			"evolution_risks": []any{},
+		}
+		contentBytes, _ := json.Marshal(payload)
+		resp := map[string]any{
+			"id": "chatcmpl-parity",
+			"choices": []map[string]any{
+				{
+					"index": 0,
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": string(contentBytes),
+					},
+					"finish_reason": "stop",
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     800,
+				"completion_tokens": 20,
+				"total_tokens":      820,
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mock": {
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: srv.URL,
+			APIKey:  "sk-mock-parity",
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:    "mock-parity",
+			Family:   "openai",
+			Provider: "mock",
+			Model:    "gpt-mock",
+			Pricing: &types.ModelPricing{
+				InputPer1M:      0.5,
+				OutputPer1M:     0.5,
+				FixedPerCallUSD: 0.01,
+			},
+		},
+	}
+
+	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 1.0)
+	if err != nil {
+		t.Fatalf("RunLiveIndependentIntelligenceBenchmark: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 provider call, got %d", calls.Load())
+	}
+	ma := rep.ModelAssisted
+	if ma == nil || !ma.Executed || ma.StopReason != "completed" {
+		t.Fatalf("expected completed ModelAssisted run, got %+v", ma)
+	}
+	if len(ma.PairedProjectIDs) != 1 || ma.PairedProjectIDs[0] != "01_go_invoice_service" {
+		t.Fatalf("expected 01_go_invoice_service paired, got %v", ma.PairedProjectIDs)
+	}
+	if ma.StaticPaired == nil || ma.ModelPaired == nil || ma.DeltaSummary == nil {
+		t.Fatalf("expected non-nil StaticPaired, ModelPaired, and DeltaSummary, got %+v", ma)
+	}
+	if ma.StaticPaired.ArchitectureInsightQuality <= 0 {
+		t.Fatalf("expected StaticPaired.ArchitectureInsightQuality > 0 on 01_go_invoice_service, got %.3f", ma.StaticPaired.ArchitectureInsightQuality)
+	}
+	if math.Abs(ma.ModelPaired.ArchitectureInsightQuality-ma.StaticPaired.ArchitectureInsightQuality) > 1e-9 {
+		t.Fatalf("expected identical ArchitectureInsightQuality across paired arms (architecture perspective must not be narrowed away): static=%.4f model=%.4f",
+			ma.StaticPaired.ArchitectureInsightQuality, ma.ModelPaired.ArchitectureInsightQuality)
+	}
+	if math.Abs(ma.DeltaSummary.ArchitectureInsightQualityDelta) > 1e-9 {
+		t.Fatalf("expected ArchitectureInsightQualityDelta == 0 when model emits zero extra discoveries, got %.6f", ma.DeltaSummary.ArchitectureInsightQualityDelta)
+	}
+	if len(rep.Projects) != 1 || len(ma.Projects) != 1 {
+		t.Fatalf("expected 1 static and 1 live project result, got static=%d live=%d", len(rep.Projects), len(ma.Projects))
+	}
+	if ma.Projects[0].ArchitectureInsightsMatched != rep.Projects[0].ArchitectureInsightsMatched {
+		t.Fatalf("expected identical ArchitectureInsightsMatched across arms: static=%d model=%d",
+			rep.Projects[0].ArchitectureInsightsMatched, ma.Projects[0].ArchitectureInsightsMatched)
+	}
+}
+
+func TestPhase7LiveBenchmarkProviderBillingBoundViolation(t *testing.T) {
+	tmpRoot := t.TempDir()
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+	for _, id := range []string{"p1_bound", "p2_should_not_send"} {
+		pDir := filepath.Join(indDir, id, "pkg")
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", id, err)
+		}
+		if err := os.WriteFile(filepath.Join(indDir, id, "go.mod"), []byte("module example.com/"+id+"\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\nfunc Run(x int) error { return nil }\n"), 0o600); err != nil {
+			t.Fatalf("write svc.go: %v", err)
+		}
+		m := IndependentProjectManifest{
+			ProjectID:   id,
+			Language:    "go",
+			Description: "Billing bound violation test slice " + id,
+		}
+		b, _ := json.MarshalIndent(m, "", "  ")
+		if err := os.WriteFile(filepath.Join(orcDir, id+".json"), b, 0o600); err != nil {
+			t.Fatalf("write oracle %s: %v", id, err)
+		}
+	}
+
+	// Return usage far exceeding the pre-call reserved upper bound:
+	// 2,000,000 prompt tokens @ $1/1M ($2.00) + 1,000,000 completion tokens @ $1/1M ($1.00) + $0.01 fixed = $3.01.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		payload := map[string]any{
+			"opportunities":   []any{},
+			"evolution_risks": []any{},
+		}
+		contentBytes, _ := json.Marshal(payload)
+		resp := map[string]any{
+			"id": "chatcmpl-bound-viol",
+			"choices": []map[string]any{
+				{
+					"index": 0,
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": string(contentBytes),
+					},
+					"finish_reason": "stop",
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     2000000,
+				"completion_tokens": 1000000,
+				"total_tokens":      3000000,
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mock": {
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: srv.URL,
+			APIKey:  "sk-mock-bound-viol",
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:    "mock-bound-viol",
+			Family:   "openai",
+			Provider: "mock",
+			Model:    "gpt-mock",
+			Pricing: &types.ModelPricing{
+				InputPer1M:      1.0,
+				OutputPer1M:     1.0,
+				FixedPerCallUSD: 0.01,
+			},
+		},
+	}
+
+	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 0.50)
+	if err != nil {
+		t.Fatalf("expected structured provider_billing_bound_violated report without error, got err=%v", err)
+	}
+	ma := rep.ModelAssisted
+	if ma == nil || !ma.Executed {
+		t.Fatalf("expected ModelAssisted Executed=true, got %+v", ma)
+	}
+	if !ma.BoundViolated {
+		t.Fatalf("expected BoundViolated=true, got %+v", ma)
+	}
+	if strings.TrimSpace(ma.BoundViolationReason) == "" {
+		t.Fatalf("expected non-empty BoundViolationReason, got %+v", ma)
+	}
+	if ma.StopReason != "provider_billing_bound_violated" {
+		t.Fatalf("expected StopReason=provider_billing_bound_violated, got %q", ma.StopReason)
+	}
+	const wantActualUSD = 3.01
+	if math.Abs(ma.TotalCostUSD-wantActualUSD) > 1e-6 {
+		t.Fatalf("expected actual settled TotalCostUSD=%.6f, got %.6f (uncertain=%.6f)", wantActualUSD, ma.TotalCostUSD, ma.UncertainCostUSD)
+	}
+	if ma.UncertainCostUSD != 0 {
+		t.Fatalf("expected UncertainCostUSD=0 after settled bound violation, got %.6f", ma.UncertainCostUSD)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 provider call (halting all subsequent projects after bound violation), got %d", calls.Load())
+	}
+	if len(ma.SkippedProjectIDs) != 2 {
+		t.Fatalf("expected both projects marked skipped after bound violation on slice 1, got skipped=%v paired=%v", ma.SkippedProjectIDs, ma.PairedProjectIDs)
 	}
 }

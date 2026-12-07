@@ -28,6 +28,18 @@ const EvaluationModeIndependentRealWorld = "independent_realworld_intelligence_b
 
 const independentProjectMaxOpportunities = 35
 
+// independentDiscoveryPerspectives returns the canonical full discovery perspective set
+// used identically by both the static and live model-assisted benchmark arms so task-type
+// adaptive perspective narrowing cannot skew paired comparisons.
+func independentDiscoveryPerspectives() ([]types.DiscoveryPerspective, []string) {
+	persps := types.AllDiscoveryPerspectives()
+	names := make([]string, len(persps))
+	for i, p := range persps {
+		names[i] = string(p)
+	}
+	return persps, names
+}
+
 var errUnsafeBenchmarkPath = errors.New("unsafe benchmark path")
 
 // RunIndependentIntelligenceBenchmark executes CrossVerify's real static intelligence pipeline
@@ -257,7 +269,7 @@ func looksLikeIndependentOracleJSON(raw []byte) bool {
 }
 
 func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) (IndependentProjectResult, error) {
-	start := time.Now()
+	setupStart := time.Now()
 	projName := filepath.Base(projDir)
 	if err := verifyNoOracleLeakage(projDir, oracleDir, projName); err != nil {
 		return IndependentProjectResult{}, err
@@ -279,7 +291,10 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		return IndependentProjectResult{}, err
 	}
 	defer os.RemoveAll(wsDir)
+	setupElapsed := time.Since(setupStart)
 
+	allPerspectives, _ := independentDiscoveryPerspectives()
+	analysisStart := time.Now()
 	sb, err := sandbox.New(wsDir, nil, nil)
 	if err != nil {
 		return IndependentProjectResult{}, fmt.Errorf("sandbox.New: %w", err)
@@ -298,6 +313,7 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		return IndependentProjectResult{}, fmt.Errorf("BuildUnderstanding: %w", err)
 	}
 	discRes, err := intel.RunDiscovery(sb, graph, intel.DiscoverOptions{
+		Perspectives:          allPerspectives,
 		MaxOpportunities:      independentProjectMaxOpportunities,
 		IncludeEvolutionRisks: true,
 	})
@@ -405,8 +421,11 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		discRes.Opportunities, sb, wsDir, controlSet, manifest.Targets, manifest.RecommendationOracle,
 	)
 	res.ArchitectureInsightPrecision = safePrecisionRatio(res.ArchitectureInsightsValid, res.ArchitectureInsightsEmitted)
+	res.LatencyMs = time.Since(analysisStart).Milliseconds()
 
 	// 5. Evaluate Regression Detection via live workspace mutation + incremental sync + impact + discovery delta.
+	// Timed separately from paired analysis + scoring latency.
+	probeStart := time.Now()
 	baselineIDs := map[string]bool{}
 	for _, o := range discRes.Opportunities {
 		baselineIDs[o.ID] = true
@@ -424,7 +443,7 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		}
 	}
 
-	res.LatencyMs = time.Since(start).Milliseconds()
+	res.SetupAndProbeLatencyMs = (setupElapsed + time.Since(probeStart)).Milliseconds()
 	res.CostUSD = 0.0
 	return res, nil
 }
@@ -709,6 +728,7 @@ func evaluateSingleLiveGoSlice(ctx context.Context, liveRepoDir, goModPath, orac
 }
 
 func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir string, manifest IndependentProjectManifest) (IndependentProjectResult, error) {
+	setupStart := time.Now()
 	if err := verifyNoOracleLeakage(tmpDir, oracleDir, manifest.ProjectID); err != nil {
 		return IndependentProjectResult{}, err
 	}
@@ -733,8 +753,10 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 	if lang == "" {
 		lang = "go"
 	}
+	setupElapsed := time.Since(setupStart)
 
-	start := time.Now()
+	allPerspectives, _ := independentDiscoveryPerspectives()
+	analysisStart := time.Now()
 	sb, err := sandbox.New(tmpDir, nil, nil)
 	if err != nil {
 		return IndependentProjectResult{}, err
@@ -752,6 +774,7 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 		return IndependentProjectResult{}, err
 	}
 	discRes, err := intel.RunDiscovery(sb, graph, intel.DiscoverOptions{
+		Perspectives:          allPerspectives,
 		MaxOpportunities:      25,
 		IncludeEvolutionRisks: true,
 	})
@@ -839,8 +862,11 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 		discRes.Opportunities, sb, tmpDir, controlSet, manifest.Targets, manifest.RecommendationOracle,
 	)
 	res.ArchitectureInsightPrecision = safePrecisionRatio(res.ArchitectureInsightsValid, res.ArchitectureInsightsEmitted)
+	res.LatencyMs = time.Since(analysisStart).Milliseconds()
 
 	// Live regression probe on control file copy: inject an unimplemented panic stub.
+	// Timed separately from paired analysis + scoring latency.
+	probeStart := time.Now()
 	origPath, origRelSlash, rerr := resolveContainedRegularFile(tmpDir, regressionTargetFile, "live regression target")
 	if rerr != nil {
 		return IndependentProjectResult{}, fmt.Errorf("live regression target %s: %w", regressionTargetFile, rerr)
@@ -863,7 +889,7 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 		WorkspacePath: tmpDir,
 		VerifyContent: true,
 	}); serr == nil {
-		if d2, derr := intel.RunDiscovery(sb, g2, intel.DiscoverOptions{MaxOpportunities: 30}); derr == nil {
+		if d2, derr := intel.RunDiscovery(sb, g2, intel.DiscoverOptions{Perspectives: allPerspectives, MaxOpportunities: 30}); derr == nil {
 			for _, o := range d2.Opportunities {
 				if !baselineIDs[o.ID] {
 					blob := strings.ToLower(o.Title + " " + o.WhatIsMissing + " " + strings.Join(o.EvidenceRefs, " "))
@@ -876,7 +902,7 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 		}
 	}
 
-	res.LatencyMs = time.Since(start).Milliseconds()
+	res.SetupAndProbeLatencyMs = (setupElapsed + time.Since(probeStart)).Milliseconds()
 	res.CostUSD = 0.0
 	return res, nil
 }
@@ -918,7 +944,9 @@ func runRegressionDetectionProbe(
 	if err != nil {
 		return false, err
 	}
+	allPerspectives, _ := independentDiscoveryPerspectives()
 	d2, err := intel.RunDiscovery(sb, g2, intel.DiscoverOptions{
+		Perspectives:          allPerspectives,
 		MaxOpportunities:      independentProjectMaxOpportunities,
 		IncludeEvolutionRisks: true,
 	})

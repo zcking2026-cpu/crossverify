@@ -477,14 +477,42 @@ func TestIndependentPropagatesLiveGoError(t *testing.T) {
 	}
 	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
 
-	// 1. A directory that is NOT a Go module (no go.mod) is cleanly skipped (5 fixture projects, no error).
+	// 1. A directory that is NOT a Go module (no go.mod) is cleanly skipped (8 fixture projects:
+	// 5 curated synthetic + 3 pinned external MIT/BSD OSS slices, no error, and neither internal Go slice).
 	emptyLive := t.TempDir()
 	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, emptyLive)
 	if err != nil {
 		t.Fatalf("expected non-Go liveRepoDir to skip cleanly, got err=%v", err)
 	}
-	if len(report.Projects) != 5 {
-		t.Fatalf("expected 5 fixture projects when liveRepoDir is not a Go repo, got %d", len(report.Projects))
+	wantFixtureIDs := []string{
+		"01_go_invoice_service",
+		"02_ts_taskflow_api",
+		"03_py_pipeline_worker",
+		"04_go_multi_module_order_platform",
+		"05_polyglot_workspace_analytics",
+		"08_ext_go_chi",
+		"09_ext_ts_hono",
+		"10_ext_py_starlette",
+	}
+	if len(report.Projects) != len(wantFixtureIDs) {
+		t.Fatalf("expected %d fixture projects (5 synthetic + 3 pinned external OSS slices) when liveRepoDir is not a Go repo, got %d", len(wantFixtureIDs), len(report.Projects))
+	}
+	gotIDs := make(map[string]bool, len(report.Projects))
+	for _, p := range report.Projects {
+		gotIDs[p.ProjectID] = true
+	}
+	for _, wantID := range wantFixtureIDs {
+		if !gotIDs[wantID] {
+			t.Fatalf("expected fixture project %q when liveRepoDir is not a Go repo, got %v", wantID, gotIDs)
+		}
+	}
+	for _, liveID := range []string{
+		"06_live_crossverify_core_packages",
+		"07_live_crossverify_intel_collab_packages",
+	} {
+		if gotIDs[liveID] {
+			t.Fatalf("expected internal Go live slice %q to be absent when liveRepoDir is not a Go repo, got %v", liveID, gotIDs)
+		}
 	}
 
 	// 2. A live Go repo dir where a required package path is corrupted (regular file instead of directory)

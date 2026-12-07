@@ -90,6 +90,9 @@ func indexExistingGraph(g *types.ProjectKnowledgeGraph) existingFileIndex {
 	}
 	for _, e := range g.Edges {
 		cp := types.CloneKnowledgeEdge(e)
+		if isSemanticLinkerEdge(cp) {
+			continue
+		}
 		if cp.Tombstoned || cp.Kind == types.EdgeTombstoned {
 			idx.tombstoned = append(idx.tombstoned, cp)
 			continue
@@ -106,6 +109,47 @@ func indexExistingGraph(g *types.ProjectKnowledgeGraph) existingFileIndex {
 		}
 	}
 	return idx
+}
+
+// isSemanticLinkerEdge reports whether e was materialized by the workspace-wide
+// LinkWorkspaceSemantics pass (either explicitly stamped with semantic_linker="true"
+// or matching pre-marker v2 linker-exclusive edge signatures) so incremental sync
+// never preserves stale cross-file semantic edges from unchanged source files.
+func isSemanticLinkerEdge(e types.KnowledgeEdge) bool {
+	if e.Metadata != nil && e.Metadata["semantic_linker"] == "true" {
+		return true
+	}
+	kind := e.Kind
+	if (e.Tombstoned || kind == types.EdgeTombstoned) && e.Metadata != nil {
+		if orig := types.GraphEdgeKind(strings.TrimSpace(e.Metadata["original_kind"])); orig != "" {
+			kind = orig
+		}
+	}
+	switch kind {
+	case types.EdgeImplements:
+		// File-local extract*.go never emit EdgeImplements; feature synthesis uses
+		// origin="feature_synthesis" on module -> feature edges.
+		return e.Metadata == nil || e.Metadata["origin"] != "feature_synthesis"
+	case types.EdgeCalls:
+		if e.Metadata == nil {
+			return false
+		}
+		if strings.TrimSpace(e.Metadata["call_kind"]) != "" {
+			return true
+		}
+		if e.Metadata["relation"] == "api_handler" && e.Metadata["extractor"] != ExtractorPythonParser {
+			return true
+		}
+		return false
+	case types.EdgeAffects:
+		return e.Metadata != nil && strings.TrimSpace(e.Metadata["state_field"]) != ""
+	case types.EdgeTests:
+		return e.Metadata != nil && e.Metadata["target_kind"] == "symbol"
+	case types.EdgeDependsOn:
+		return e.Metadata != nil && e.Metadata["cross_language_service"] == "true"
+	default:
+		return false
+	}
 }
 
 func isSharedNodeKind(kind types.GraphNodeKind) bool {
@@ -155,6 +199,38 @@ func manifestsEqual(a, b map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// ComputeLiveResolutionManifestDigests walks workspace resolution manifests using the exact
+// same scope and walker rules as SyncGraph and returns their live SHA-256 digests keyed by
+// normalized relative path.
+func ComputeLiveResolutionManifestDigests(sb *sandbox.Sandbox, maxFiles int) (map[string]string, error) {
+	if sb == nil {
+		return nil, errors.New("sandbox is nil")
+	}
+	if maxFiles <= 0 {
+		maxFiles = defaultGraphMaxFiles
+	}
+	entries, _, err := sb.WalkWorkspaceFiles(maxFiles)
+	if err != nil {
+		return nil, fmt.Errorf("walk workspace files: %w", err)
+	}
+	wsCtx := collectWorkspaceResolutionContext(sb, entries)
+	if len(wsCtx.ManifestDigests) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(wsCtx.ManifestDigests))
+	for k, v := range wsCtx.ManifestDigests {
+		out[k] = v
+	}
+	return out, nil
+}
+
+// ResolutionManifestDigestsEqual reports whether stored and live resolution manifest
+// digest maps match exactly (detecting additions, removals, and modified digests, while
+// treating nil and empty maps as equal).
+func ResolutionManifestDigestsEqual(stored, live map[string]string) bool {
+	return manifestsEqual(stored, live)
 }
 
 func appendUniqueWarning(warnings []string, msg string) []string {

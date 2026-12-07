@@ -132,7 +132,12 @@ func EvaluateDecisionFreshnessAgainstSandbox(
 	}
 
 	// 4. Suppression gate: require verified non-stale freshness (live-code authoritative).
-	if !st.Stale && (st.SnapshotComparison == "fresh" || st.ContractComparison == "unchanged") {
+	// git_head_sha is strictly commit_provenance_only and NEVER verifies live worktree freshness,
+	// even if a ContractBaseline is unchanged.
+	if !st.Stale &&
+		snapFormat != "git_head_sha" &&
+		st.SnapshotComparison != "commit_provenance_only" &&
+		(st.SnapshotComparison == "fresh" || st.ContractComparison == "unchanged") {
 		st.FreshnessVerified = true
 	}
 	return st
@@ -204,7 +209,7 @@ func ComputeKnowledgeQualityReport(
 			if ref.SupersededBy != "" {
 				rep.SupersededDecisionCount++
 			}
-			if !ref.Stale && ref.SnapshotComparison != "fresh" && ref.ContractComparison != "unchanged" {
+			if !ref.Stale && (ref.SnapshotComparison == "commit_provenance_only" || (ref.SnapshotComparison != "fresh" && ref.ContractComparison != "unchanged")) {
 				rep.UnknownFreshnessDecisionCount++
 			}
 			if ref.ContractChanged {
@@ -236,11 +241,38 @@ func ComputeKnowledgeQualityReport(
 	return rep
 }
 
-func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, title, text string, refs []string) (bool, string) {
-	if len(entry.SafePaths) == 0 && len(entry.RejectedAlternatives) == 0 {
+func normalizeRejectionMatchText(s string) string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(s)))
+	if len(fields) == 0 {
+		return ""
+	}
+	joined := strings.TrimRight(strings.Join(fields, " "), ".:;")
+	return strings.TrimSpace(joined)
+}
+
+// RecommendationRejectionKey returns a deterministic solution-bound rejection key
+// binding opportunity ID, normalized title, and normalized recommended solution so an
+// unchanged title or category ID never suppresses a changed recommendation.
+func RecommendationRejectionKey(opp types.DiscoveryOpportunity) string {
+	return recommendationRejectionKey(opp.ID, opp.Title, opp.RecommendedSolution)
+}
+
+func recommendationRejectionKey(candID, title, recommendedSolution string) string {
+	id := strings.TrimSpace(candID)
+	normTitle := normalizeRejectionMatchText(title)
+	normSol := normalizeRejectionMatchText(recommendedSolution)
+	if normSol == "" {
+		return id
+	}
+	digest := types.SHA256Hex([]byte(normTitle + "\x00" + normSol))[:12]
+	return fmt.Sprintf("%s@sol:%s", id, digest)
+}
+
+func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, candID, title, recommendedSolution string, refs []string) (bool, string) {
+	if len(entry.RejectedAlternatives) == 0 {
 		return false, ""
 	}
-	// Check path overlap when both carry workspace paths.
+	// Check path overlap when entry carries workspace paths.
 	pathMatch := len(entry.SafePaths) == 0
 	if !pathMatch && len(refs) > 0 {
 		refSet := map[string]bool{}
@@ -261,38 +293,46 @@ func rejectionEntryMatchesCandidate(entry types.RejectionMemoryEntry, title, tex
 		return false, ""
 	}
 
-	candTokenList := discExtractTokens(title + " " + text)
-	candTokens := make(map[string]bool, len(candTokenList))
-	for _, tok := range candTokenList {
-		candTokens[tok] = true
-	}
-	if len(entry.RejectedAlternatives) == 0 {
-		// Whole-decision REJECT on exact same path with significant overlap.
-		if strings.EqualFold(entry.Outcome, string(types.DecisionReject)) && len(entry.SafePaths) > 0 && len(refs) > 0 {
-			return true, ""
+	trimmedCandID := strings.TrimSpace(candID)
+	normTitle := normalizeRejectionMatchText(title)
+	normSolution := normalizeRejectionMatchText(recommendedSolution)
+	expectedSolutionBoundKey := ""
+	normCombined := ""
+	if normSolution != "" {
+		expectedSolutionBoundKey = recommendationRejectionKey(trimmedCandID, title, recommendedSolution)
+		if normTitle != "" {
+			normCombined = normalizeRejectionMatchText(title + ": " + recommendedSolution)
 		}
-		return false, ""
 	}
 	for _, alt := range entry.RejectedAlternatives {
-		altTokenList := discExtractTokens(alt)
-		altTokens := make(map[string]bool, len(altTokenList))
-		for _, tok := range altTokenList {
-			altTokens[tok] = true
-		}
-		if len(altTokens) == 0 {
+		trimmedAlt := strings.TrimSpace(alt)
+		if trimmedAlt == "" {
 			continue
 		}
-		overlap := 0
-		for tok := range altTokens {
-			if candTokens[tok] {
-				overlap++
+		normAlt := normalizeRejectionMatchText(trimmedAlt)
+		if normSolution != "" {
+			// When a recommended solution is present, NEVER match on bare title or bare candID alone.
+			if expectedSolutionBoundKey != "" && strings.EqualFold(trimmedAlt, expectedSolutionBoundKey) {
+				return true, alt
 			}
+			if normAlt == "" {
+				continue
+			}
+			if normAlt == normSolution {
+				return true, alt
+			}
+			if normCombined != "" && normAlt == normCombined {
+				return true, alt
+			}
+			continue
 		}
-		needed := 2
-		if len(altTokens) == 1 {
-			needed = 1
+		if trimmedCandID != "" && strings.EqualFold(trimmedAlt, trimmedCandID) {
+			return true, alt
 		}
-		if overlap >= needed {
+		if normAlt == "" {
+			continue
+		}
+		if normTitle != "" && normAlt == normTitle {
 			return true, alt
 		}
 	}
@@ -313,11 +353,12 @@ func ApplyRejectionFeedback(
 	var suppressed []types.SuppressedRecommendation
 	for _, opp := range opps {
 		suppressedHere := false
+		reconsiderationReason := ""
 		for _, mem := range memory {
 			if mem.SupersededBy != "" {
 				continue
 			}
-			matched, alt := rejectionEntryMatchesCandidate(mem, opp.Title, opp.WhatIsMissing+" "+opp.RecommendedSolution, opp.EvidenceRefs)
+			matched, alt := rejectionEntryMatchesCandidate(mem, opp.ID, opp.Title, opp.RecommendedSolution, opp.EvidenceRefs)
 			if !matched {
 				continue
 			}
@@ -332,18 +373,23 @@ func ApplyRejectionFeedback(
 				suppressedHere = true
 				break
 			}
-			// Governed evidence or contract drifted (or freshness cannot confirm unchanged state) -> justify reconsideration!
-			opp.ReconsiderationJustified = true
-			if mem.ContractChanged {
-				opp.ReconsiderationReason = fmt.Sprintf("previous rejection %s is stale: contract/evidence changed", mem.DecisionID)
-			} else if mem.Stale {
-				opp.ReconsiderationReason = fmt.Sprintf("previous rejection %s is stale (%s)", mem.DecisionID, mem.StaleReason)
-			} else {
-				opp.ReconsiderationReason = fmt.Sprintf("previous rejection %s lacks verified live baseline; reconsideration allowed", mem.DecisionID)
+			// Record the first stale/unverified reconsideration reason without breaking so a later
+			// eligible fresh rejection still suppresses this candidate (F-008).
+			if reconsiderationReason == "" {
+				if mem.ContractChanged {
+					reconsiderationReason = fmt.Sprintf("previous rejection %s is stale: contract/evidence changed", mem.DecisionID)
+				} else if mem.Stale {
+					reconsiderationReason = fmt.Sprintf("previous rejection %s is stale (%s)", mem.DecisionID, mem.StaleReason)
+				} else {
+					reconsiderationReason = fmt.Sprintf("previous rejection %s lacks verified live baseline; reconsideration allowed", mem.DecisionID)
+				}
 			}
-			break
 		}
 		if !suppressedHere {
+			if reconsiderationReason != "" {
+				opp.ReconsiderationJustified = true
+				opp.ReconsiderationReason = reconsiderationReason
+			}
 			kept = append(kept, opp)
 		}
 	}

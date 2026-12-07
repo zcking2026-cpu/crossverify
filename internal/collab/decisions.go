@@ -127,19 +127,9 @@ func BuildDecisionRecord(in DecisionInput, existing []types.DecisionRecord) (typ
 		baselineCopy = make([]types.DecisionContractSignature, len(in.ContractBaseline))
 		copy(baselineCopy, in.ContractBaseline)
 	}
-	var dispCopy map[string]string
-	if len(in.ProposalDispositions) > 0 {
-		dispCopy = make(map[string]string, len(in.ProposalDispositions))
-		for k, v := range in.ProposalDispositions {
-			tk := strings.TrimSpace(k)
-			tv := strings.ToUpper(strings.TrimSpace(v))
-			if tk != "" && tv != "" {
-				dispCopy[tk] = tv
-			}
-		}
-		if len(dispCopy) == 0 {
-			dispCopy = nil
-		}
+	dispCopy, derr := types.NormalizeProposalDispositions(in.ProposalDispositions)
+	if derr != nil {
+		return types.DecisionRecord{}, derr
 	}
 
 	rec := types.DecisionRecord{

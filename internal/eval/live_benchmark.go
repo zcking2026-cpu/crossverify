@@ -69,6 +69,7 @@ func RunLiveIndependentIntelligenceBenchmark(
 	if err != nil {
 		return nil, fmt.Errorf("init eval session store: %w", err)
 	}
+	knowledgeStore := session.NewKnowledgeStore(sessDir)
 	pb := prompts.NewBuilder("")
 	eng := engine.NewMultiProviderEngine(cfg, pb)
 	reg := engine.NewRegistry()
@@ -93,6 +94,7 @@ func RunLiveIndependentIntelligenceBenchmark(
 		staticByID[sp.ProjectID] = sp
 	}
 
+	_, allPerspectiveStrings := independentDiscoveryPerspectives()
 	liveRep := &ModelAssistedBenchmarkReport{
 		Executed:     true,
 		BudgetCapUSD: budgetUSD,
@@ -102,6 +104,10 @@ func RunLiveIndependentIntelligenceBenchmark(
 	var modelPaired []IndependentProjectResult
 
 	budgetExhausted := false
+	boundViolated := false
+	succeededModelProjects := 0
+	var firstActionableErr error
+
 	for _, name := range projectNames {
 		projDir := filepath.Join(independentDir, name)
 		manifest, merr := loadIndependentManifest(name, oracleDir)
@@ -113,15 +119,25 @@ func RunLiveIndependentIntelligenceBenchmark(
 			continue
 		}
 
-		snap := suiteLedger.Snapshot()
-		remaining := budgetUSD - (snap.SpentUSD + snap.ReservedUSD + snap.UncertainUSD)
-		if snap.BoundViolated || remaining <= 0 {
+		totals := suiteLedger.Totals()
+		remaining := budgetUSD - (totals.SpentUSD + totals.ReservedUSD + totals.UncertainUSD)
+		if totals.BoundViolated {
+			budgetExhausted = true
+			boundViolated = true
+			liveRep.BoundViolated = true
+			liveRep.BoundViolationReason = totals.BoundViolationReason
+			liveRep.StopReason = "provider_billing_bound_violated"
+			liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
+			continue
+		}
+		if remaining <= 0 {
 			budgetExhausted = true
 			liveRep.StopReason = "suite_budget_exhausted"
 			liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
 			continue
 		}
 
+		setupStart := time.Now()
 		if err := verifyNoOracleLeakage(projDir, oracleDir, name, manifest.ProjectID); err != nil {
 			return nil, err
 		}
@@ -129,27 +145,47 @@ func RunLiveIndependentIntelligenceBenchmark(
 		if cerr != nil {
 			return nil, cerr
 		}
+		setupElapsed := time.Since(setupStart)
 
-		start := time.Now()
-		prevSpent := suiteLedger.Snapshot().SpentUSD
+		analysisStart := time.Now()
+		prevSpent := suiteLedger.Totals().SpentUSD
+		includeEvo := true
 		discResp, derr := svc.ProjectWithHost(liveCtx, transport.ProjectRequest{
-			Action:           transport.ProjectActionDiscover,
-			WorkspacePath:    wsDir,
-			UseModel:         true,
-			TaskType:         types.TaskFeatureImplementation,
-			Objective:        "Evaluate project gaps, requirement omissions, and architectural risks",
-			MaxOpportunities: independentProjectMaxOpportunities,
-			CostBudgetUSD:    remaining,
+			Action:                transport.ProjectActionDiscover,
+			WorkspacePath:         wsDir,
+			UseModel:              true,
+			TaskType:              types.TaskFeatureImplementation,
+			Objective:             "Evaluate project gaps, requirement omissions, and architectural risks",
+			Perspectives:          allPerspectiveStrings,
+			IncludeEvolutionRisks: &includeEvo,
+			MaxOpportunities:      independentProjectMaxOpportunities,
+			CostBudgetUSD:         remaining,
 		}, "crossverify-eval", nil)
-		elapsedMs := time.Since(start).Milliseconds()
 
 		if derr != nil {
 			_ = os.RemoveAll(wsDir)
-			if errors.Is(derr, engine.ErrCostBudgetExceeded) || errors.Is(derr, engine.ErrProviderBillingBoundViolated) {
+			postTotals := suiteLedger.Totals()
+			if errors.Is(derr, engine.ErrProviderBillingBoundViolated) || postTotals.BoundViolated {
+				budgetExhausted = true
+				boundViolated = true
+				liveRep.BoundViolated = true
+				if strings.TrimSpace(postTotals.BoundViolationReason) != "" {
+					liveRep.BoundViolationReason = postTotals.BoundViolationReason
+				} else if strings.TrimSpace(liveRep.BoundViolationReason) == "" {
+					liveRep.BoundViolationReason = derr.Error()
+				}
+				liveRep.StopReason = "provider_billing_bound_violated"
+				liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
+				continue
+			}
+			if errors.Is(derr, engine.ErrCostBudgetExceeded) || errors.Is(derr, engine.ErrBudgetCeilingActivated) {
 				budgetExhausted = true
 				liveRep.StopReason = "suite_budget_exhausted"
 				liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
 				continue
+			}
+			if firstActionableErr == nil {
+				firstActionableErr = fmt.Errorf("project %s: %w", manifest.ProjectID, derr)
 			}
 			liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
 			continue
@@ -160,14 +196,23 @@ func RunLiveIndependentIntelligenceBenchmark(
 			_ = os.RemoveAll(wsDir)
 			return nil, sberr
 		}
-		graph, gerr := intel.SyncGraph(ctx, sb, nil, intel.SyncOptions{
-			WorkspaceHash: "live-ind-" + manifest.ProjectID,
-			WorkspacePath: wsDir,
-			VerifyContent: true,
-		})
-		if gerr != nil {
-			_ = os.RemoveAll(wsDir)
-			return nil, gerr
+		var graph *types.ProjectKnowledgeGraph
+		if wsHash := strings.TrimSpace(discResp.WorkspaceHash); wsHash != "" {
+			if rec, lerr := knowledgeStore.Load(wsHash); lerr == nil && rec != nil && rec.Graph != nil {
+				graph = rec.Graph
+			}
+		}
+		if graph == nil {
+			var gerr error
+			graph, gerr = intel.SyncGraph(ctx, sb, nil, intel.SyncOptions{
+				WorkspaceHash: "live-ind-" + manifest.ProjectID,
+				WorkspacePath: wsDir,
+				VerifyContent: true,
+			})
+			if gerr != nil {
+				_ = os.RemoveAll(wsDir)
+				return nil, gerr
+			}
 		}
 		understanding, uerr := intel.BuildUnderstanding(sb, graph, nil, nil, 0)
 		if uerr != nil {
@@ -188,10 +233,19 @@ func RunLiveIndependentIntelligenceBenchmark(
 			EvolutionRisks: discResp.EvolutionRisks,
 		}
 		projRes := scoreLiveProjectAgainstManifest(manifest, sb, wsDir, graph, understanding, dRes, impactReport)
-		projRes.LatencyMs = elapsedMs
-		afterSpent := suiteLedger.Snapshot().SpentUSD
-		if afterSpent >= prevSpent {
-			projRes.CostUSD = afterSpent - prevSpent
+		projRes.LatencyMs = time.Since(analysisStart).Milliseconds()
+		projRes.SetupAndProbeLatencyMs = setupElapsed.Milliseconds()
+
+		afterTotals := suiteLedger.Totals()
+		if afterTotals.SpentUSD >= prevSpent {
+			projRes.CostUSD = afterTotals.SpentUSD - prevSpent
+		}
+		if afterTotals.BoundViolated {
+			budgetExhausted = true
+			boundViolated = true
+			liveRep.BoundViolated = true
+			liveRep.BoundViolationReason = afterTotals.BoundViolationReason
+			liveRep.StopReason = "provider_billing_bound_violated"
 		}
 		if discResp.ModelReasoning != nil {
 			projRes.ModelReasoningMode = discResp.ModelReasoning.Mode
@@ -199,6 +253,25 @@ func RunLiveIndependentIntelligenceBenchmark(
 			projRes.DegradedReason = discResp.ModelReasoning.DegradedReason
 			if discResp.ModelReasoning.Degraded {
 				liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
+				if firstActionableErr == nil {
+					reason := strings.TrimSpace(discResp.ModelReasoning.DegradedReason)
+					if reason == "" {
+						reason = "model reasoning degraded to static-only"
+					}
+					firstActionableErr = fmt.Errorf("project %s model reasoning degraded: %s", manifest.ProjectID, reason)
+				}
+			} else if len(discResp.ModelReasoning.IndependentAnalyses) > 0 {
+				succeededModelProjects++
+			} else {
+				liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
+				if firstActionableErr == nil {
+					firstActionableErr = fmt.Errorf("project %s produced no accepted model analyses (mode=%q)", manifest.ProjectID, discResp.ModelReasoning.Mode)
+				}
+			}
+		} else {
+			liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
+			if firstActionableErr == nil {
+				firstActionableErr = fmt.Errorf("project %s returned no model reasoning summary", manifest.ProjectID)
 			}
 		}
 		_ = os.RemoveAll(wsDir)
@@ -228,8 +301,26 @@ func RunLiveIndependentIntelligenceBenchmark(
 		}
 	}
 
-	finalSnap := suiteLedger.Snapshot()
-	liveRep.TotalCostUSD = finalSnap.SpentUSD
+	finalTotals := suiteLedger.Totals()
+	liveRep.TotalCostUSD = finalTotals.SpentUSD
+	liveRep.UncertainCostUSD = finalTotals.UncertainUSD
+	if finalTotals.BoundViolated || boundViolated {
+		budgetExhausted = true
+		boundViolated = true
+		liveRep.BoundViolated = true
+		if strings.TrimSpace(finalTotals.BoundViolationReason) != "" {
+			liveRep.BoundViolationReason = finalTotals.BoundViolationReason
+		}
+		liveRep.StopReason = "provider_billing_bound_violated"
+	}
+
+	if succeededModelProjects == 0 && (!budgetExhausted || (!boundViolated && firstActionableErr != nil)) {
+		if firstActionableErr != nil {
+			return nil, fmt.Errorf("live model-assisted benchmark failed: zero projects completed model reasoning: %w", firstActionableErr)
+		}
+		return nil, errors.New("live model-assisted benchmark failed: zero projects completed model reasoning")
+	}
+
 	for _, p := range liveRep.Projects {
 		liveRep.TotalLatencyMs += p.LatencyMs
 	}

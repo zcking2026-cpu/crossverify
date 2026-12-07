@@ -43,6 +43,7 @@ type ImpactOptions struct {
 type impactModuleTopology struct {
 	targetModules                map[string]bool
 	directImpactedModules        map[string]bool
+	directAuthModules            map[string]bool // directImpactedModules reached via >=1 authoritative edge
 	transitiveImpactedModules    map[string]bool
 	blastModules                 map[string]bool // target + direct + transitive importers
 	forwardDepModules            map[string]bool // internal modules imported by blastModules
@@ -508,6 +509,7 @@ func impactBuildTopology(
 	topo := impactModuleTopology{
 		targetModules:             make(map[string]bool),
 		directImpactedModules:     make(map[string]bool),
+		directAuthModules:         make(map[string]bool),
 		transitiveImpactedModules: make(map[string]bool),
 		blastModules:              make(map[string]bool),
 		forwardDepModules:         make(map[string]bool),
@@ -613,6 +615,9 @@ func impactBuildTopology(
 				}
 			}
 			nextDepth := cur.depth + 1
+			if nextDepth == 1 && !topo.targetModules[srcNode.Module] && IsAuthoritativeSemanticEdge(e) {
+				topo.directAuthModules[srcNode.Module] = true
+			}
 			if prev, seen := topo.importerDepth[srcNode.Module]; !seen || nextDepth < prev {
 				topo.importerDepth[srcNode.Module] = nextDepth
 				topo.blastModules[srcNode.Module] = true
@@ -673,13 +678,18 @@ func impactBuildTopology(
 					}
 				}
 				if srcNode.Module != "" && srcNode.Module != "." {
-					if _, modOK := safeNodes["module:"+srcNode.Module]; modOK && !topo.blastModules[srcNode.Module] {
-						topo.blastModules[srcNode.Module] = true
-						if !topo.targetModules[srcNode.Module] {
-							if cur.depth == 0 {
-								topo.directImpactedModules[srcNode.Module] = true
-							} else {
-								topo.transitiveImpactedModules[srcNode.Module] = true
+					if _, modOK := safeNodes["module:"+srcNode.Module]; modOK {
+						if cur.depth == 0 && !topo.targetModules[srcNode.Module] && IsAuthoritativeSemanticEdge(e) {
+							topo.directAuthModules[srcNode.Module] = true
+						}
+						if !topo.blastModules[srcNode.Module] {
+							topo.blastModules[srcNode.Module] = true
+							if !topo.targetModules[srcNode.Module] {
+								if cur.depth == 0 {
+									topo.directImpactedModules[srcNode.Module] = true
+								} else {
+									topo.transitiveImpactedModules[srcNode.Module] = true
+								}
 							}
 						}
 					}
@@ -1098,28 +1108,34 @@ func impactBuildPublicInterfaces(
 	}
 
 	// Positive facts (exported interfaces in target/direct files) get CONFIRMED ONLY when
-	// RevalidatePositivePaths passes on their SourcePaths, no matched node is Stale, AND ExtractorKind == "go_ast".
+	// RevalidatePositivePaths passes on their SourcePaths, no matched node is Stale,
+	// ExtractorKind == "go_ast", AND any non-target impacted module was reached via >=1
+	// authoritative semantic edge (INV-13).
 	tier := types.EpistemicInferred
 	stale := false
 	if len(matched) > 0 {
 		anyNodeStale := false
+		reachedOnlyNonAuth := false
 		for _, n := range matched {
 			if n.Stale {
 				anyNodeStale = true
-				break
+			}
+			inTarget := nodeMatchesTargetPaths(n, resolvedTargets) || topo.targetModules[n.Module]
+			if !inTarget && !topo.directAuthModules[n.Module] {
+				reachedOnlyNonAuth = true
 			}
 		}
 		srcPaths := impactSafePathSetFromNodes(sb, matched)
 		posOK, _ := RevalidatePositivePaths(sb, g, srcPaths)
-		if posOK && !anyNodeStale && impactAllGoAST(g, srcPaths) {
+		if posOK && !anyNodeStale && impactAllGoAST(g, srcPaths) && !reachedOnlyNonAuth {
 			tier = types.EpistemicConfirmed
 		} else {
 			stale = !posOK || anyNodeStale
 		}
 	} else {
-		if canConfirmExhaustive {
+		if canConfirmExhaustive && !topo.usedNonAuthoritativeBlast {
 			tier = types.EpistemicConfirmed
-		} else {
+		} else if !canConfirmExhaustive {
 			stale = true
 		}
 	}

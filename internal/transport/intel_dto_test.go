@@ -1,0 +1,298 @@
+package transport
+
+import (
+	"bytes"
+	"encoding/json"
+	"reflect"
+	"testing"
+)
+
+func TestProjectRequestUseModelMarshalRoundTrip(t *testing.T) {
+	t.Run("explicit_false_preserved_across_marshal_and_unmarshal", func(t *testing.T) {
+		input := []byte(`{"action":"discover","workspace_path":".","use_model":false}`)
+		var req ProjectRequest
+		if err := json.Unmarshal(input, &req); err != nil {
+			t.Fatalf("unmarshal explicit false: %v", err)
+		}
+		if req.UseModel || !req.IsUseModelExplicitFalse() {
+			t.Fatalf("after initial unmarshal: UseModel=%v IsUseModelExplicitFalse=%v, want false/true", req.UseModel, req.IsUseModelExplicitFalse())
+		}
+
+		// Both value and pointer marshaling must emit `"use_model":false` identically.
+		rawVal, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal value ProjectRequest: %v", err)
+		}
+		rawPtr, err := json.Marshal(&req)
+		if err != nil {
+			t.Fatalf("marshal pointer *ProjectRequest: %v", err)
+		}
+		if !bytes.Equal(rawVal, rawPtr) {
+			t.Fatalf("value vs pointer marshal mismatch:\n val: %s\n ptr: %s", rawVal, rawPtr)
+		}
+		if bytes.Count(rawVal, []byte(`"use_model"`)) != 1 {
+			t.Fatalf("expected exactly one use_model key in %s", rawVal)
+		}
+		if !bytes.Contains(rawVal, []byte(`"use_model":false`)) {
+			t.Fatalf("expected %q in marshaled JSON, got %s", `"use_model":false`, rawVal)
+		}
+		m := assertExactObjectKeys(t, "ProjectRequest(explicit_false)", rawVal, []string{
+			"action", "workspace_path", "use_model",
+		})
+		if v, ok := m["use_model"].(bool); !ok || v != false {
+			t.Fatalf("marshaled use_model = %#v (ok=%v), want false", m["use_model"], ok)
+		}
+
+		var roundTrip ProjectRequest
+		if err := json.Unmarshal(rawVal, &roundTrip); err != nil {
+			t.Fatalf("re-unmarshal explicit false: %v", err)
+		}
+		if roundTrip.UseModel || !roundTrip.IsUseModelExplicitFalse() {
+			t.Fatalf("after round-trip: UseModel=%v IsUseModelExplicitFalse=%v, want false/true", roundTrip.UseModel, roundTrip.IsUseModelExplicitFalse())
+		}
+		if !reflect.DeepEqual(roundTrip, req) {
+			t.Fatalf("explicit false round-trip mismatch:\n got:  %+v\n want: %+v", roundTrip, req)
+		}
+	})
+
+	t.Run("set_explicit_false_helper_preserved_across_marshal", func(t *testing.T) {
+		req := ProjectRequest{
+			Action:            ProjectActionDiscover,
+			WorkspacePath:     ".",
+			AdaptiveReasoning: boolPtr(true),
+		}
+		req.SetUseModelExplicitFalse()
+
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal after SetUseModelExplicitFalse: %v", err)
+		}
+		if !bytes.Contains(raw, []byte(`"use_model":false`)) {
+			t.Fatalf("expected use_model:false in %s", raw)
+		}
+
+		var roundTrip ProjectRequest
+		if err := json.Unmarshal(raw, &roundTrip); err != nil {
+			t.Fatalf("re-unmarshal after SetUseModelExplicitFalse: %v", err)
+		}
+		if !roundTrip.IsUseModelExplicitFalse() || !reflect.DeepEqual(roundTrip, req) {
+			t.Fatalf("round-trip mismatch:\n got:  %+v\n want: %+v", roundTrip, req)
+		}
+	})
+
+	t.Run("omitted_use_model_stays_omitted_across_round_trip", func(t *testing.T) {
+		input := []byte(`{"action":"discover","workspace_path":"."}`)
+		var req ProjectRequest
+		if err := json.Unmarshal(input, &req); err != nil {
+			t.Fatalf("unmarshal omitted: %v", err)
+		}
+		if req.UseModel || req.IsUseModelExplicitFalse() {
+			t.Fatalf("after initial unmarshal: UseModel=%v IsUseModelExplicitFalse=%v, want false/false", req.UseModel, req.IsUseModelExplicitFalse())
+		}
+
+		rawVal, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal value omitted ProjectRequest: %v", err)
+		}
+		rawPtr, err := json.Marshal(&req)
+		if err != nil {
+			t.Fatalf("marshal pointer omitted *ProjectRequest: %v", err)
+		}
+		if !bytes.Equal(rawVal, rawPtr) {
+			t.Fatalf("value vs pointer marshal mismatch:\n val: %s\n ptr: %s", rawVal, rawPtr)
+		}
+		assertExactObjectKeys(t, "ProjectRequest(omitted)", rawVal, []string{
+			"action", "workspace_path",
+		})
+		if bytes.Contains(rawVal, []byte(`"use_model"`)) {
+			t.Fatalf("expected use_model omitted, got %s", rawVal)
+		}
+
+		var roundTrip ProjectRequest
+		if err := json.Unmarshal(rawVal, &roundTrip); err != nil {
+			t.Fatalf("re-unmarshal omitted: %v", err)
+		}
+		if roundTrip.UseModel || roundTrip.IsUseModelExplicitFalse() {
+			t.Fatalf("after round-trip: UseModel=%v IsUseModelExplicitFalse=%v, want false/false", roundTrip.UseModel, roundTrip.IsUseModelExplicitFalse())
+		}
+		if !reflect.DeepEqual(roundTrip, req) {
+			t.Fatalf("omitted round-trip mismatch:\n got:  %+v\n want: %+v", roundTrip, req)
+		}
+	})
+
+	t.Run("explicit_true_emits_true_and_clears_explicit_false", func(t *testing.T) {
+		req := ProjectRequest{
+			Action:        ProjectActionDiscover,
+			WorkspacePath: ".",
+			UseModel:      true,
+		}
+		rawVal, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal true value ProjectRequest: %v", err)
+		}
+		rawPtr, err := json.Marshal(&req)
+		if err != nil {
+			t.Fatalf("marshal true pointer *ProjectRequest: %v", err)
+		}
+		if !bytes.Equal(rawVal, rawPtr) {
+			t.Fatalf("value vs pointer marshal mismatch:\n val: %s\n ptr: %s", rawVal, rawPtr)
+		}
+		if !bytes.Contains(rawVal, []byte(`"use_model":true`)) {
+			t.Fatalf("expected %q in marshaled JSON, got %s", `"use_model":true`, rawVal)
+		}
+		m := assertExactObjectKeys(t, "ProjectRequest(true)", rawVal, []string{
+			"action", "workspace_path", "use_model",
+		})
+		if v, ok := m["use_model"].(bool); !ok || v != true {
+			t.Fatalf("marshaled use_model = %#v (ok=%v), want true", m["use_model"], ok)
+		}
+
+		var roundTrip ProjectRequest
+		if err := json.Unmarshal(rawVal, &roundTrip); err != nil {
+			t.Fatalf("re-unmarshal true: %v", err)
+		}
+		if !roundTrip.UseModel || roundTrip.IsUseModelExplicitFalse() {
+			t.Fatalf("after round-trip: UseModel=%v IsUseModelExplicitFalse=%v, want true/false", roundTrip.UseModel, roundTrip.IsUseModelExplicitFalse())
+		}
+		if !reflect.DeepEqual(roundTrip, req) {
+			t.Fatalf("true round-trip mismatch:\n got:  %+v\n want: %+v", roundTrip, req)
+		}
+	})
+
+	t.Run("null_use_model_treated_as_omitted_and_nil_pointer_marshals_null", func(t *testing.T) {
+		var req ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"discover","workspace_path":".","use_model":null}`), &req); err != nil {
+			t.Fatalf("unmarshal null use_model: %v", err)
+		}
+		if req.UseModel || req.IsUseModelExplicitFalse() {
+			t.Fatalf("null use_model should not set explicit false: UseModel=%v IsUseModelExplicitFalse=%v", req.UseModel, req.IsUseModelExplicitFalse())
+		}
+
+		var nilReq *ProjectRequest
+		rawNil, err := json.Marshal(nilReq)
+		if err != nil {
+			t.Fatalf("marshal nil *ProjectRequest: %v", err)
+		}
+		if string(rawNil) != "null" {
+			t.Fatalf("expected null for nil *ProjectRequest, got %s", rawNil)
+		}
+	})
+}
+
+func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		want   bool
+	}{
+		{action: ProjectActionSync, want: true},
+		{action: ProjectActionInvalidate, want: true},
+		{action: ProjectActionQuery, want: true},
+		{action: ProjectActionImprove, want: true},
+		{action: "  IMPROVE ", want: true},
+		{action: ProjectActionUnderstand, want: false},
+		{action: ProjectActionDiscover, want: false},
+		{action: ProjectActionImpact, want: false},
+		{action: "", want: false},
+		{action: "bogus", want: false},
+	} {
+		if got := IsStaticOnlyProjectAction(tc.action); got != tc.want {
+			t.Fatalf("IsStaticOnlyProjectAction(%q) = %v, want %v", tc.action, got, tc.want)
+		}
+	}
+
+	rejectCases := []struct {
+		name    string
+		req     ProjectRequest
+		wantErr string
+	}{
+		{
+			name: "rejects_use_model_true",
+			req: ProjectRequest{
+				Action:        ProjectActionImprove,
+				WorkspacePath: "/repo/demo",
+				UseModel:      true,
+			},
+			wantErr: `action "improve" is strictly static and does not support use_model=true`,
+		},
+		{
+			name: "rejects_use_model_true_case_insensitive_action",
+			req: ProjectRequest{
+				Action:        "  IMPROVE ",
+				WorkspacePath: "/repo/demo",
+				UseModel:      true,
+			},
+			wantErr: `action "improve" is strictly static and does not support use_model=true`,
+		},
+		{
+			name: "rejects_adaptive_reasoning_true",
+			req: ProjectRequest{
+				Action:            ProjectActionImprove,
+				WorkspacePath:     "/repo/demo",
+				AdaptiveReasoning: boolPtr(true),
+			},
+			wantErr: `action "improve" is strictly static and does not support adaptive_reasoning=true`,
+		},
+		{
+			name: "rejects_max_model_calls_positive",
+			req: ProjectRequest{
+				Action:        ProjectActionImprove,
+				WorkspacePath: "/repo/demo",
+				MaxModelCalls: 1,
+			},
+			wantErr: `action "improve" is strictly static and does not support max_model_calls`,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NormalizeAndValidateProjectRequest(tc.req)
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("NormalizeAndValidateProjectRequest(%+v) err = %v, want %q", tc.req, err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("accepts_omitted_model_options", func(t *testing.T) {
+		got, err := NormalizeAndValidateProjectRequest(ProjectRequest{
+			Action:        ProjectActionImprove,
+			WorkspacePath: " /repo/demo ",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error for omitted model options: %v", err)
+		}
+		if got.Action != ProjectActionImprove || got.WorkspacePath != "/repo/demo" || got.UseModel {
+			t.Fatalf("unexpected normalized improve request: %+v", got)
+		}
+	})
+
+	t.Run("accepts_explicit_use_model_false", func(t *testing.T) {
+		req := ProjectRequest{
+			Action:        ProjectActionImprove,
+			WorkspacePath: "/repo/demo",
+			UseModel:      false,
+		}
+		req.SetUseModelExplicitFalse()
+		got, err := NormalizeAndValidateProjectRequest(req)
+		if err != nil {
+			t.Fatalf("unexpected error for explicit use_model=false: %v", err)
+		}
+		if got.UseModel || !got.IsUseModelExplicitFalse() {
+			t.Fatalf("expected UseModel=false and IsUseModelExplicitFalse=true, got %+v", got)
+		}
+	})
+
+	t.Run("accepts_disable_model_true_and_adaptive_false", func(t *testing.T) {
+		got, err := NormalizeAndValidateProjectRequest(ProjectRequest{
+			Action:            ProjectActionImprove,
+			WorkspacePath:     "/repo/demo",
+			DisableModel:      true,
+			AdaptiveReasoning: boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error for disable_model=true / adaptive_reasoning=false: %v", err)
+		}
+		if !got.DisableModel || got.AdaptiveReasoning == nil || *got.AdaptiveReasoning {
+			t.Fatalf("unexpected normalized improve opt-out request: %+v", got)
+		}
+	})
+}

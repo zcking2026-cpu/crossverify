@@ -2516,9 +2516,13 @@ func TestIntelModelReasoningSameFamilyIndependenceAndModesF004(t *testing.T) {
 				CostBudgetUSD: 5.0,
 				Detail:        "full",
 			}
+			callsBeforeLive := calls.Load()
 			liveResp, err := svc.ProjectWithHost(context.Background(), req, "", nil)
 			if err != nil {
 				t.Fatalf("%s live explicit same-family: %v", act.name, err)
+			}
+			if gotLiveCalls := calls.Load() - callsBeforeLive; gotLiveCalls != 2 {
+				t.Fatalf("%s live: expected exactly 2 HTTP calls (0 rebuttal calls for same-family pair), got %d", act.name, gotLiveCalls)
 			}
 			if liveResp.ModelReasoning == nil {
 				t.Fatalf("%s: expected ModelReasoning", act.name)
@@ -2526,9 +2530,25 @@ func TestIntelModelReasoningSameFamilyIndependenceAndModesF004(t *testing.T) {
 			if liveResp.ModelReasoning.Mode != "same_family_multi_model" {
 				t.Fatalf("%s live: Mode = %q, want \"same_family_multi_model\" (must NOT be independent_multi_model)", act.name, liveResp.ModelReasoning.Mode)
 			}
+			if liveResp.ModelReasoning.CallsUsed != 2 {
+				t.Fatalf("%s live: CallsUsed = %d, want 2 (no rebuttal call)", act.name, liveResp.ModelReasoning.CallsUsed)
+			}
 			if len(liveResp.ModelReasoning.IndependentAnalyses) != 2 {
 				t.Fatalf("%s live: expected 2 analyses for explicit same-family pins, got %+v", act.name, liveResp.ModelReasoning.IndependentAnalyses)
 			}
+			assertSkippedRebuttal := func(phase string, layers []types.ReasoningLayerRecord) {
+				t.Helper()
+				for _, l := range layers {
+					if l.Layer == "evidence_rebuttal" {
+						if l.Status != "skipped" || l.Reason != "no_novel_claims" {
+							t.Fatalf("%s %s: evidence_rebuttal layer = %+v, want status=skipped reason=no_novel_claims", act.name, phase, l)
+						}
+						return
+					}
+				}
+				t.Fatalf("%s %s: expected skipped evidence_rebuttal layer, got %+v", act.name, phase, layers)
+			}
+			assertSkippedRebuttal("live", liveResp.ModelReasoning.ExecutedLayers)
 
 			callsBeforeCache := calls.Load()
 			cachedResp, err := svc.ProjectWithHost(context.Background(), req, "", nil)
@@ -2544,6 +2564,7 @@ func TestIntelModelReasoningSameFamilyIndependenceAndModesF004(t *testing.T) {
 			if cachedResp.ModelReasoning.Mode != "same_family_multi_model" {
 				t.Fatalf("%s cached: Mode = %q, want \"same_family_multi_model\"", act.name, cachedResp.ModelReasoning.Mode)
 			}
+			assertSkippedRebuttal("cached", cachedResp.ModelReasoning.ExecutedLayers)
 		}
 	})
 
@@ -2592,6 +2613,802 @@ func TestIntelModelReasoningSameFamilyIndependenceAndModesF004(t *testing.T) {
 			if cachedResp.ModelReasoning == nil || !cachedResp.ModelReasoning.ReusedCachedSynthesis || cachedResp.ModelReasoning.Mode != "independent_multi_model" {
 				t.Fatalf("%s cached: expected ReusedCachedSynthesis=true and Mode=\"independent_multi_model\", got %+v", act.name, cachedResp.ModelReasoning)
 			}
+		}
+	})
+}
+
+func TestIntelModelReasoningFailoverRecordsUsedModelAcrossWorkersAndPreservesFailureDiagnostics(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f002usedmodel\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc Run(id string) string { return id }\n"), 0o600); err != nil {
+		t.Fatalf("write pkg/app.go: %v", err)
+	}
+
+	var (
+		localCalls atomic.Int32
+		failLocal  atomic.Bool
+	)
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localCalls.Add(1)
+		if failLocal.Load() {
+			http.Error(w, "local fallback unavailable", http.StatusInternalServerError)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		var content string
+		switch {
+		case strings.Contains(body, "# Discovery Request"):
+			content = `{"opportunities":[{"id":"fb-disc-1","perspective":"reliability","title":"Guard empty id in Run","what_is_missing":"Guard","why_it_matters":"Safety","affected_workflow":"Run","evidence_refs":["pkg/app.go:3"],"consequence_if_unresolved":"Empty string","recommended_solution":"Check id","estimated_cost":"low","expected_benefit":"Safer contract","epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":1,"technical_risk":1,"confidence":0.8}],"evolution_risks":[]}`
+		case strings.Contains(body, "ProjectUnderstanding"):
+			content = `{"purpose_summary":"Local fallback understand","inferred_requirements":[{"id":"fb-u1","statement":"Run returns id","epistemic_tier":"INFERRED","evidence_refs":["pkg/app.go"]}]}`
+		default:
+			content = `{"dimension_updates":{"existing_behavior":{"summary":"Local fallback impact","severity":"low","epistemic_tier":"INFERRED","evidence_refs":["pkg/app.go"]}},"requirement_conflicts":[]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": content},
+			}},
+			"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+		})
+	}))
+	defer localSrv.Close()
+
+	normWS, err := config.NormalizeWorkspacePath(ws)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"remote_openai": {
+			Type:                      config.ProviderTypeOpenAICompat,
+			BaseURL:                   "https://api.openai.com/v1",
+			APIKey:                    "remote-key",
+			APIFormat:                 config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds:     5,
+			BillingOverheadMultiplier: 1.0,
+		},
+		"local_magpie": {
+			Type:                      config.ProviderTypeMagpie,
+			BaseURL:                   localSrv.URL,
+			APIKey:                    "local-key",
+			APIFormat:                 config.APIFormatOpenAIChat,
+			RequestTimeoutSeconds:     5,
+			BillingOverheadMultiplier: 1.0,
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:     "remote-primary",
+			Family:    "openai",
+			Engine:    "multi-provider",
+			Provider:  "remote_openai",
+			Model:     "gpt-remote",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+		},
+		{
+			Alias:     "local-fallback",
+			Family:    "qwen",
+			Engine:    "multi-provider",
+			Provider:  "local_magpie",
+			Model:     "qwen-local",
+			APIFormat: config.APIFormatOpenAIChat,
+			Pricing:   &types.ModelPricing{InputPer1M: 0.1, OutputPer1M: 0.2, FixedPerCallUSD: 0.0005},
+		},
+	}
+	cfg.Projects[normWS] = config.ProjectConfig{
+		EgressPolicy: &config.EgressPolicy{LocalOnly: true},
+	}
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	for _, tc := range []struct {
+		action  string
+		targets []string
+	}{
+		{action: transport.ProjectActionDiscover},
+		{action: transport.ProjectActionUnderstand},
+		{action: transport.ProjectActionImpact, targets: []string{"pkg/app.go"}},
+	} {
+		resp, err := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+			Action:        tc.action,
+			WorkspacePath: ws,
+			TargetPaths:   tc.targets,
+			CallerFamily:  "anthropic",
+			UseModel:      true,
+			CostBudgetUSD: 5.0,
+		}, "", nil)
+		if err != nil {
+			t.Fatalf("%s failover failed: %v", tc.action, err)
+		}
+		if resp.ModelReasoning == nil || len(resp.ModelReasoning.IndependentAnalyses) != 1 || resp.ModelReasoning.IndependentAnalyses[0].ModelAlias != "local-fallback" {
+			t.Fatalf("%s: expected ModelReasoning.IndependentAnalyses to record local-fallback, got %+v", tc.action, resp.ModelReasoning)
+		}
+		if resp.DeveloperSummary == nil || len(resp.DeveloperSummary.ContributingModels) != 1 || !strings.Contains(resp.DeveloperSummary.ContributingModels[0], "local-fallback") {
+			t.Fatalf("%s: expected DeveloperSummary.ContributingModels to identify local-fallback, got %+v", tc.action, resp.DeveloperSummary)
+		}
+		foundTrace := false
+		for _, l := range resp.ReasoningTrace {
+			if l.Layer == "primary_model" && len(l.ModelsUsed) == 1 && l.ModelsUsed[0] == "local-fallback" {
+				foundTrace = true
+			}
+		}
+		if !foundTrace {
+			t.Fatalf("%s: expected ReasoningTrace primary_model to record local-fallback, got %+v", tc.action, resp.ReasoningTrace)
+		}
+	}
+
+	// Failure diagnostics must still attribute failure to the originally scheduled target ("remote-primary")
+	// when a scheduled peer fails while another succeeds.
+	partResp, partErr := svc.ProjectWithHost(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		Models:        []string{"remote-primary", "local-fallback"},
+		CallerFamily:  "anthropic",
+		UseModel:      true,
+		CostBudgetUSD: 5.0,
+	}, "", nil)
+	if partErr != nil {
+		t.Fatalf("partial 2-model discover failed: %v", partErr)
+	}
+	foundSchedFailWarn := false
+	for _, w := range partResp.Warnings {
+		if strings.Contains(w, "independent model remote-primary failed") {
+			foundSchedFailWarn = true
+			break
+		}
+	}
+	if !foundSchedFailWarn {
+		t.Fatalf("expected failure diagnostic to name originally scheduled remote-primary, got warnings=%v", partResp.Warnings)
+	}
+	if partResp.ModelReasoning == nil || len(partResp.ModelReasoning.IndependentAnalyses) != 1 || partResp.ModelReasoning.IndependentAnalyses[0].ModelAlias != "local-fallback" {
+		t.Fatalf("expected surviving contributor local-fallback, got %+v", partResp.ModelReasoning)
+	}
+
+	failLocal.Store(true)
+	_, _, _, _, dErr := svc.intel.runDiscoveryModelReasoning(
+		context.Background(),
+		func() *config.ResolvedWorkspacePolicy {
+			p, _ := config.ResolveWorkspacePolicyStrict(cfg, ws)
+			return p
+		}(),
+		func() *sandbox.Sandbox {
+			p, _ := config.ResolveWorkspacePolicyStrict(cfg, ws)
+			s, _ := sandbox.New(filepath.FromSlash(p.CanonicalWorkspace), nil, p.DenyGlobs)
+			return s
+		}(),
+		nil,
+		transport.ProjectRequest{
+			Action:        transport.ProjectActionDiscover,
+			WorkspacePath: ws,
+			CallerFamily:  "anthropic",
+			UseModel:      true,
+			MaxModelCalls: 1,
+		},
+		"",
+		intel.ProjectReasoningPolicy{ShouldUseModel: true, TriggerMode: "explicit_model", TargetCount: 1, MaxModelCalls: 1, MaxTurnsPerCall: 1},
+		newRequestCallLimiter(1),
+		intel.DiscoverResult{},
+		intel.DiscoverOptions{},
+		nil,
+	)
+	if dErr == nil {
+		t.Fatalf("expected failure when both remote-primary (egress) and local-fallback (500) fail")
+	}
+}
+
+func TestIntelModelReasoningSkipCacheOnTransientLayerFailureAndPreservePolicySkips(t *testing.T) {
+	setupWS := func(t *testing.T) string {
+		t.Helper()
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+			t.Fatalf("mkdir pkg: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f003cache\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc Run(id string) string { return id }\n"), 0o600); err != nil {
+			t.Fatalf("write pkg/app.go: %v", err)
+		}
+		return ws
+	}
+
+	newTwoModelHarness := func(t *testing.T, failSecondary, failRebuttal *atomic.Bool) (*Service, *atomic.Int32) {
+		t.Helper()
+		var totalCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			totalCalls.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			body := string(raw)
+			var wire struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal(raw, &wire)
+
+			isRebuttal := strings.Contains(body, "# Bounded Evidence Rebuttal")
+			if isRebuttal && failRebuttal != nil && failRebuttal.Load() {
+				http.Error(w, "transient rebuttal error", http.StatusInternalServerError)
+				return
+			}
+			if !isRebuttal && wire.Model == "gemini-rev" && failSecondary != nil && failSecondary.Load() {
+				http.Error(w, "transient secondary error", http.StatusInternalServerError)
+				return
+			}
+
+			var content string
+			switch {
+			case isRebuttal:
+				content = `{"rebuttals":[{"target_id":"m1","stance":"CORROBORATE","rationale":"Verified pkg/app.go:3","evidence_refs":["pkg/app.go:3"]}]}`
+			case strings.Contains(body, "# Discovery Request"):
+				if wire.Model == "gpt-rev" {
+					content = `{"opportunities":[{"id":"m1","perspective":"reliability","title":"Validate id in Run","what_is_missing":"Validation","why_it_matters":"Safety","affected_workflow":"Run","evidence_refs":["pkg/app.go:3"],"consequence_if_unresolved":"Empty id","recommended_solution":"Guard empty id","estimated_cost":"low","expected_benefit":"Safe","epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":1,"technical_risk":1,"confidence":0.85}],"evolution_risks":[]}`
+				} else {
+					content = `{"opportunities":[{"id":"m2","perspective":"maintainability","title":"Add unit tests for Run","what_is_missing":"Tests","why_it_matters":"Coverage","affected_workflow":"Run","evidence_refs":["pkg/app.go:3"],"consequence_if_unresolved":"Regressions","recommended_solution":"Add test","estimated_cost":"low","expected_benefit":"Confidence","epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":1,"technical_risk":1,"confidence":0.85}],"evolution_risks":[]}`
+				}
+			case strings.Contains(body, "ProjectUnderstanding"):
+				if wire.Model == "gpt-rev" {
+					content = `{"purpose_summary":"App module","inferred_requirements":[{"id":"u1","statement":"Run guards empty id","epistemic_tier":"INFERRED","evidence_refs":["pkg/app.go:3"]}]}`
+				} else {
+					content = `{"purpose_summary":"App module","known_gaps":[{"id":"u2","statement":"Missing unit test for Run","epistemic_tier":"INFERRED","evidence_refs":["pkg/app.go:3"]}]}`
+				}
+			default:
+				if wire.Model == "gpt-rev" {
+					content = `{"requirement_conflicts":[{"id":"c1","summary":"Signature change affects callers","evidence_refs":["pkg/app.go:3"],"epistemic_tier":"INFERRED"}]}`
+				} else {
+					content = `{"simplification_opportunities":[{"id":"s1","summary":"Simplify Run contract","affected_paths":["pkg/app.go"],"expected_benefit":"Simpler callers"}]}`
+				}
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": content},
+				}},
+				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 35, "total_tokens": 115},
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg := config.DefaultConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"mockprov": {
+				Type:                      config.ProviderTypeOpenAICompat,
+				BaseURL:                   srv.URL,
+				APIKey:                    "test-key",
+				APIFormat:                 config.APIFormatOpenAIChat,
+				RequestTimeoutSeconds:     5,
+				BillingOverheadMultiplier: 1.0,
+			},
+		}
+		cfg.Models = []types.ModelConfig{
+			{
+				Alias:     "openai-rev",
+				Family:    "openai",
+				Engine:    "multi-provider",
+				Provider:  "mockprov",
+				Model:     "gpt-rev",
+				APIFormat: config.APIFormatOpenAIChat,
+				Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+			},
+			{
+				Alias:     "gemini-rev",
+				Family:    "google",
+				Engine:    "multi-provider",
+				Provider:  "mockprov",
+				Model:     "gemini-rev",
+				APIFormat: config.APIFormatOpenAIChat,
+				Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+			},
+		}
+		store, err := session.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+		reg := engine.NewRegistry()
+		eng.RegisterAliases(reg)
+		return New(cfg, store, reg, prompts.NewBuilder("")), &totalCalls
+	}
+
+	for _, tc := range []struct {
+		name    string
+		action  string
+		targets []string
+	}{
+		{name: "discover", action: transport.ProjectActionDiscover},
+		{name: "understand", action: transport.ProjectActionUnderstand},
+		{name: "impact", action: transport.ProjectActionImpact, targets: []string{"pkg/app.go"}},
+	} {
+		t.Run(tc.name+"_secondary_recovers_after_transient_500", func(t *testing.T) {
+			ws := setupWS(t)
+			var failSec atomic.Bool
+			failSec.Store(true)
+			svc, calls := newTwoModelHarness(t, &failSec, nil)
+
+			req := transport.ProjectRequest{
+				Action:         tc.action,
+				WorkspacePath:  ws,
+				TargetPaths:    tc.targets,
+				CallerFamily:   "anthropic",
+				UseModel:       true,
+				ReasoningDepth: types.WorkflowDepthDeep,
+				CostBudgetUSD:  5.0,
+				Detail:         "full",
+			}
+
+			// Request 1: secondary model fails transiently -> degraded partial 1-model output, MUST NOT cache.
+			r1, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("request 1 failed: %v", err)
+			}
+			if r1.ModelReasoning == nil || len(r1.ModelReasoning.IndependentAnalyses) != 1 {
+				t.Fatalf("request 1: expected 1 partial analysis on secondary transient failure, got %+v", r1.ModelReasoning)
+			}
+			degradedLayer := false
+			for _, l := range r1.ModelReasoning.ExecutedLayers {
+				if l.Layer == "secondary_model" && l.Status == "degraded" {
+					degradedLayer = true
+				}
+			}
+			if !degradedLayer {
+				t.Fatalf("request 1: expected secondary_model degraded in ExecutedLayers, got %+v", r1.ModelReasoning.ExecutedLayers)
+			}
+
+			// Request 2: secondary recovers -> MUST execute fresh (not return degraded cached output).
+			failSec.Store(false)
+			callsBeforeR2 := calls.Load()
+			r2, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("request 2 failed: %v", err)
+			}
+			if calls.Load() <= callsBeforeR2 {
+				t.Fatalf("request 2: expected fresh HTTP calls after degraded request 1, before=%d after=%d", callsBeforeR2, calls.Load())
+			}
+			if r2.ModelReasoning == nil || r2.ModelReasoning.ReusedCachedSynthesis {
+				t.Fatalf("request 2: must NOT reuse cache from degraded request 1, got %+v", r2.ModelReasoning)
+			}
+			if len(r2.ModelReasoning.IndependentAnalyses) != 2 {
+				t.Fatalf("request 2: expected full recovered 2-model analyses, got %+v", r2.ModelReasoning.IndependentAnalyses)
+			}
+			for _, l := range r2.ModelReasoning.ExecutedLayers {
+				if l.Status == "degraded" {
+					t.Fatalf("request 2: expected no degraded layers after recovery, got %+v", r2.ModelReasoning.ExecutedLayers)
+				}
+			}
+
+			// Request 3: healthy result from request 2 IS cached and reused with 0 HTTP calls.
+			callsBeforeR3 := calls.Load()
+			r3, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("request 3 failed: %v", err)
+			}
+			if calls.Load() != callsBeforeR3 || r3.ModelReasoning == nil || !r3.ModelReasoning.ReusedCachedSynthesis {
+				t.Fatalf("request 3: expected cached reuse of healthy request 2, calls=%d->%d mr=%+v", callsBeforeR3, calls.Load(), r3.ModelReasoning)
+			}
+		})
+	}
+
+	t.Run("rebuttal_transient_failure_skips_cache_until_recovered", func(t *testing.T) {
+		ws := setupWS(t)
+		var failReb atomic.Bool
+		failReb.Store(true)
+		svc, calls := newTwoModelHarness(t, nil, &failReb)
+
+		req := transport.ProjectRequest{
+			Action:         transport.ProjectActionDiscover,
+			WorkspacePath:  ws,
+			CallerFamily:   "anthropic",
+			UseModel:       true,
+			ReasoningDepth: types.WorkflowDepthDeep,
+			CostBudgetUSD:  5.0,
+			Detail:         "full",
+		}
+
+		r1, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+		if err != nil {
+			t.Fatalf("rebuttal fail request 1: %v", err)
+		}
+		if r1.ModelReasoning == nil || len(r1.ModelReasoning.Rebuttals) != 0 {
+			t.Fatalf("expected 0 rebuttals on degraded rebuttal request 1, got %+v", r1.ModelReasoning)
+		}
+
+		failReb.Store(false)
+		callsBeforeR2 := calls.Load()
+		r2, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+		if err != nil {
+			t.Fatalf("rebuttal recovery request 2: %v", err)
+		}
+		if calls.Load() <= callsBeforeR2 || r2.ModelReasoning == nil || r2.ModelReasoning.ReusedCachedSynthesis {
+			t.Fatalf("expected fresh execution when request 1 rebuttal degraded, calls=%d->%d mr=%+v", callsBeforeR2, calls.Load(), r2.ModelReasoning)
+		}
+		if len(r2.ModelReasoning.Rebuttals) != 1 {
+			t.Fatalf("expected recovered rebuttal on request 2, got %+v", r2.ModelReasoning.Rebuttals)
+		}
+	})
+
+	t.Run("intentional_policy_skips_preserve_cache_reuse", func(t *testing.T) {
+		ws := setupWS(t)
+		svc, calls := newTwoModelHarness(t, nil, nil)
+
+		for _, maxCalls := range []int{1, 2} {
+			req := transport.ProjectRequest{
+				Action:         transport.ProjectActionDiscover,
+				WorkspacePath:  ws,
+				CallerFamily:   "anthropic",
+				UseModel:       true,
+				ReasoningDepth: types.WorkflowDepthDeep,
+				MaxModelCalls:  maxCalls,
+				CostBudgetUSD:  5.0,
+			}
+			r1, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("max_model_calls=%d request 1: %v", maxCalls, err)
+			}
+			if r1.ModelReasoning == nil || r1.ModelReasoning.ReusedCachedSynthesis {
+				t.Fatalf("max_model_calls=%d request 1 should be fresh, got %+v", maxCalls, r1.ModelReasoning)
+			}
+			callsBeforeR2 := calls.Load()
+			r2, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+			if err != nil {
+				t.Fatalf("max_model_calls=%d request 2: %v", maxCalls, err)
+			}
+			if calls.Load() != callsBeforeR2 || r2.ModelReasoning == nil || !r2.ModelReasoning.ReusedCachedSynthesis {
+				t.Fatalf("max_model_calls=%d request 2 should reuse cache on intentional policy skip, calls=%d->%d mr=%+v",
+					maxCalls, callsBeforeR2, calls.Load(), r2.ModelReasoning)
+			}
+		}
+	})
+}
+
+func TestIntelModelReasoningSuiteLedgerTotalsPreflight(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f007suite\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc Run() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": `{"purpose_summary":"ok"}`}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mockprov": {Type: config.ProviderTypeOpenAICompat, BaseURL: srv.URL, APIKey: "k", APIFormat: config.APIFormatOpenAIChat, RequestTimeoutSeconds: 5},
+	}
+	cfg.Models = []types.ModelConfig{
+		{Alias: "openai-rev", Family: "openai", Engine: "multi-provider", Provider: "mockprov", Model: "gpt-rev", APIFormat: config.APIFormatOpenAIChat},
+	}
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	exhaustedLedger := engine.NewCostLedger(1.0, &types.CostLedgerSnapshot{
+		BudgetUSD: 1.0,
+		SpentUSD:  1.0,
+	})
+	_, err = svc.ProjectWithHost(WithSuiteCostLedger(context.Background(), exhaustedLedger), transport.ProjectRequest{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspacePath: ws,
+		CallerFamily:  "anthropic",
+		UseModel:      true,
+	}, "", nil)
+	if !errors.Is(err, engine.ErrCostBudgetExceeded) {
+		t.Fatalf("expected ErrCostBudgetExceeded from suite Totals() preflight, got %v", err)
+	}
+
+	violatedLedger := engine.NewCostLedger(1.0, &types.CostLedgerSnapshot{
+		BudgetUSD:            1.0,
+		BoundViolated:        true,
+		BoundViolationReason: "actual exceeded reserved upper bound",
+	})
+	_, err = svc.ProjectWithHost(WithSuiteCostLedger(context.Background(), violatedLedger), transport.ProjectRequest{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspacePath: ws,
+		CallerFamily:  "anthropic",
+		UseModel:      true,
+	}, "", nil)
+	if !errors.Is(err, engine.ErrProviderBillingBoundViolated) {
+		t.Fatalf("expected ErrProviderBillingBoundViolated from suite Totals() preflight, got %v", err)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls when suite ledger preflight rejects, got %d", httpCalls.Load())
+	}
+}
+
+func TestIntelModelReasoningFailoverCacheIsolationAndTransientRecoveryF001(t *testing.T) {
+	setupWS := func(t *testing.T) string {
+		t.Helper()
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+			t.Fatalf("mkdir pkg: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f001cache\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "pkg", "app.go"), []byte("package pkg\n\nfunc Run(id string) string { return id }\n"), 0o600); err != nil {
+			t.Fatalf("write pkg/app.go: %v", err)
+		}
+		return ws
+	}
+
+	newFailoverService := func(t *testing.T, defaultFailStatus int) (*Service, *atomic.Int32, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var failStatusA atomic.Int32
+		failStatusA.Store(int32(defaultFailStatus))
+		var callsA atomic.Int32
+		var callsB atomic.Int32
+
+		handlerFor := func(modelTag string, counter *atomic.Int32, statusPtr *atomic.Int32) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				counter.Add(1)
+				if statusPtr != nil {
+					if st := int(statusPtr.Load()); st != 0 {
+						http.Error(w, "transient primary outage", st)
+						return
+					}
+				}
+				raw, _ := io.ReadAll(r.Body)
+				body := string(raw)
+				var content string
+				switch {
+				case strings.Contains(body, "# Discovery Request"):
+					content = fmt.Sprintf(`{"opportunities":[{"id":"opp-%s","perspective":"reliability","title":"Guard empty id (%s)","what_is_missing":"Guard","why_it_matters":"Safety","affected_workflow":"Run","evidence_refs":["pkg/app.go:3"],"consequence_if_unresolved":"Empty id","recommended_solution":"Check id","estimated_cost":"low","expected_benefit":"Safe","epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":1,"technical_risk":1,"confidence":0.85}],"evolution_risks":[]}`, modelTag, modelTag)
+				case strings.Contains(body, "ProjectUnderstanding"):
+					content = fmt.Sprintf(`{"purpose_summary":"Summary from %s","inferred_requirements":[{"id":"u-%s","statement":"Requirement from %s","epistemic_tier":"INFERRED","evidence_refs":["pkg/app.go:3"]}]}`, modelTag, modelTag, modelTag)
+				default:
+					content = fmt.Sprintf(`{"dimension_updates":{"existing_behavior":{"summary":"Impact from %s","severity":"low","epistemic_tier":"INFERRED","evidence_refs":["pkg/app.go:3"]}},"requirement_conflicts":[{"id":"c-%s","summary":"Conflict from %s","evidence_refs":["pkg/app.go:3"],"epistemic_tier":"INFERRED"}]}`, modelTag, modelTag, modelTag)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "stop",
+						"message":       map[string]any{"role": "assistant", "content": content},
+					}},
+					"usage": map[string]any{"prompt_tokens": 60, "completion_tokens": 30, "total_tokens": 90},
+				})
+			}
+		}
+
+		srvA := httptest.NewServer(handlerFor("A", &callsA, &failStatusA))
+		t.Cleanup(srvA.Close)
+		srvB := httptest.NewServer(handlerFor("B", &callsB, nil))
+		t.Cleanup(srvB.Close)
+
+		cfg := config.DefaultConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"prov_a": {
+				Type:                      config.ProviderTypeOpenAICompat,
+				BaseURL:                   srvA.URL,
+				APIKey:                    "key-a",
+				APIFormat:                 config.APIFormatOpenAIChat,
+				RequestTimeoutSeconds:     5,
+				BillingOverheadMultiplier: 1.0,
+			},
+			"prov_b": {
+				Type:                      config.ProviderTypeOpenAICompat,
+				BaseURL:                   srvB.URL,
+				APIKey:                    "key-b",
+				APIFormat:                 config.APIFormatOpenAIChat,
+				RequestTimeoutSeconds:     5,
+				BillingOverheadMultiplier: 1.0,
+			},
+		}
+		cfg.Models = []types.ModelConfig{
+			{
+				Alias:     "model-a",
+				Family:    "openai",
+				Engine:    "multi-provider",
+				Provider:  "prov_a",
+				Model:     "model-a",
+				APIFormat: config.APIFormatOpenAIChat,
+				Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+			},
+			{
+				Alias:     "model-b",
+				Family:    "google",
+				Engine:    "multi-provider",
+				Provider:  "prov_b",
+				Model:     "model-b",
+				APIFormat: config.APIFormatOpenAIChat,
+				Pricing:   &types.ModelPricing{InputPer1M: 1, OutputPer1M: 2, FixedPerCallUSD: 0.001},
+			},
+		}
+		store, err := session.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		eng := engine.NewMultiProviderEngine(cfg, prompts.NewBuilder(""))
+		reg := engine.NewRegistry()
+		eng.RegisterAliases(reg)
+		return New(cfg, store, reg, prompts.NewBuilder("")), &failStatusA, &callsA, &callsB
+	}
+
+	t.Run("cache_key_and_contributor_validation_isolate_pin_from_fallback", func(t *testing.T) {
+		ws := setupWS(t)
+		svc, _, _, _ := newFailoverService(t, http.StatusForbidden)
+		pol, err := config.ResolveWorkspacePolicyStrict(svc.cfg, ws)
+		if err != nil {
+			t.Fatalf("ResolveWorkspacePolicyStrict: %v", err)
+		}
+		req := transport.ProjectRequest{Action: transport.ProjectActionDiscover, WorkspacePath: ws, UseModel: true}
+		kAuto := computeReasoningNoveltyKey(pol, nil, req, "anthropic", [][]string{{"model-a", "model-b"}}, "d1")
+		kPinA := computeReasoningNoveltyKey(pol, nil, req, "anthropic", [][]string{{"model-a"}}, "d1")
+		kPairAB := computeReasoningNoveltyKey(pol, nil, req, "anthropic", [][]string{{"model-a"}, {"model-b"}}, "d1")
+		kPairBA := computeReasoningNoveltyKey(pol, nil, req, "anthropic", [][]string{{"model-b"}, {"model-a"}}, "d1")
+		if kAuto == kPinA {
+			t.Fatalf("expected auto [A,B] key %q to differ from explicit pin [A] key %q", kAuto, kPinA)
+		}
+		if kPairAB == kPairBA {
+			t.Fatalf("expected ordered role keys [A],[B] (%q) and [B],[A] (%q) to differ", kPairAB, kPairBA)
+		}
+
+		// Even under a shared key, getCachedReasoning must reject a cached fallback contributor when only A is allowed.
+		svc.intel.putCachedReasoning(kPinA, cachedReasoningEntry{
+			modelOutputs: []cachedModelOutput{{
+				target:  svc.cfg.Models[1], // model-b
+				rawText: `{"opportunities":[],"evolution_risks":[]}`,
+			}},
+		})
+		if _, ok := svc.intel.getCachedReasoning(kPinA, map[string]bool{"model-a": true}); ok {
+			t.Fatalf("expected getCachedReasoning to reject cached contributor model-b when only model-a is allowed")
+		}
+		if _, ok := svc.intel.getCachedReasoning(kPinA, map[string]bool{"model-a": true, "model-b": true}); !ok {
+			t.Fatalf("expected getCachedReasoning to accept cached contributor model-b when model-b is in allowed candidates")
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		action       string
+		targets      []string
+		failStatus1  int
+		failStatus2  int
+	}{
+		{name: "discover_500", action: transport.ProjectActionDiscover, failStatus1: http.StatusInternalServerError, failStatus2: http.StatusForbidden},
+		{name: "discover_403", action: transport.ProjectActionDiscover, failStatus1: http.StatusForbidden, failStatus2: http.StatusForbidden},
+		{name: "understand_403", action: transport.ProjectActionUnderstand, failStatus1: http.StatusForbidden, failStatus2: http.StatusForbidden},
+		{name: "impact_403", action: transport.ProjectActionImpact, targets: []string{"pkg/app.go"}, failStatus1: http.StatusForbidden, failStatus2: http.StatusForbidden},
+	} {
+		t.Run(tc.name+"_transient_failover_not_cached_and_recovery_calls_A", func(t *testing.T) {
+			ws := setupWS(t)
+			svc, failStatusA, callsA, callsB := newFailoverService(t, tc.failStatus1)
+
+			autoReq := transport.ProjectRequest{
+				Action:         tc.action,
+				WorkspacePath:  ws,
+				TargetPaths:    tc.targets,
+				CallerFamily:   "anthropic",
+				ReasoningDepth: types.WorkflowDepthStandard,
+				UseModel:       true,
+				CostBudgetUSD:  5.0,
+				Detail:         "full",
+			}
+
+			// 1. Auto selection schedules model-a with fallback model-b; A fails transiently -> B wins, MUST NOT cache.
+			r1, err := svc.ProjectWithHost(context.Background(), autoReq, "", nil)
+			if err != nil {
+				t.Fatalf("auto request 1 failed: %v", err)
+			}
+			if r1.ModelReasoning == nil || r1.ModelReasoning.ReusedCachedSynthesis {
+				t.Fatalf("request 1 should not reuse cache, got %+v", r1.ModelReasoning)
+			}
+			if len(r1.ModelReasoning.IndependentAnalyses) != 1 || r1.ModelReasoning.IndependentAnalyses[0].ModelAlias != "model-b" {
+				t.Fatalf("request 1 expected fallback model-b win, got %+v", r1.ModelReasoning)
+			}
+			if callsA.Load() == 0 || callsB.Load() != 1 {
+				t.Fatalf("request 1 expected calls to both A and B, got A=%d B=%d", callsA.Load(), callsB.Load())
+			}
+
+			// 2. Explicit pin Models: ["model-a"] while A still fails MUST NOT replay B's output from cache!
+			failStatusA.Store(int32(tc.failStatus2))
+			callsABeforePin := callsA.Load()
+			callsBBeforePin := callsB.Load()
+			pinReq := autoReq
+			pinReq.Models = []string{"model-a"}
+			_, pinErr := svc.ProjectWithHost(context.Background(), pinReq, "", nil)
+			if pinErr == nil {
+				t.Fatalf("expected explicit pin Models:[model-a] to attempt model-a and fail instead of replaying model-b")
+			}
+			if callsA.Load() <= callsABeforePin || callsB.Load() != callsBBeforePin {
+				t.Fatalf("explicit pin should hit A without hitting B: A=%d->%d B=%d->%d",
+					callsABeforePin, callsA.Load(), callsBBeforePin, callsB.Load())
+			}
+
+			// 3. A recovers -> next automatic request MUST call A fresh instead of replaying B from cache!
+			failStatusA.Store(0)
+			callsABeforeRec := callsA.Load()
+			callsBBeforeRec := callsB.Load()
+			r3, err := svc.ProjectWithHost(context.Background(), autoReq, "", nil)
+			if err != nil {
+				t.Fatalf("recovered auto request 3 failed: %v", err)
+			}
+			if r3.ModelReasoning == nil || r3.ModelReasoning.ReusedCachedSynthesis {
+				t.Fatalf("request 3 must NOT replay fallback B after A recovers, got %+v", r3.ModelReasoning)
+			}
+			if len(r3.ModelReasoning.IndependentAnalyses) != 1 || r3.ModelReasoning.IndependentAnalyses[0].ModelAlias != "model-a" {
+				t.Fatalf("request 3 expected clean primary model-a win, got %+v", r3.ModelReasoning)
+			}
+			if callsA.Load() != callsABeforeRec+1 || callsB.Load() != callsBBeforeRec {
+				t.Fatalf("request 3 expected 1 call to A and 0 to B, got A=%d->%d B=%d->%d",
+					callsABeforeRec, callsA.Load(), callsBBeforeRec, callsB.Load())
+			}
+
+			// 4. Clean primary win from request 3 IS cached and reused on repeat automatic request!
+			callsABeforeCache := callsA.Load()
+			callsBBeforeCache := callsB.Load()
+			r4, err := svc.ProjectWithHost(context.Background(), autoReq, "", nil)
+			if err != nil {
+				t.Fatalf("cached auto request 4 failed: %v", err)
+			}
+			if callsA.Load() != callsABeforeCache || callsB.Load() != callsBBeforeCache {
+				t.Fatalf("request 4 expected 0 HTTP calls on cached replay, got A=%d->%d B=%d->%d",
+					callsABeforeCache, callsA.Load(), callsBBeforeCache, callsB.Load())
+			}
+			if r4.ModelReasoning == nil || !r4.ModelReasoning.ReusedCachedSynthesis ||
+				len(r4.ModelReasoning.IndependentAnalyses) != 1 || r4.ModelReasoning.IndependentAnalyses[0].ModelAlias != "model-a" {
+				t.Fatalf("request 4 expected cached reuse of model-a, got %+v", r4.ModelReasoning)
+			}
+		})
+	}
+
+	t.Run("intentional_single_model_policy_skip_still_caches_clean_primary_win", func(t *testing.T) {
+		ws := setupWS(t)
+		svc, _, callsA, callsB := newFailoverService(t, 0)
+
+		req := transport.ProjectRequest{
+			Action:         transport.ProjectActionDiscover,
+			WorkspacePath:  ws,
+			CallerFamily:   "anthropic",
+			ReasoningDepth: types.WorkflowDepthStandard,
+			MaxModelCalls:  1,
+			UseModel:       true,
+			CostBudgetUSD:  5.0,
+		}
+		r1, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+		if err != nil {
+			t.Fatalf("single-model request 1 failed: %v", err)
+		}
+		if r1.ModelReasoning == nil || r1.ModelReasoning.ReusedCachedSynthesis || callsA.Load() != 1 || callsB.Load() != 0 {
+			t.Fatalf("unexpected single-model request 1 result: mr=%+v A=%d B=%d", r1.ModelReasoning, callsA.Load(), callsB.Load())
+		}
+		r2, err := svc.ProjectWithHost(context.Background(), req, "", nil)
+		if err != nil {
+			t.Fatalf("single-model request 2 failed: %v", err)
+		}
+		if r2.ModelReasoning == nil || !r2.ModelReasoning.ReusedCachedSynthesis || callsA.Load() != 1 || callsB.Load() != 0 {
+			t.Fatalf("expected clean single-model policy skip to reuse cache with 0 extra calls: mr=%+v A=%d B=%d", r2.ModelReasoning, callsA.Load(), callsB.Load())
 		}
 	})
 }

@@ -102,7 +102,7 @@ func (dc *decisionCoordinator) Decide(ctx context.Context, req transport.DecideR
 		resp.Freshness = dc.evaluateAuditDecisionsFreshness(sess, cs.Decisions)
 		if len(cs.Decisions) > 0 {
 			latest := cs.Decisions[len(cs.Decisions)-1]
-			resp.DecisionBrief = buildDecisionBrief(cs, &latest, latest.ThreadID, latest.ProposalDispositions)
+			resp.DecisionBrief = buildDecisionBrief(cs, &latest, latest.ThreadID, deriveAppliedProposalDispositions(latest, cs.Decisions, cs.Proposals))
 		} else if len(cs.Proposals) > 0 {
 			resp.DecisionBrief = buildDecisionBrief(cs, nil, "", nil)
 		}
@@ -121,8 +121,8 @@ func (dc *decisionCoordinator) Decide(ctx context.Context, req transport.DecideR
 			if rec.ID == decID {
 				cp := types.CloneDecisionRecord(rec)
 				resp := buildDecideResponse(auditID, cs, &cp, nil, detailMode, false, nil)
-				resp.Freshness = dc.evaluateAuditDecisionsFreshness(sess, []types.DecisionRecord{cp})
-				resp.DecisionBrief = buildDecisionBrief(cs, &cp, cp.ThreadID, cp.ProposalDispositions)
+				resp.Freshness = dc.evaluateAuditDecisionsFreshnessForTargets(sess, []types.DecisionRecord{cp}, cs.Decisions)
+				resp.DecisionBrief = buildDecisionBrief(cs, &cp, cp.ThreadID, deriveAppliedProposalDispositions(cp, cs.Decisions, cs.Proposals))
 				return resp, nil
 			}
 		}
@@ -258,6 +258,30 @@ func (dc *decisionCoordinator) recordDecision(
 		return nil, err
 	}
 
+	// Normalize ProposalDispositions ONCE before idempotency fingerprinting, contract capture,
+	// and validation/persistence so conflicting raw keys fail closed deterministically (F-005).
+	normDispositions, nerr := types.NormalizeProposalDispositions(req.ProposalDispositions)
+	if nerr != nil {
+		return nil, nerr
+	}
+	if len(req.ProposalDispositions) > 0 {
+		rawKeys := make([]string, 0, len(req.ProposalDispositions))
+		for k := range req.ProposalDispositions {
+			rawKeys = append(rawKeys, k)
+		}
+		sort.Strings(rawKeys)
+		for _, k := range rawKeys {
+			cleanID := strings.TrimSpace(k)
+			if cleanID == "" {
+				return nil, errors.New("proposal_dispositions cannot contain an empty proposal_id")
+			}
+			if strings.TrimSpace(req.ProposalDispositions[k]) == "" {
+				return nil, fmt.Errorf("invalid proposal disposition %q for proposal %q (expected ACCEPTED|REJECTED|SUPERSEDED|PROPOSED|COUNTERED)", req.ProposalDispositions[k], cleanID)
+			}
+		}
+	}
+	req.ProposalDispositions = normDispositions
+
 	idempKey := strings.TrimSpace(req.IdempotencyKey)
 	opKey := ""
 	idempFP := ""
@@ -290,7 +314,7 @@ func (dc *decisionCoordinator) recordDecision(
 					if existing.ID == prev.ResourceID {
 						cp := types.CloneDecisionRecord(existing)
 						recorded = &cp
-						appliedDispositions = types.CloneStringMap(existing.ProposalDispositions)
+						appliedDispositions = deriveAppliedProposalDispositions(existing, st.Decisions, st.Proposals)
 						replayed = true
 						return nil
 					}
@@ -320,7 +344,7 @@ func (dc *decisionCoordinator) recordDecision(
 			return ferr
 		}
 
-		normDispositions, derr := validateProposalDispositions(req.ProposalDispositions, st.Proposals)
+		validatedDispositions, derr := validateProposalDispositions(req.ProposalDispositions, st.Proposals)
 		if derr != nil {
 			return derr
 		}
@@ -330,7 +354,7 @@ func (dc *decisionCoordinator) recordDecision(
 			ThreadID:             threadID,
 			FindingIDs:           resolvedFindingIDs,
 			ProposalIDs:          req.ProposalIDs,
-			ProposalDispositions: normDispositions,
+			ProposalDispositions: validatedDispositions,
 			Outcome:              req.Outcome,
 			Rationale:            req.Rationale,
 			AcceptedRisks:        req.AcceptedRisks,
@@ -350,7 +374,7 @@ func (dc *decisionCoordinator) recordDecision(
 		// Synchronize linked proposal statuses via explicit disposition table (F-006).
 		// Never guess partial acceptance from ProposalIDs list order.
 		var syncWarns []string
-		appliedDispositions, syncWarns = applyDecisionProposalDispositions(st, rec, normDispositions)
+		appliedDispositions, syncWarns = applyDecisionProposalDispositions(st, rec, validatedDispositions)
 		warnings = append(warnings, syncWarns...)
 
 		// Transition settled thread out of PendingDecisionThreadIDs cleanly.
@@ -680,6 +704,44 @@ func collectDecisionTaskAffectedPaths(sb *sandbox.Sandbox, cs *persistence.Colla
 	return out
 }
 
+// linkedProposalIDs returns the sorted, deduplicated union of ProposalIDs and
+// ProposalDispositions keys so baseline capture, KG projection, and supersession
+// treat disposition-linked proposals identically to ProposalIDs.
+func linkedProposalIDs(proposalIDs []string, dispositions map[string]string) []string {
+	if len(proposalIDs) == 0 && len(dispositions) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(proposalIDs)+len(dispositions))
+	out := make([]string, 0, len(proposalIDs)+len(dispositions))
+	for _, raw := range proposalIDs {
+		pid := strings.TrimSpace(raw)
+		if pid == "" {
+			continue
+		}
+		if _, dup := seen[pid]; dup {
+			continue
+		}
+		seen[pid] = struct{}{}
+		out = append(out, pid)
+	}
+	for raw := range dispositions {
+		pid := strings.TrimSpace(raw)
+		if pid == "" {
+			continue
+		}
+		if _, dup := seen[pid]; dup {
+			continue
+		}
+		seen[pid] = struct{}{}
+		out = append(out, pid)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
 // collectDecisionCandidatePaths extracts strictly structured candidate paths from a committed
 // DecisionRecord's findings, proposals, threads, and decision-bound tasks; unverified free-text
 // Rationale is never inspected.
@@ -749,16 +811,13 @@ func collectDecisionCandidatePathsWithSandbox(
 
 	addFindingIDs(dec.FindingIDs)
 
-	if len(dec.ProposalIDs) > 0 && (len(cs.Proposals) > 0 || (resolver != nil && resolver.markMissingProposalUnresolved)) {
+	linkedProps := linkedProposalIDs(dec.ProposalIDs, dec.ProposalDispositions)
+	if len(linkedProps) > 0 && (len(cs.Proposals) > 0 || (resolver != nil && resolver.markMissingProposalUnresolved)) {
 		propByID := make(map[string]types.TechnicalProposal, len(cs.Proposals))
 		for _, p := range cs.Proposals {
 			propByID[p.ID] = p
 		}
-		for _, pid := range dec.ProposalIDs {
-			pid = strings.TrimSpace(pid)
-			if pid == "" {
-				continue
-			}
+		for _, pid := range linkedProps {
 			p, ok := propByID[pid]
 			if !ok {
 				if resolver != nil && resolver.markMissingProposalUnresolved {
@@ -775,7 +834,7 @@ func collectDecisionCandidatePathsWithSandbox(
 		}
 	}
 
-	if len(dec.FindingIDs) == 0 && len(dec.ProposalIDs) == 0 && strings.TrimSpace(dec.ThreadID) != "" {
+	if len(dec.FindingIDs) == 0 && len(linkedProps) == 0 && strings.TrimSpace(dec.ThreadID) != "" {
 		if idx := findThreadIdxByID(cs.Threads, strings.TrimSpace(dec.ThreadID)); idx >= 0 {
 			addFindingIDs(cs.Threads[idx].FindingIDs)
 		}
@@ -1075,10 +1134,11 @@ func (dc *decisionCoordinator) captureSessionLiveSnapshotAndContracts(
 	ensureCollabInitializedWithSession(cs, sess, time.Now().UTC())
 	resolvedFindingIDs, _ := resolveAndValidateFindingIDs(req.FindingIDs, cs.Enrichments)
 	probeDec := types.DecisionRecord{
-		AuditID:     auditID,
-		ThreadID:    strings.TrimSpace(req.ThreadID),
-		FindingIDs:  resolvedFindingIDs,
-		ProposalIDs: req.ProposalIDs,
+		AuditID:              auditID,
+		ThreadID:             strings.TrimSpace(req.ThreadID),
+		FindingIDs:           resolvedFindingIDs,
+		ProposalIDs:          req.ProposalIDs,
+		ProposalDispositions: req.ProposalDispositions,
 	}
 	resolver := buildDecisionCandidatePathResolver(sess, cs)
 	rawPaths := collectDecisionCandidatePathsWithSandbox(sb, cs, probeDec, resolver)
@@ -1119,8 +1179,19 @@ func (dc *decisionCoordinator) evaluateAuditDecisionsFreshness(
 	sess *persistence.Session,
 	decisions []types.DecisionRecord,
 ) *types.DecisionFreshnessReport {
+	return dc.evaluateAuditDecisionsFreshnessForTargets(sess, decisions, decisions)
+}
+
+func (dc *decisionCoordinator) evaluateAuditDecisionsFreshnessForTargets(
+	sess *persistence.Session,
+	targetDecisions []types.DecisionRecord,
+	allDecisions []types.DecisionRecord,
+) *types.DecisionFreshnessReport {
 	if sess == nil {
 		return nil
+	}
+	if len(allDecisions) == 0 {
+		allDecisions = targetDecisions
 	}
 	liveSHA, liveFmt := captureSessionLiveSnapshotWithFormat(dc.cfg, sess)
 	liveFPv2 := ""
@@ -1129,9 +1200,9 @@ func (dc *decisionCoordinator) evaluateAuditDecisionsFreshness(
 	}
 	ws := session.ResolveSessionWorkspace(sess)
 	sb := openSessionSandboxReadOnly(dc.cfg, ws)
-	entries := make([]types.DecisionFreshnessStatus, 0, len(decisions))
-	for _, rec := range decisions {
-		entries = append(entries, intel.EvaluateDecisionFreshnessAgainstSandbox(sb, rec, decisions, liveFPv2))
+	entries := make([]types.DecisionFreshnessStatus, 0, len(targetDecisions))
+	for _, rec := range targetDecisions {
+		entries = append(entries, intel.EvaluateDecisionFreshnessAgainstSandbox(sb, rec, allDecisions, liveFPv2))
 	}
 	return &types.DecisionFreshnessReport{
 		LiveCodeAuthoritative: true,
@@ -1142,20 +1213,24 @@ func (dc *decisionCoordinator) evaluateAuditDecisionsFreshness(
 }
 
 func validateProposalDispositions(
-	raw map[string]string,
+	normalized map[string]string,
 	proposals []types.TechnicalProposal,
 ) (map[string]string, error) {
-	if len(raw) == 0 {
+	if len(normalized) == 0 {
 		return nil, nil
 	}
 	propSet := make(map[string]bool, len(proposals))
 	for _, p := range proposals {
 		propSet[p.ID] = true
 	}
-	out := make(map[string]string, len(raw))
-	for pid, status := range raw {
-		cleanID := strings.TrimSpace(pid)
-		cleanSt := strings.ToUpper(strings.TrimSpace(status))
+	pids := make([]string, 0, len(normalized))
+	for pid := range normalized {
+		pids = append(pids, pid)
+	}
+	sort.Strings(pids)
+	out := make(map[string]string, len(normalized))
+	for _, cleanID := range pids {
+		cleanSt := normalized[cleanID]
 		if cleanID == "" {
 			return nil, errors.New("proposal_dispositions cannot contain an empty proposal_id")
 		}
@@ -1165,33 +1240,103 @@ func validateProposalDispositions(
 		switch cleanSt {
 		case "ACCEPTED", "REJECTED", "SUPERSEDED", "PROPOSED", "COUNTERED":
 		default:
-			return nil, fmt.Errorf("invalid proposal disposition %q for proposal %q (expected ACCEPTED|REJECTED|SUPERSEDED|PROPOSED|COUNTERED)", status, cleanID)
+			return nil, fmt.Errorf("invalid proposal disposition %q for proposal %q (expected ACCEPTED|REJECTED|SUPERSEDED|PROPOSED|COUNTERED)", cleanSt, cleanID)
 		}
 		out[cleanID] = cleanSt
 	}
 	return out, nil
 }
 
-func applyDecisionProposalDispositions(
-	st *persistence.CollabState,
-	rec types.DecisionRecord,
-	explicitDispositions map[string]string,
-) (map[string]string, []string) {
-	if st == nil {
-		return nil, nil
+// decisionAssignedProposalStatus mirrors steps 1 and 2 of applyDecisionProposalDispositions
+// to return the normalized proposal status explicitly assigned to pid by dec (or "" if dec
+// left pid unchanged).
+func decisionAssignedProposalStatus(dec types.DecisionRecord, pid string) string {
+	pid = strings.TrimSpace(pid)
+	if pid == "" {
+		return ""
 	}
-	propIdxByID := make(map[string]int, len(st.Proposals))
-	for i, p := range st.Proposals {
-		propIdxByID[p.ID] = i
+	if len(dec.ProposalDispositions) > 0 {
+		if st, ok := dec.ProposalDispositions[pid]; ok && strings.TrimSpace(st) != "" {
+			return strings.ToUpper(strings.TrimSpace(st))
+		}
+		if norm, err := types.NormalizeProposalDispositions(dec.ProposalDispositions); err == nil {
+			if st, ok := norm[pid]; ok && strings.TrimSpace(st) != "" {
+				return strings.ToUpper(strings.TrimSpace(st))
+			}
+		}
+	}
+	for _, rawPID := range dec.ProposalIDs {
+		if strings.TrimSpace(rawPID) != pid {
+			continue
+		}
+		switch dec.Outcome {
+		case types.DecisionAccept:
+			return "ACCEPTED"
+		case types.DecisionReject:
+			return "REJECTED"
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// proposalCurrentAcceptorDecisionID traces decisions in recorded chronological order (up to
+// excludeDecisionID) to identify which DecisionRecord ID supplied pid's current active
+// "ACCEPTED" status, accounting for later explicit dispositions and prior supersessions.
+func proposalCurrentAcceptorDecisionID(decisions []types.DecisionRecord, pid, excludeDecisionID string) string {
+	pid = strings.TrimSpace(pid)
+	if pid == "" {
+		return ""
+	}
+	excludeDecisionID = strings.TrimSpace(excludeDecisionID)
+	simStatus := ""
+	acceptorID := ""
+	for _, dec := range decisions {
+		if excludeDecisionID != "" && dec.ID == excludeDecisionID {
+			break
+		}
+		if assigned := decisionAssignedProposalStatus(dec, pid); assigned != "" {
+			simStatus = assigned
+			if assigned == "ACCEPTED" {
+				acceptorID = dec.ID
+			} else {
+				acceptorID = ""
+			}
+			continue
+		}
+		if supID := strings.TrimSpace(dec.SupersedesDecisionID); supID != "" {
+			if simStatus == "ACCEPTED" && acceptorID != "" && supID == acceptorID {
+				simStatus = "SUPERSEDED"
+				acceptorID = ""
+			}
+		}
+	}
+	if simStatus != "ACCEPTED" {
+		return ""
+	}
+	return acceptorID
+}
+
+func computeDecisionProposalDispositions(
+	rec types.DecisionRecord,
+	allDecisions []types.DecisionRecord,
+	proposals []types.TechnicalProposal,
+	explicitDispositions map[string]string,
+	liveStatusByID map[string]string,
+) (map[string]string, bool) {
+	propSet := make(map[string]bool, len(proposals))
+	for _, p := range proposals {
+		propSet[p.ID] = true
 	}
 	applied := map[string]string{}
-	var warnings []string
 
 	// 1. Apply validated explicit proposal_dispositions first.
-	for pid, status := range explicitDispositions {
-		if idx, ok := propIdxByID[pid]; ok {
-			st.Proposals[idx].Status = status
-			applied[pid] = status
+	if norm, err := types.NormalizeProposalDispositions(explicitDispositions); err == nil {
+		for pid, status := range norm {
+			if propSet[pid] {
+				applied[pid] = status
+			}
 		}
 	}
 
@@ -1205,16 +1350,13 @@ func applyDecisionProposalDispositions(
 		if _, alreadySet := applied[pid]; alreadySet {
 			continue
 		}
-		idx, ok := propIdxByID[pid]
-		if !ok {
+		if !propSet[pid] {
 			continue
 		}
 		switch rec.Outcome {
 		case types.DecisionAccept:
-			st.Proposals[idx].Status = "ACCEPTED"
 			applied[pid] = "ACCEPTED"
 		case types.DecisionReject:
-			st.Proposals[idx].Status = "REJECTED"
 			applied[pid] = "REJECTED"
 		case types.DecisionDefer, types.DecisionNeedsMoreEvidence:
 			// Explicitly leave proposal status unchanged.
@@ -1223,35 +1365,83 @@ func applyDecisionProposalDispositions(
 			partialUnmapped = true
 		}
 	}
-	if partialUnmapped {
-		warnings = append(warnings, "PARTIAL_ACCEPT without explicit proposal_dispositions leaves unmapped proposal statuses unchanged")
-	}
 
 	// 3. When superseding a prior decision, mark previously ACCEPTED proposals from that decision
-	// as SUPERSEDED unless explicitly re-accepted in this decision.
+	// as SUPERSEDED only when this decision leaves them unmapped, they are currently ACCEPTED,
+	// and the superseded decision is the one that supplied their active ACCEPTED status.
 	if supID := strings.TrimSpace(rec.SupersedesDecisionID); supID != "" {
-		for _, prev := range st.Decisions {
-			if prev.ID != supID {
-				continue
+		var superseded *types.DecisionRecord
+		for i := range allDecisions {
+			if rec.ID != "" && allDecisions[i].ID == rec.ID {
+				break
 			}
-			for _, pid := range prev.ProposalIDs {
-				pid = strings.TrimSpace(pid)
-				if applied[pid] == "ACCEPTED" {
+			if allDecisions[i].ID == supID {
+				superseded = &allDecisions[i]
+				break
+			}
+		}
+		if superseded != nil {
+			for _, pid := range linkedProposalIDs(superseded.ProposalIDs, superseded.ProposalDispositions) {
+				if _, mapped := applied[pid]; mapped {
 					continue
 				}
-				if idx, ok := propIdxByID[pid]; ok && st.Proposals[idx].Status == "ACCEPTED" {
-					st.Proposals[idx].Status = "SUPERSEDED"
-					if _, exists := applied[pid]; !exists {
-						applied[pid] = "SUPERSEDED"
-					}
+				if !propSet[pid] {
+					continue
 				}
+				if liveStatusByID != nil && liveStatusByID[pid] != "ACCEPTED" {
+					continue
+				}
+				if decisionAssignedProposalStatus(*superseded, pid) != "ACCEPTED" {
+					continue
+				}
+				if proposalCurrentAcceptorDecisionID(allDecisions, pid, rec.ID) != superseded.ID {
+					continue
+				}
+				applied[pid] = "SUPERSEDED"
 			}
-			break
 		}
 	}
 
 	if len(applied) == 0 {
-		return nil, warnings
+		return nil, partialUnmapped
+	}
+	return applied, partialUnmapped
+}
+
+// deriveAppliedProposalDispositions deterministically reconstructs the exact proposal
+// dispositions applied when rec was recorded given its preceding history in allDecisions.
+func deriveAppliedProposalDispositions(
+	rec types.DecisionRecord,
+	allDecisions []types.DecisionRecord,
+	proposals []types.TechnicalProposal,
+) map[string]string {
+	applied, _ := computeDecisionProposalDispositions(rec, allDecisions, proposals, rec.ProposalDispositions, nil)
+	return applied
+}
+
+func applyDecisionProposalDispositions(
+	st *persistence.CollabState,
+	rec types.DecisionRecord,
+	explicitDispositions map[string]string,
+) (map[string]string, []string) {
+	if st == nil {
+		return nil, nil
+	}
+	propIdxByID := make(map[string]int, len(st.Proposals))
+	liveStatusByID := make(map[string]string, len(st.Proposals))
+	for i, p := range st.Proposals {
+		propIdxByID[p.ID] = i
+		liveStatusByID[p.ID] = p.Status
+	}
+	applied, partialUnmapped := computeDecisionProposalDispositions(rec, st.Decisions, st.Proposals, explicitDispositions, liveStatusByID)
+	for pid, status := range applied {
+		if idx, ok := propIdxByID[pid]; ok {
+			st.Proposals[idx].Status = status
+		}
+	}
+	var warnings []string
+	if partialUnmapped {
+		warnings = append(warnings, "PARTIAL_ACCEPT without explicit proposal_dispositions leaves unmapped proposal statuses unchanged")
 	}
 	return applied, warnings
 }
@@ -1291,11 +1481,8 @@ func buildDecisionBrief(
 	if cs != nil {
 		wantProp := map[string]bool{}
 		if dec != nil {
-			for _, pid := range dec.ProposalIDs {
-				wantProp[strings.TrimSpace(pid)] = true
-			}
-			for pid := range dec.ProposalDispositions {
-				wantProp[strings.TrimSpace(pid)] = true
+			for _, pid := range linkedProposalIDs(dec.ProposalIDs, dec.ProposalDispositions) {
+				wantProp[pid] = true
 			}
 		}
 		var confSum float64
@@ -1367,10 +1554,7 @@ func cloneDecisionRecords(in []types.DecisionRecord) []types.DecisionRecord {
 func computeDecideRequestFingerprint(req transport.DecideRequest) string {
 	var normDispositions map[string]string
 	if len(req.ProposalDispositions) > 0 {
-		normDispositions = make(map[string]string, len(req.ProposalDispositions))
-		for k, v := range req.ProposalDispositions {
-			normDispositions[strings.TrimSpace(k)] = strings.ToUpper(strings.TrimSpace(v))
-		}
+		normDispositions = types.CloneStringMap(req.ProposalDispositions)
 	}
 	canonical := transport.DecideRequest{
 		Action:               strings.ToLower(strings.TrimSpace(req.Action)),

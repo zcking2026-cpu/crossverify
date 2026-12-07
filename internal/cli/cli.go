@@ -1261,17 +1261,109 @@ func singleLineRedacted(s string) string {
 	return strings.TrimSpace(redacted)
 }
 
+func redactStringMapForCLI(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[redactCLIString(k)] = redactCLIString(v)
+	}
+	return out
+}
+
+func redactAlternativeEvaluationForCLI(ev *types.AlternativeEvaluation) *types.AlternativeEvaluation {
+	if ev == nil {
+		return nil
+	}
+	cp := *ev
+	cp.SupportingEvidence = redactStringSlice(ev.SupportingEvidence)
+	cp.Advantages = redactStringSlice(ev.Advantages)
+	cp.Disadvantages = redactStringSlice(ev.Disadvantages)
+	cp.HiddenDependencies = redactStringSlice(ev.HiddenDependencies)
+	cp.LongTermConsequences = redactStringSlice(ev.LongTermConsequences)
+	cp.UnresolvedUncertainties = redactStringSlice(ev.UnresolvedUncertainties)
+	return &cp
+}
+
+func redactDecisionBriefForCLI(brief *types.DecisionBrief) *types.DecisionBrief {
+	if brief == nil {
+		return nil
+	}
+	cp := *brief
+	cp.DecisionAuthority = redactCLIString(cp.DecisionAuthority)
+	cp.DecisionID = redactCLIString(cp.DecisionID)
+	cp.Outcome = types.DecisionOutcome(redactCLIString(string(cp.Outcome)))
+	if brief.AlternativesEvaluated != nil {
+		cp.AlternativesEvaluated = make([]types.AlternativeComparisonRow, len(brief.AlternativesEvaluated))
+		for i, row := range brief.AlternativesEvaluated {
+			row.ProposalID = redactCLIString(row.ProposalID)
+			row.Title = redactCLIString(row.Title)
+			row.Status = redactCLIString(row.Status)
+			row.Author = redactCLIString(row.Author)
+			row.Evaluation = redactAlternativeEvaluationForCLI(row.Evaluation)
+			cp.AlternativesEvaluated[i] = row
+		}
+	}
+	cp.SupportingEvidence = redactStringSlice(brief.SupportingEvidence)
+	cp.Advantages = redactStringSlice(brief.Advantages)
+	cp.Disadvantages = redactStringSlice(brief.Disadvantages)
+	cp.HiddenDependencies = redactStringSlice(brief.HiddenDependencies)
+	cp.LongTermConsequences = redactStringSlice(brief.LongTermConsequences)
+	cp.RejectedAlternatives = redactStringSlice(brief.RejectedAlternatives)
+	cp.UnresolvedUncertainties = redactStringSlice(brief.UnresolvedUncertainties)
+	cp.ProposalDispositionsUsed = redactStringMapForCLI(brief.ProposalDispositionsUsed)
+	return &cp
+}
+
+func redactDecisionFreshnessForCLI(rep *types.DecisionFreshnessReport) *types.DecisionFreshnessReport {
+	if rep == nil {
+		return nil
+	}
+	cp := *rep
+	cp.LiveSnapshotFormat = redactCLIString(cp.LiveSnapshotFormat)
+	cp.LiveSnapshotSHA = redactCLIString(cp.LiveSnapshotSHA)
+	if rep.Entries != nil {
+		cp.Entries = make([]types.DecisionFreshnessStatus, len(rep.Entries))
+		for i, e := range rep.Entries {
+			e.DecisionID = redactCLIString(e.DecisionID)
+			e.Outcome = redactCLIString(e.Outcome)
+			e.StaleReason = redactCLIString(e.StaleReason)
+			e.SupersededBy = redactCLIString(e.SupersededBy)
+			e.SnapshotFormat = redactCLIString(e.SnapshotFormat)
+			e.SnapshotComparison = redactCLIString(e.SnapshotComparison)
+			e.ContractComparison = redactCLIString(e.ContractComparison)
+			e.ChangedPaths = redactStringSlice(e.ChangedPaths)
+			cp.Entries[i] = e
+		}
+	}
+	return &cp
+}
+
 func redactDecisionRecordForCLI(rec types.DecisionRecord) types.DecisionRecord {
 	rec.ID = redactCLIString(rec.ID)
 	rec.AuditID = redactCLIString(rec.AuditID)
 	rec.ThreadID = redactCLIString(rec.ThreadID)
 	rec.FindingIDs = redactStringSlice(rec.FindingIDs)
 	rec.ProposalIDs = redactStringSlice(rec.ProposalIDs)
+	rec.ProposalDispositions = redactStringMapForCLI(rec.ProposalDispositions)
 	rec.Outcome = types.DecisionOutcome(redactCLIString(string(rec.Outcome)))
 	rec.Rationale = redactCLIString(rec.Rationale)
 	rec.AcceptedRisks = redactStringSlice(rec.AcceptedRisks)
 	rec.RejectedAlternatives = redactStringSlice(rec.RejectedAlternatives)
 	rec.SnapshotSHA = redactCLIString(rec.SnapshotSHA)
+	rec.SnapshotFormat = redactCLIString(rec.SnapshotFormat)
+	if rec.ContractBaseline != nil {
+		base := make([]types.DecisionContractSignature, len(rec.ContractBaseline))
+		for i, c := range rec.ContractBaseline {
+			c.Path = redactCLIString(c.Path)
+			c.FileSHA256 = redactCLIString(c.FileSHA256)
+			c.ExportedSignatureDigest = redactCLIString(c.ExportedSignatureDigest)
+			base[i] = c
+		}
+		rec.ContractBaseline = base
+	}
+	rec.Evaluation = redactAlternativeEvaluationForCLI(rec.Evaluation)
 	rec.SupersedesDecisionID = redactCLIString(rec.SupersedesDecisionID)
 	rec.Author = redactCLIString(rec.Author)
 	rec.RecordDigest = redactCLIString(rec.RecordDigest)
@@ -1295,6 +1387,8 @@ func redactDecideResponseForCLI(resp *transport.DecideResponse) *transport.Decid
 			cp.Decisions[i] = redactDecisionRecordForCLI(d)
 		}
 	}
+	cp.DecisionBrief = redactDecisionBriefForCLI(resp.DecisionBrief)
+	cp.Freshness = redactDecisionFreshnessForCLI(resp.Freshness)
 	cp.NextAction = redactCLIString(cp.NextAction)
 	cp.Warnings = redactStringSlice(resp.Warnings)
 	return &cp

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"crossverify/internal/sandbox"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
 )
@@ -137,5 +138,352 @@ func TestPhase7CLIProjectFlagsRedactionAndRendering(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Knowledge Quality:") {
 		t.Fatalf("expected Knowledge Quality line in project improve output, got:\n%s", out.String())
+	}
+}
+
+func TestPhase7CLIProjectHumanReasoningTraceAndRedaction(t *testing.T) {
+	isolateCLIGCOperatorEnv(t)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/tracedemo\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	sessDir := t.TempDir()
+
+	// 1. Human-readable opt-out flows (ModelReasoning == nil, ReasoningTrace populated)
+	//    across discover (--use-model=false and --disable-model), understand, impact, and improve.
+	optOutCases := []struct {
+		name       string
+		args       []string
+		wantReason string
+	}{
+		{
+			name: "discover_use_model_false",
+			args: []string{
+				"discover",
+				"-w", ws,
+				"--sessions-dir", sessDir,
+				"--task-type", "ARCHITECTURE_REVIEW",
+				"--adaptive=true",
+				"--use-model=false",
+			},
+			wantReason: "disabled_by_caller",
+		},
+		{
+			name: "discover_disable_model",
+			args: []string{
+				"discover",
+				"-w", ws,
+				"--sessions-dir", sessDir,
+				"--disable-model",
+			},
+			wantReason: "disabled_by_caller",
+		},
+		{
+			name: "understand_use_model_false",
+			args: []string{
+				"understand",
+				"-w", ws,
+				"--sessions-dir", sessDir,
+				"--use-model=false",
+			},
+			wantReason: "disabled_by_caller",
+		},
+		{
+			name: "impact_use_model_false",
+			args: []string{
+				"impact",
+				"-w", ws,
+				"--sessions-dir", sessDir,
+				"--target-paths", "main.go",
+				"--use-model=false",
+			},
+			wantReason: "disabled_by_caller",
+		},
+		{
+			name: "improve_static_scan",
+			args: []string{
+				"improve",
+				"-w", ws,
+				"--sessions-dir", sessDir,
+			},
+			wantReason: "static_continuous_improvement_scan",
+		},
+	}
+
+	for _, tc := range optOutCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := runProject(context.Background(), tc.args, &out, &errBuf)
+			if code != 0 {
+				t.Fatalf("%s failed (code=%d): stderr=%s", tc.name, code, errBuf.String())
+			}
+			humanOut := out.String()
+			if strings.Contains(humanOut, "Model Reasoning:") {
+				t.Fatalf("%s unexpectedly rendered Model Reasoning section in static opt-out mode:\n%s", tc.name, humanOut)
+			}
+			for _, want := range []string{
+				"Reasoning Trace:",
+				"- static_graph [executed]",
+				"- model_reasoning [skipped]",
+				"reason=" + tc.wantReason,
+			} {
+				if !strings.Contains(humanOut, want) {
+					t.Fatalf("%s human output missing %q:\n%s", tc.name, want, humanOut)
+				}
+			}
+		})
+	}
+
+	// 2. Fallback to ModelReasoning.ExecutedLayers when ReasoningTrace is empty,
+	//    verifying layer name, status, optional models, duration (>0 only), and reason.
+	var fallbackBuf bytes.Buffer
+	printProjectResult(&fallbackBuf, &transport.ProjectResponse{
+		Action:        transport.ProjectActionDiscover,
+		WorkspaceHash: "ws_trace_fallback",
+		ModelReasoning: &types.ModelReasoningSummary{
+			Mode:           "multi_model",
+			TriggerMode:    "explicit",
+			ReasoningDepth: "deep",
+			CallsUsed:      2,
+			ExecutedLayers: []types.ReasoningLayerRecord{
+				{
+					Layer:      "static_graph",
+					Status:     "executed",
+					DurationMs: 0, // omitted when <= 0
+				},
+				{
+					Layer:      "primary_model",
+					Status:     "executed",
+					ModelsUsed: []string{"gpt-5.4", "claude-4"},
+					DurationMs: 325,
+				},
+				{
+					Layer:  "evidence_rebuttal",
+					Status: "skipped",
+					Reason: "max_model_calls_cap",
+				},
+			},
+		},
+	}, "full", false)
+	fallbackOut := fallbackBuf.String()
+	for _, want := range []string{
+		"Reasoning Trace:",
+		"  - static_graph [executed]\n",
+		"  - primary_model [executed] | models=gpt-5.4, claude-4 | duration=325ms\n",
+		"  - evidence_rebuttal [skipped] | reason=max_model_calls_cap\n",
+	} {
+		if !strings.Contains(fallbackOut, want) {
+			t.Fatalf("fallback human output missing %q:\n%s", want, fallbackOut)
+		}
+	}
+	if strings.Contains(fallbackOut, "duration=0ms") {
+		t.Fatalf("duration=0ms must be omitted when DurationMs <= 0:\n%s", fallbackOut)
+	}
+	if strings.Count(fallbackOut, "Reasoning Trace:") != 1 {
+		t.Fatalf("expected exactly one Reasoning Trace section:\n%s", fallbackOut)
+	}
+
+	// 3. Prefer ReasoningTrace over ModelReasoning.ExecutedLayers when both are present (no duplication).
+	var preferBuf bytes.Buffer
+	printProjectResult(&preferBuf, &transport.ProjectResponse{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspaceHash: "ws_trace_prefer",
+		ReasoningTrace: []types.ReasoningLayerRecord{
+			{Layer: "top_level_layer", Status: "cached", ModelsUsed: []string{"rA"}, DurationMs: 12},
+		},
+		ModelReasoning: &types.ModelReasoningSummary{
+			Mode: "single_model",
+			ExecutedLayers: []types.ReasoningLayerRecord{
+				{Layer: "fallback_only_layer", Status: "executed"},
+			},
+		},
+	}, "compact", false)
+	preferOut := preferBuf.String()
+	if !strings.Contains(preferOut, "top_level_layer [cached] | models=rA | duration=12ms") {
+		t.Fatalf("expected top-level ReasoningTrace to render:\n%s", preferOut)
+	}
+	if strings.Contains(preferOut, "fallback_only_layer") {
+		t.Fatalf("expected ReasoningTrace to take precedence over ModelReasoning.ExecutedLayers:\n%s", preferOut)
+	}
+
+	// 4. Secret redaction in human-readable Reasoning Trace across all text fields
+	//    (both direct ReasoningTrace and fallback ExecutedLayers).
+	const (
+		skSentinel     = "sk-proj-TraceSecretOpenAIKey1234567890AB"
+		ghpSentinel    = "ghp_TraceSecretGitHubToken1234567890"
+		bearerSentinel = "TraceSecretBearerToken987654321"
+		pemBody        = "MIIEpAIBAAKCAQEA0123456789abcdefTRACEKEY"
+		pemSentinel    = "-----BEGIN RSA PRIVATE KEY-----\n" + pemBody + "\n-----END RSA PRIVATE KEY-----"
+	)
+	sentinels := []string{skSentinel, ghpSentinel, bearerSentinel, pemBody}
+
+	redactionCases := []struct {
+		name string
+		resp *transport.ProjectResponse
+	}{
+		{
+			name: "direct_reasoning_trace",
+			resp: &transport.ProjectResponse{
+				Action:        transport.ProjectActionDiscover,
+				WorkspaceHash: "ws_redact_direct",
+				ReasoningTrace: []types.ReasoningLayerRecord{
+					{
+						Layer:      "layer-" + ghpSentinel,
+						Status:     "degraded-" + skSentinel,
+						ModelsUsed: []string{"model-" + skSentinel, "Authorization: Bearer " + bearerSentinel},
+						DurationMs: 42,
+						Reason:     "provider failed with " + skSentinel + " and Authorization: Bearer " + bearerSentinel + "\n" + pemSentinel,
+					},
+				},
+			},
+		},
+		{
+			name: "fallback_executed_layers",
+			resp: &transport.ProjectResponse{
+				Action:        transport.ProjectActionImpact,
+				WorkspaceHash: "ws_redact_fallback",
+				ModelReasoning: &types.ModelReasoningSummary{
+					Mode: "static_only_degraded",
+					ExecutedLayers: []types.ReasoningLayerRecord{
+						{
+							Layer:      "model_reasoning",
+							Status:     "degraded",
+							ModelsUsed: []string{"alias-" + ghpSentinel},
+							DurationMs: 17,
+							Reason:     "upstream error: " + skSentinel + "\n" + pemSentinel,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range redactionCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			printProjectResult(&buf, tc.resp, "full", false)
+			got := buf.String()
+			if !strings.Contains(got, "Reasoning Trace:") {
+				t.Fatalf("%s expected Reasoning Trace section:\n%s", tc.name, got)
+			}
+			if !strings.Contains(got, sandbox.RedactionMarker) {
+				t.Fatalf("%s expected %s marker in human output:\n%s", tc.name, sandbox.RedactionMarker, got)
+			}
+			for _, secret := range sentinels {
+				if strings.Contains(got, secret) {
+					t.Fatalf("%s leaked sentinel secret %q in human output:\n%s", tc.name, secret, got)
+				}
+			}
+		})
+	}
+}
+
+func TestPhase7CLIProjectImproveStaticOnlyValidationAndHelp(t *testing.T) {
+	isolateCLIGCOperatorEnv(t)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/improveguard\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	base := t.TempDir()
+	nonexistentSess := filepath.Join(base, "never_created_sessions")
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", nonexistentSess)
+	t.Setenv("CROSSVERIFY_CONFIG", filepath.Join(base, "nonexistent_config.yaml"))
+
+	// 1. Disallowed model flags fail fast at shared validation (exit 2) before touching config or store.
+	rejectCases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{
+			name:    "improve_use_model",
+			args:    []string{"improve", "-w", ws, "--sessions-dir", nonexistentSess, "--use-model"},
+			wantSub: `action "improve" is strictly static and does not support use_model=true`,
+		},
+		{
+			name:    "improve_adaptive_true",
+			args:    []string{"improve", "-w", ws, "--sessions-dir", nonexistentSess, "--adaptive=true"},
+			wantSub: `action "improve" is strictly static and does not support adaptive_reasoning=true`,
+		},
+		{
+			name:    "improve_max_model_calls",
+			args:    []string{"improve", "-w", ws, "--sessions-dir", nonexistentSess, "--max-model-calls", "1"},
+			wantSub: `action "improve" is strictly static and does not support max_model_calls`,
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := runProject(context.Background(), tc.args, &out, &errBuf)
+			if code != 2 {
+				t.Fatalf("%s: expected exit 2, got %d (out=%q err=%q)", tc.name, code, out.String(), errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), tc.wantSub) {
+				t.Fatalf("%s: stderr %q missing expected %q", tc.name, errBuf.String(), tc.wantSub)
+			}
+			if _, err := os.Stat(nonexistentSess); !os.IsNotExist(err) {
+				t.Fatalf("%s: rejected invocation must not create sessions dir %s (stat err=%v)", tc.name, nonexistentSess, err)
+			}
+		})
+	}
+
+	// 2. Static opt-out flags and omitted model options succeed without model config and without writing persistent graph state.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "improve_default",
+			args: []string{"improve", "-w", ws, "--sessions-dir", nonexistentSess},
+		},
+		{
+			name: "improve_use_model_false",
+			args: []string{"improve", "-w", ws, "--sessions-dir", nonexistentSess, "--use-model=false"},
+		},
+		{
+			name: "improve_disable_model",
+			args: []string{"improve", "-w", ws, "--sessions-dir", nonexistentSess, "--disable-model"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := runProject(context.Background(), tc.args, &out, &errBuf)
+			if code != 0 {
+				t.Fatalf("%s: expected exit 0, got %d (out=%q err=%q)", tc.name, code, out.String(), errBuf.String())
+			}
+			if !strings.Contains(out.String(), "Improvement Scan: read_only=true | advisory_only=true") {
+				t.Fatalf("%s: expected read-only Improvement Scan output, got:\n%s", tc.name, out.String())
+			}
+			if _, err := os.Stat(nonexistentSess); !os.IsNotExist(err) {
+				t.Fatalf("%s: improve must not write persistent graph/session dirs on disk (%s stat err=%v)", tc.name, nonexistentSess, err)
+			}
+		})
+	}
+
+	// 3. `project --help` documents improve's strictly read-only, static $0 scan and in-memory auto-sync.
+	var helpOut, helpErr bytes.Buffer
+	code := runProject(context.Background(), []string{"--help"}, &helpOut, &helpErr)
+	if code != 0 || helpErr.Len() != 0 {
+		t.Fatalf("project --help failed: code=%d err=%q", code, helpErr.String())
+	}
+	helpText := helpOut.String()
+	for _, want := range []string{
+		"improve",
+		"strictly read-only, static ($0)",
+		"in-memory auto-sync",
+		"never writes persistent graph state",
+	} {
+		if !strings.Contains(helpText, want) {
+			t.Fatalf("project --help missing %q:\n%s", want, helpText)
+		}
 	}
 }

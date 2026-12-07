@@ -264,8 +264,8 @@ func TestAnalyzeImpactMultiPackageGoRepo(t *testing.T) {
 	if impactTestExact(report.RelatedModules.AffectedItems, "pkg/other") {
 		t.Errorf("RelatedModules must not include unrelated pkg/other: %v", report.RelatedModules.AffectedItems)
 	}
-	if report.RelatedModules.EpistemicTier != types.EpistemicConfirmed || report.RelatedModules.Stale {
-		t.Errorf("RelatedModules expected CONFIRMED & Stale=false, got tier=%s stale=%v",
+	if report.RelatedModules.EpistemicTier != types.EpistemicInferred || report.RelatedModules.Stale {
+		t.Errorf("RelatedModules traversing name-resolved EdgeCalls expected INFERRED & Stale=false, got tier=%s stale=%v",
 			report.RelatedModules.EpistemicTier, report.RelatedModules.Stale)
 	}
 
@@ -311,8 +311,8 @@ func TestAnalyzeImpactMultiPackageGoRepo(t *testing.T) {
 		!impactTestContains(report.AffectedTests.AffectedItems, "pkg/consumer/consumer_test.go") {
 		t.Errorf("AffectedTests missing pkg/consumer test: %v", report.AffectedTests.AffectedItems)
 	}
-	if report.AffectedTests.EpistemicTier != types.EpistemicConfirmed || report.AffectedTests.Stale {
-		t.Errorf("AffectedTests expected CONFIRMED & Stale=false, got tier=%s stale=%v",
+	if report.AffectedTests.EpistemicTier != types.EpistemicInferred || report.AffectedTests.Stale {
+		t.Errorf("AffectedTests with symbol-level EdgeTests/EdgeCalls expected INFERRED & Stale=false, got tier=%s stale=%v",
 			report.AffectedTests.EpistemicTier, report.AffectedTests.Stale)
 	}
 	if !impactTestContains(report.Warnings, "zero indexed tests") {
@@ -402,7 +402,38 @@ func TestAnalyzeImpactMultiPackageGoRepo(t *testing.T) {
 }
 
 func TestAnalyzeImpactFullScopeDriftDowngradesExhaustive(t *testing.T) {
-	ws, _ := impactTestBuildMultiPackageRepo(t)
+	// Use an import-only Go workspace (no name-resolved EdgeCalls or symbol EdgeTests)
+	// so clean exhaustive baseline is CONFIRMED and disk drift cleanly downgrades CONFIRMED -> INFERRED.
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/demo\n\ngo 1.24\n",
+		"pkg/core/core.go": `package core
+
+type Account struct {
+	ID string
+}
+
+func SaveAccount(a *Account) error { return nil }
+`,
+		"pkg/consumer/consumer.go": `package consumer
+
+import "example.com/demo/pkg/core"
+
+type ConsumerAccount struct {
+	Core core.Account
+}
+`,
+		"pkg/consumer/consumer_test.go": `package consumer
+
+import "testing"
+
+func TestConsumer(t *testing.T) {}
+`,
+		"pkg/other/other.go": `package other
+
+func Ping() string { return "pong" }
+`,
+	})
 	sb := newTestSandbox(t, ws, nil)
 	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
 		WorkspaceHash: "ws_impact_drift",

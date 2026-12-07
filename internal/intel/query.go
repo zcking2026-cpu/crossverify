@@ -1125,7 +1125,10 @@ func RunQuery(
 		res.Warnings = appendUniqueWarning(res.Warnings, w)
 	}
 	if exhaustiveConfirmed {
-		res.EpistemicTier = types.EpistemicConfirmed
+		res.EpistemicTier = ApplySemanticEpistemicCeiling(types.EpistemicConfirmed, res.Edges)
+		if res.EpistemicTier != types.EpistemicConfirmed {
+			res.Warnings = appendUniqueWarning(res.Warnings, "query traversed inferred or non-authoritative semantic edge; epistemic tier capped below CONFIRMED")
+		}
 	} else {
 		res.EpistemicTier = types.EpistemicInferred
 	}

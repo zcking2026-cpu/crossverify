@@ -103,3 +103,140 @@ func TestPhase7LegacyV1SavedGraphUpgradesOnBothOrchestratorEntryPoints(t *testin
 		t.Fatalf("expected understand auto-upgrade to commit ExtractorVersion=%d, got %d", intel.CurrentGraphExtractorVersion, recAfter.Graph.ExtractorVersion)
 	}
 }
+
+func TestPhase7ResolutionManifestDriftDetectedInBothAutoLoadPaths(t *testing.T) {
+	ws := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/manifestdrift\n\ngo 1.24\n")
+	mustWrite("pkg/a/a.go", "package a\n\nfunc Hello() string { return \"hi\" }\n")
+	mustWrite("web/src/util.ts", "export function greet() { return 'hi'; }\n")
+	mustWrite("web/src/app.ts", "import { greet } from '@alias/util';\nexport const out = greet();\n")
+
+	cfg := config.DefaultConfig()
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	pb := prompts.NewBuilder("")
+	eng := engine.NewMultiProviderEngine(cfg, pb)
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, pb)
+
+	pol, err := config.ResolveWorkspacePolicyStrict(cfg, ws)
+	if err != nil {
+		t.Fatalf("ResolveWorkspacePolicyStrict: %v", err)
+	}
+	sb, err := sandbox.New(filepath.FromSlash(pol.CanonicalWorkspace), nil, pol.DenyGlobs)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+
+	// Initial sync before tsconfig.json or go.work exists.
+	if _, err := svc.Project(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionSync,
+		WorkspacePath: ws,
+	}, nil); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	// 1. Manifest ADDITION (tsconfig.json):
+	//    - ensureGraphForAnalysis(auto_sync=false) must NOT write disk and MUST warn about manifest drift!
+	mustWrite("tsconfig.json", `{"compilerOptions":{"baseUrl":".","paths":{"@alias/*":["web/src/*"]}}}`)
+	autoFalse := false
+	respNoSync, err := svc.Project(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspacePath: ws,
+		AutoSync:      &autoFalse,
+	}, nil)
+	if err != nil {
+		t.Fatalf("understand auto_sync=false after manifest add: %v", err)
+	}
+	foundManifestWarn := false
+	for _, w := range respNoSync.Warnings {
+		if w == "knowledge graph resolution manifests drifted from workspace; run action=sync to refresh" {
+			foundManifestWarn = true
+			break
+		}
+	}
+	if !foundManifestWarn {
+		t.Fatalf("expected manifest drift warning with auto_sync=false, got warnings=%v", respNoSync.Warnings)
+	}
+	recAfterNoSync, err := svc.intel.knowledge.Load(pol.WorkspaceHash)
+	if err != nil {
+		t.Fatalf("Load after auto_sync=false: %v", err)
+	}
+	if recAfterNoSync.Generation != 1 {
+		t.Fatalf("auto_sync=false must not commit graph, got generation=%d", recAfterNoSync.Generation)
+	}
+
+	//    - ensureGraphForAnalysis(auto_sync=true) must detect drift and refresh Generation + ResolutionManifestDigests!
+	if _, err := svc.Project(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspacePath: ws,
+	}, nil); err != nil {
+		t.Fatalf("understand auto_sync=true after manifest add: %v", err)
+	}
+	recAfterAdd, err := svc.intel.knowledge.Load(pol.WorkspaceHash)
+	if err != nil {
+		t.Fatalf("Load after auto_sync=true add: %v", err)
+	}
+	if recAfterAdd.Generation != 2 || recAfterAdd.Graph.ResolutionManifestDigests["tsconfig.json"] == "" {
+		t.Fatalf("expected generation=2 and tsconfig.json digest recorded, got gen=%d digests=%v",
+			recAfterAdd.Generation, recAfterAdd.Graph.ResolutionManifestDigests)
+	}
+	prevTSDigest := recAfterAdd.Graph.ResolutionManifestDigests["tsconfig.json"]
+
+	// 2. Manifest EDIT (tsconfig.json): loadOrSyncStaticGraphForAudit must detect drift and refresh!
+	mustWrite("tsconfig.json", `{"compilerOptions":{"baseUrl":".","paths":{"@alias/*":["web/src/*"],"@other/*":["web/src/*"]}}}`)
+	gAfterEdit, _, err := svc.intel.loadOrSyncStaticGraphForAudit(context.Background(), pol, sb)
+	if err != nil {
+		t.Fatalf("loadOrSyncStaticGraphForAudit after manifest edit: %v", err)
+	}
+	if gAfterEdit.Generation != 3 || gAfterEdit.ResolutionManifestDigests["tsconfig.json"] == prevTSDigest {
+		t.Fatalf("expected audit load to refresh on tsconfig.json edit, got gen=%d digests=%v (prev=%s)",
+			gAfterEdit.Generation, gAfterEdit.ResolutionManifestDigests, prevTSDigest)
+	}
+
+	// 3. Manifest ADDITION + REMOVAL (go.work):
+	//    - ensureGraphForAnalysis detects go.work addition
+	mustWrite("go.work", "go 1.24\n\nuse .\n")
+	if _, err := svc.Project(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil); err != nil {
+		t.Fatalf("discover after go.work add: %v", err)
+	}
+	recAfterGoWorkAdd, err := svc.intel.knowledge.Load(pol.WorkspaceHash)
+	if err != nil {
+		t.Fatalf("Load after go.work add: %v", err)
+	}
+	if recAfterGoWorkAdd.Generation != 4 || recAfterGoWorkAdd.Graph.ResolutionManifestDigests["go.work"] == "" {
+		t.Fatalf("expected generation=4 and go.work digest recorded, got gen=%d digests=%v",
+			recAfterGoWorkAdd.Generation, recAfterGoWorkAdd.Graph.ResolutionManifestDigests)
+	}
+
+	//    - loadOrSyncStaticGraphForAudit detects go.work removal
+	if err := os.Remove(filepath.Join(ws, "go.work")); err != nil {
+		t.Fatalf("remove go.work: %v", err)
+	}
+	gAfterGoWorkDel, _, err := svc.intel.loadOrSyncStaticGraphForAudit(context.Background(), pol, sb)
+	if err != nil {
+		t.Fatalf("loadOrSyncStaticGraphForAudit after go.work removal: %v", err)
+	}
+	if gAfterGoWorkDel.Generation != 5 {
+		t.Fatalf("expected generation=5 after go.work removal, got %d", gAfterGoWorkDel.Generation)
+	}
+	if _, stillPresent := gAfterGoWorkDel.ResolutionManifestDigests["go.work"]; stillPresent {
+		t.Fatalf("expected removed go.work absent from ResolutionManifestDigests, got %v", gAfterGoWorkDel.ResolutionManifestDigests)
+	}
+}

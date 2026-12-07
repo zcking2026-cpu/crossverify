@@ -274,13 +274,18 @@ def list_invoices():
 		t.Fatalf("save e2e session: %v", err)
 	}
 
+	rejAlt := targetOpp.Title
+	if strings.TrimSpace(targetOpp.RecommendedSolution) != "" {
+		rejAlt = targetOpp.Title + ": " + targetOpp.RecommendedSolution
+	}
+
 	decResp, err := svc.Decide(ctx, transport.DecideRequest{
 		Action:               "record",
 		AuditID:              auditID,
 		FindingIDs:           []string{"F-1"},
 		Outcome:              types.DecisionReject,
 		Rationale:            "Reject recommendation for current iteration based on 10-dimension trade-off.",
-		RejectedAlternatives: []string{targetOpp.Title},
+		RejectedAlternatives: []string{rejAlt},
 		Evaluation: &types.AlternativeEvaluation{
 			Dimensions: types.AlternativeDimensionScores{
 				FunctionalCompleteness: 4,

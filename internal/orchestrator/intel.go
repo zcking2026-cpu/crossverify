@@ -261,6 +261,39 @@ func (ic *intelCoordinator) ProjectWithHost(
 	return resp, nil
 }
 
+func (ic *intelCoordinator) syncGraphInMemory(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	existingGraph *types.ProjectKnowledgeGraph,
+	verifyContent bool,
+	forceFull bool,
+	maxFiles int,
+	runTestHook bool,
+) (*types.ProjectKnowledgeGraph, error) {
+	backfill := ic.collectBackfillCollabArtifactFree(sb, pol.CanonicalWorkspace)
+	gitSnap := collectGitCodeChangeSnapshot(ctx, sb)
+	if runTestHook {
+		ic.runOnAfterInitialBackfillCollect()
+	}
+
+	synced, err := intel.SyncGraph(ctx, sb, existingGraph, intel.SyncOptions{
+		WorkspaceHash: pol.WorkspaceHash,
+		WorkspacePath: pol.CanonicalWorkspace,
+		VerifyContent: verifyContent,
+		ForceFull:     forceFull,
+		MaxFiles:      maxFiles,
+	})
+	if err != nil {
+		return nil, err
+	}
+	applyBackfillCollabToGraph(sb, synced, backfill)
+	applyGitCodeChangeSnapshotToGraph(sb, synced, gitSnap)
+	intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, sb)
+	intel.PurgeDeniedPaths(synced, sb)
+	return synced, nil
+}
+
 func (ic *intelCoordinator) syncAndCommit(
 	ctx context.Context,
 	sb *sandbox.Sandbox,
@@ -293,24 +326,10 @@ func (ic *intelCoordinator) syncAndCommit(
 		}
 		wasFirstPublish := rec == nil || rec.Graph == nil
 
-		backfill := ic.collectBackfillCollabArtifactFree(sb, pol.CanonicalWorkspace)
-		gitSnap := collectGitCodeChangeSnapshot(ctx, sb)
-		ic.runOnAfterInitialBackfillCollect()
-
-		synced, err := intel.SyncGraph(ctx, sb, existingGraph, intel.SyncOptions{
-			WorkspaceHash: pol.WorkspaceHash,
-			WorkspacePath: pol.CanonicalWorkspace,
-			VerifyContent: verifyContent,
-			ForceFull:     forceFull,
-			MaxFiles:      maxFiles,
-		})
+		synced, err := ic.syncGraphInMemory(ctx, sb, pol, existingGraph, verifyContent, forceFull, maxFiles, true)
 		if err != nil {
 			return nil, err
 		}
-		applyBackfillCollabToGraph(sb, synced, backfill)
-		applyGitCodeChangeSnapshotToGraph(sb, synced, gitSnap)
-		intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, sb)
-		intel.PurgeDeniedPaths(synced, sb)
 
 		committed, err := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
 		if err == nil {
@@ -492,13 +511,118 @@ func (ic *intelCoordinator) projectQuery(
 	}, nil
 }
 
-func (ic *intelCoordinator) ensureGraphForAnalysis(
+type graphFreshnessCheck struct {
+	missing           bool
+	denyPolicyChanged bool
+	extractorOutdated bool
+	manifestDrifted   bool
+	sourceDrifted     bool
+}
+
+func (f graphFreshnessCheck) needSync() bool {
+	return f.missing || f.denyPolicyChanged || f.extractorOutdated || f.manifestDrifted || f.sourceDrifted
+}
+
+func (f graphFreshnessCheck) driftWarnings() []string {
+	var warnings []string
+	if f.denyPolicyChanged {
+		warnings = appendUniqueWarnings(warnings, "knowledge graph deny policy differs from active workspace policy; purged denied paths in memory (run action=sync to refresh)")
+	}
+	if f.extractorOutdated {
+		warnings = appendUniqueWarnings(warnings, "knowledge graph extractor version is outdated; run action=sync to upgrade semantic extraction")
+	}
+	if f.manifestDrifted {
+		warnings = appendUniqueWarnings(warnings, "knowledge graph resolution manifests drifted from workspace; run action=sync to refresh")
+	}
+	if f.sourceDrifted {
+		warnings = appendUniqueWarnings(warnings, "knowledge graph source files drifted from workspace; run action=sync or enable auto_sync to refresh")
+	}
+	return warnings
+}
+
+func graphHasSourceDrift(
+	sb *sandbox.Sandbox,
+	g *types.ProjectKnowledgeGraph,
+	maxFiles int,
+	verifyContent bool,
+) (bool, error) {
+	if sb == nil || g == nil {
+		return true, nil
+	}
+	if maxFiles <= 0 {
+		maxFiles = transport.DefaultProjectMaxFiles
+	}
+	entries, truncated, err := sb.WalkWorkspaceFiles(maxFiles)
+	if err != nil {
+		return false, fmt.Errorf("check knowledge graph source files: %w", err)
+	}
+	liveSet := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if sb.IsSensitivePath(e.RelPath) {
+			continue
+		}
+		liveSet[e.RelPath] = true
+		fs, indexed := g.Files[e.RelPath]
+		if !indexed || fs.Stale || !fs.ContentDigestVerified {
+			return true, nil
+		}
+		if verifyContent {
+			if fs.ContentSHA256 == "" {
+				return true, nil
+			}
+			liveSHA, herr := sb.HashWorkspaceFile(e.RelPath)
+			if herr != nil || liveSHA != fs.ContentSHA256 {
+				return true, nil
+			}
+		} else if fs.Size != e.Size || fs.ModTimeUnixNano != e.ModTimeUnixNano {
+			return true, nil
+		}
+	}
+	if truncated {
+		return true, nil
+	}
+	for indexedPath := range g.Files {
+		if sb.IsSensitivePath(indexedPath) {
+			continue
+		}
+		if !liveSet[indexedPath] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func checkGraphFreshness(
+	sb *sandbox.Sandbox,
+	graph *types.ProjectKnowledgeGraph,
+	maxFiles int,
+) (graphFreshnessCheck, error) {
+	if graph == nil {
+		return graphFreshnessCheck{missing: true}, nil
+	}
+	if maxFiles <= 0 {
+		maxFiles = transport.DefaultProjectMaxFiles
+	}
+	liveManifestDigests, err := intel.ComputeLiveResolutionManifestDigests(sb, maxFiles)
+	if err != nil {
+		return graphFreshnessCheck{}, fmt.Errorf("check knowledge graph resolution manifests: %w", err)
+	}
+	return graphFreshnessCheck{
+		denyPolicyChanged: graph.DenyPolicyDigest != sb.DenyPolicyDigest(),
+		extractorOutdated: graph.ExtractorVersion < intel.CurrentGraphExtractorVersion,
+		manifestDrifted:   !intel.ResolutionManifestDigestsEqual(graph.ResolutionManifestDigests, liveManifestDigests),
+	}, nil
+}
+
+func (ic *intelCoordinator) ensureGraphWithMode(
 	ctx context.Context,
 	sb *sandbox.Sandbox,
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
+	persist bool,
 ) (*types.ProjectKnowledgeGraph, []string, error) {
 	autoSync := req.AutoSync == nil || *req.AutoSync
+	verifyContent := req.VerifyContent == nil || *req.VerifyContent
 	var warnings []string
 
 	rec, err := ic.knowledge.Load(pol.WorkspaceHash)
@@ -506,35 +630,62 @@ func (ic *intelCoordinator) ensureGraphForAnalysis(
 		return nil, nil, fmt.Errorf("load knowledge graph: %w", err)
 	}
 
-	needSync := rec == nil || rec.Graph == nil || rec.Graph.DenyPolicyDigest != sb.DenyPolicyDigest() || rec.Graph.ExtractorVersion < intel.CurrentGraphExtractorVersion
-	if needSync {
+	var existing *types.ProjectKnowledgeGraph
+	if rec != nil {
+		existing = rec.Graph
+	}
+	fresh, ferr := checkGraphFreshness(sb, existing, req.MaxFiles)
+	if ferr != nil {
+		return nil, nil, ferr
+	}
+	if !persist && !fresh.missing && (!fresh.needSync() || !autoSync) {
+		sourceDrifted, serr := graphHasSourceDrift(sb, existing, req.MaxFiles, verifyContent)
+		if serr != nil {
+			return nil, nil, serr
+		}
+		fresh.sourceDrifted = sourceDrifted
+	}
+	if fresh.needSync() {
 		if autoSync {
-			verifyContent := req.VerifyContent == nil || *req.VerifyContent
-			committed, serr := ic.syncAndCommit(ctx, sb, pol, verifyContent, req.ForceFull, req.MaxFiles)
+			if persist {
+				committed, serr := ic.syncAndCommit(ctx, sb, pol, verifyContent, req.ForceFull, req.MaxFiles)
+				if serr != nil {
+					return nil, nil, serr
+				}
+				if committed.Graph != nil {
+					warnings = appendUniqueWarnings(warnings, committed.Graph.Warnings...)
+				}
+				return committed.Graph, warnings, nil
+			}
+			synced, serr := ic.syncGraphInMemory(ctx, sb, pol, existing, verifyContent, req.ForceFull, req.MaxFiles, false)
 			if serr != nil {
 				return nil, nil, serr
 			}
-			if committed.Graph != nil {
-				warnings = appendUniqueWarnings(warnings, committed.Graph.Warnings...)
+			if synced != nil {
+				warnings = appendUniqueWarnings(warnings, synced.Warnings...)
 			}
-			return committed.Graph, warnings, nil
+			return synced, warnings, nil
 		}
-		if rec == nil || rec.Graph == nil {
+		if fresh.missing {
 			return nil, nil, errors.New("knowledge graph not found for workspace; run action=sync or enable auto_sync")
 		}
-		cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
+		cloned := types.CloneProjectKnowledgeGraph(*existing)
 		intel.PurgeDeniedPaths(&cloned, sb)
-		if rec.Graph.DenyPolicyDigest != sb.DenyPolicyDigest() {
-			warnings = appendUniqueWarnings(warnings, "knowledge graph deny policy differs from active workspace policy; purged denied paths in memory (run action=sync to refresh)")
-		}
-		if rec.Graph.ExtractorVersion < intel.CurrentGraphExtractorVersion {
-			warnings = appendUniqueWarnings(warnings, "knowledge graph extractor version is outdated; run action=sync to upgrade semantic extraction")
-		}
+		warnings = appendUniqueWarnings(warnings, fresh.driftWarnings()...)
 		return &cloned, warnings, nil
 	}
 
-	cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
+	cloned := types.CloneProjectKnowledgeGraph(*existing)
 	return &cloned, warnings, nil
+}
+
+func (ic *intelCoordinator) ensureGraphForAnalysis(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+) (*types.ProjectKnowledgeGraph, []string, error) {
+	return ic.ensureGraphWithMode(ctx, sb, pol, req, true)
 }
 
 // loadOrSyncStaticGraphForAudit loads or static-syncs the workspace knowledge graph at $0
@@ -581,7 +732,11 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 		} else if rec != nil {
 			expectedGen = rec.Generation
 			existingGraph = rec.Graph
-			if rec.Graph != nil && rec.Graph.DenyPolicyDigest == liveDigest && rec.Graph.ExtractorVersion >= intel.CurrentGraphExtractorVersion {
+			fresh, ferr := checkGraphFreshness(graphSB, rec.Graph, transport.DefaultProjectMaxFiles)
+			if ferr != nil {
+				return nil, nil, fmt.Errorf("check knowledge graph freshness for audit context: %w", ferr)
+			}
+			if !fresh.needSync() {
 				cloned := types.CloneProjectKnowledgeGraph(*rec.Graph)
 				if graphHasDecisionNodes(&cloned) {
 					refs, authDecNodeIDs, authAuditIDs, refWarns := ic.loadCrossSessionRefsWithAuthoritativeDecisionsArtifactFree(graphSB, pol.CanonicalWorkspace)
@@ -592,24 +747,11 @@ func (ic *intelCoordinator) loadOrSyncStaticGraphForAudit(
 			}
 		}
 
-		backfill := ic.collectBackfillCollabArtifactFree(graphSB, pol.CanonicalWorkspace)
-		gitSnap := collectGitCodeChangeSnapshot(ctx, graphSB)
-		ic.runOnAfterInitialBackfillCollect()
 		wasFirstPublish := existingGraph == nil
-
-		synced, err := intel.SyncGraph(ctx, graphSB, existingGraph, intel.SyncOptions{
-			WorkspaceHash: pol.WorkspaceHash,
-			WorkspacePath: pol.CanonicalWorkspace,
-			VerifyContent: true,
-			MaxFiles:      transport.DefaultProjectMaxFiles,
-		})
+		synced, err := ic.syncGraphInMemory(ctx, graphSB, pol, existingGraph, true, false, transport.DefaultProjectMaxFiles, true)
 		if err != nil {
 			return nil, nil, fmt.Errorf("sync knowledge graph for audit context: %w", err)
 		}
-		applyBackfillCollabToGraph(graphSB, synced, backfill)
-		applyGitCodeChangeSnapshotToGraph(graphSB, synced, gitSnap)
-		intel.ReconcileHistoricalNodesAgainstLiveGraph(synced, graphSB)
-		intel.PurgeDeniedPaths(synced, graphSB)
 		lastSynced = synced
 
 		committed, cerr := ic.knowledge.CommitGraphCAS(pol.WorkspaceHash, pol.CanonicalWorkspace, expectedGen, synced)
@@ -1181,7 +1323,8 @@ func (ic *intelCoordinator) projectImprove(
 	req transport.ProjectRequest,
 ) (*transport.ProjectResponse, error) {
 	staticStart := time.Now()
-	graph, warnings, err := ic.ensureGraphForAnalysis(ctx, sb, pol, req)
+	// Strictly read-only: never persist graph or write locks/files on disk (F-010).
+	graph, warnings, err := ic.ensureGraphWithMode(ctx, sb, pol, req, false)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -160,13 +161,25 @@ func sanitizeText(s string, maxBytes int) string {
 	return collapsed
 }
 
+func isGoIdentitySignatureMetadataKey(k string) bool {
+	return k == "signature" || strings.HasPrefix(k, "method_sig:")
+}
+
 func sanitizeMetadata(meta map[string]string) map[string]string {
 	if len(meta) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(meta))
 	for k, v := range meta {
-		out[k] = sanitizeText(v, maxExtractedSummaryBytes)
+		sanitized := sanitizeText(v, maxExtractedSummaryBytes)
+		if isGoIdentitySignatureMetadataKey(k) && v != "" && sanitized != v {
+			// Never silently truncate or mutate identity-bearing Go method signatures
+			// into a shortened prefix that could falsely match another signature (F-002).
+			// Clear to empty string so semantic linking fails closed (non-authoritative).
+			out[k] = ""
+			continue
+		}
+		out[k] = sanitized
 	}
 	return out
 }
@@ -925,6 +938,8 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 	edges = append(edges, makeEdge(types.EdgeDefines, modID, fileID, relPath, 1.0, nil))
 
 	seenDeps := map[string]struct{}{}
+	fileImports := map[string]string{}
+	hasDotImport := false
 	for _, imp := range astFile.Imports {
 		impPath, uerr := strconv.Unquote(imp.Path.Value)
 		if uerr != nil {
@@ -934,13 +949,31 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 		if impPath == "" {
 			continue
 		}
+		importAlias := ""
+		if imp.Name != nil {
+			alias := sanitizeIdentifier(imp.Name.Name)
+			if alias == "." {
+				hasDotImport = true
+			} else if alias != "" && alias != "_" {
+				importAlias = alias
+				fileImports[alias] = impPath
+			}
+		} else {
+			if qual := sanitizeIdentifier(path.Base(impPath)); qual != "" {
+				fileImports[qual] = impPath
+			}
+		}
 		if targetMod, replacedMod, ok := resolveGoLocalReplaceImport(impPath, goLocalReplaces); ok {
 			targetModID := "module:" + targetMod
-			edges = append(edges, makeEdge(types.EdgeImports, modID, targetModID, relPath, 1.0, map[string]string{
+			impMeta := map[string]string{
 				"import_path":     impPath,
 				"internal":        "true",
 				"replaced_module": replacedMod,
-			}))
+			}
+			if importAlias != "" {
+				impMeta["import_alias"] = importAlias
+			}
+			edges = append(edges, makeEdge(types.EdgeImports, modID, targetModID, relPath, 1.0, impMeta))
 		} else if goModulePath != "" && (impPath == goModulePath || strings.HasPrefix(impPath, goModulePath+"/")) {
 			targetMod := "."
 			if impPath != goModulePath {
@@ -950,10 +983,14 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 				}
 			}
 			targetModID := "module:" + targetMod
-			edges = append(edges, makeEdge(types.EdgeImports, modID, targetModID, relPath, 1.0, map[string]string{
+			impMeta := map[string]string{
 				"import_path": impPath,
 				"internal":    "true",
-			}))
+			}
+			if importAlias != "" {
+				impMeta["import_alias"] = importAlias
+			}
+			edges = append(edges, makeEdge(types.EdgeImports, modID, targetModID, relPath, 1.0, impMeta))
 		} else if isExternalGoImport(impPath) {
 			depID := "dep:go:" + impPath
 			if _, ok := seenDeps[depID]; !ok {
@@ -966,10 +1003,14 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 					Metadata:    sanitizeMetadata(map[string]string{"ecosystem": "go"}),
 				})
 			}
-			edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 1.0, map[string]string{
+			impMeta := map[string]string{
 				"import_path": impPath,
 				"internal":    "false",
-			}))
+			}
+			if importAlias != "" {
+				impMeta["import_alias"] = importAlias
+			}
+			edges = append(edges, makeEdge(types.EdgeImports, modID, depID, relPath, 1.0, impMeta))
 		}
 	}
 
@@ -1142,9 +1183,20 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 				} else if name == "init" || name == "_" {
 					funcID = fmt.Sprintf("func:%s:%s@L%d", relPath, name, line)
 				}
-				meta := map[string]string{"language": "go", "extractor": ExtractorGoAST}
+				meta := map[string]string{
+					"language":  "go",
+					"package":   pkgName,
+					"extractor": ExtractorGoAST,
+				}
 				if recv != "" {
 					meta["receiver"] = recv
+					meta["receiver_ptr"] = strconv.FormatBool(isGoPointerReceiver(d.Recv))
+					if canonSig := formatGoCanonicalFuncSig(d.Type); canonSig != "" {
+						meta["signature"] = canonSig
+						recordGoSigImports(meta, canonSig, fileImports, hasDotImport)
+					} else if hasDotImport {
+						meta["has_dot_import"] = "true"
+					}
 				}
 				if d.Body != nil {
 					recvIdent := goReceiverIdentName(d.Recv)
@@ -1192,7 +1244,15 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 					}
 					exportedType := true
 					typeKind := ""
-					tMeta := map[string]string{"language": "go", "extractor": ExtractorGoAST}
+					tMeta := map[string]string{
+						"language":  "go",
+						"package":   pkgName,
+						"extractor": ExtractorGoAST,
+					}
+					hasTypeParams := ts.TypeParams != nil && len(ts.TypeParams.List) > 0
+					if hasTypeParams {
+						tMeta["has_type_params"] = "true"
+					}
 					switch tt := ts.Type.(type) {
 					case *ast.StructType:
 						typeKind = "struct"
@@ -1202,15 +1262,34 @@ func extractGo(relPath string, data []byte, goModulePath string, goLocalReplaces
 						}
 						if len(embedded) > 0 {
 							tMeta["embedded_types"] = strings.Join(embedded, ",")
+							recordGoEmbedImports(tMeta, embedded, fileImports)
+						}
+						if hasDotImport {
+							tMeta["has_dot_import"] = "true"
 						}
 					case *ast.InterfaceType:
 						typeKind = "interface"
-						methods, embedded := extractGoInterfaceDetails(tt)
+						methods, methodSigs, embedded, hasUnresolvedConstraint := extractGoInterfaceDetails(tt)
+						if hasTypeParams {
+							hasUnresolvedConstraint = true
+						}
 						if len(methods) > 0 {
 							tMeta["methods"] = strings.Join(methods, ",")
 						}
+						for mName, mSig := range methodSigs {
+							tMeta["method_sig:"+mName] = mSig
+							recordGoSigImports(tMeta, mSig, fileImports, hasDotImport)
+						}
 						if len(embedded) > 0 {
 							tMeta["embedded_types"] = strings.Join(embedded, ",")
+							tMeta["embedded_interfaces"] = strings.Join(embedded, ",")
+							recordGoEmbedImports(tMeta, embedded, fileImports)
+						}
+						if hasUnresolvedConstraint {
+							tMeta["has_unresolved_embed"] = "true"
+						}
+						if hasDotImport {
+							tMeta["has_dot_import"] = "true"
 						}
 					default:
 						if !exportedType {
@@ -1340,15 +1419,51 @@ func extractGoStructDetails(st *ast.StructType) (fields []string, embedded []str
 	return fields, embedded
 }
 
-func extractGoInterfaceDetails(it *ast.InterfaceType) (methods []string, embedded []string) {
+func extractGoEmbeddedInterfaceElem(expr ast.Expr) (string, bool) {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return sanitizeIdentifier(e.Name), false
+	case *ast.SelectorExpr:
+		if x, ok := e.X.(*ast.Ident); ok && e.Sel != nil {
+			return sanitizeIdentifier(x.Name + "." + e.Sel.Name), false
+		}
+		if e.Sel != nil {
+			return sanitizeIdentifier(e.Sel.Name), true
+		}
+		return "", true
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		// Preserve raw instantiated spelling (e.g. Inner[int], Mapper[string,int]) and
+		// mark unresolved so type arguments are never stripped to match base interfaces.
+		return sanitizeIdentifier(formatGoCanonicalType(e)), true
+	case *ast.BinaryExpr, *ast.UnaryExpr:
+		// Type-set unions (int | string) or approximation terms (~T) are generic constraints.
+		return "", true
+	default:
+		return "", true
+	}
+}
+
+func extractGoInterfaceDetails(it *ast.InterfaceType) (methods []string, methodSigs map[string]string, embedded []string, hasUnresolvedConstraint bool) {
 	if it == nil || it.Methods == nil {
-		return nil, nil
+		return nil, nil, nil, false
 	}
 	methSeen := map[string]bool{}
 	embSeen := map[string]bool{}
+	methodSigs = map[string]string{}
 	for _, m := range it.Methods.List {
 		if len(m.Names) == 0 {
-			if emb := goExprSymbolName(m.Type); emb != "" && !embSeen[emb] {
+			emb, unresolved := extractGoEmbeddedInterfaceElem(m.Type)
+			if unresolved {
+				hasUnresolvedConstraint = true
+			}
+			if emb != "" && !embSeen[emb] {
 				embSeen[emb] = true
 				embedded = append(embedded, emb)
 			}
@@ -1358,12 +1473,417 @@ func extractGoInterfaceDetails(it *ast.InterfaceType) (methods []string, embedde
 			if name := sanitizeIdentifier(n.Name); name != "" && !methSeen[name] {
 				methSeen[name] = true
 				methods = append(methods, name)
+				if ft, ok := m.Type.(*ast.FuncType); ok {
+					if sig := formatGoCanonicalFuncSig(ft); sig != "" {
+						methodSigs[name] = sig
+					}
+				}
 			}
 		}
 	}
 	sort.Strings(methods)
 	sort.Strings(embedded)
-	return methods, embedded
+	return methods, methodSigs, embedded, hasUnresolvedConstraint
+}
+
+func isGoPointerReceiver(recv *ast.FieldList) bool {
+	if recv == nil || len(recv.List) == 0 {
+		return false
+	}
+	expr := recv.List[0].Type
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
+	_, isPtr := expr.(*ast.StarExpr)
+	return isPtr
+}
+
+func formatGoCanonicalFuncSig(ft *ast.FuncType) string {
+	if ft == nil {
+		return ""
+	}
+	params := formatGoCanonicalFieldList(ft.Params)
+	if params == "" {
+		return ""
+	}
+	results := formatGoCanonicalFieldList(ft.Results)
+	if results == "" {
+		return ""
+	}
+	return params + "->" + results
+}
+
+func formatGoCanonicalFieldList(fl *ast.FieldList) string {
+	if fl == nil || len(fl.List) == 0 {
+		return "()"
+	}
+	parts := make([]string, 0, len(fl.List))
+	for _, f := range fl.List {
+		typ := formatGoCanonicalType(f.Type)
+		if typ == "" {
+			return ""
+		}
+		count := len(f.Names)
+		if count == 0 {
+			count = 1
+		}
+		for i := 0; i < count; i++ {
+			parts = append(parts, typ)
+		}
+	}
+	return "(" + strings.Join(parts, ",") + ")"
+}
+
+// evalGoLiteralArrayLen evaluates pure compile-time non-negative integer constant expressions
+// for Go array type lengths (preserving AST operator precedence and parentheses via go/constant).
+// Any identifier, selector, function call, negative result, or uint64 overflow fails closed so
+// unresolved array-length type identities can never produce false authoritative matches (F-007).
+func evalGoLiteralArrayLen(expr ast.Expr) (uint64, bool) {
+	val, ok := evalGoPureIntConst(expr)
+	if !ok || val.Kind() != constant.Int {
+		return 0, false
+	}
+	u, exact := constant.Uint64Val(val)
+	if !exact {
+		return 0, false
+	}
+	return u, true
+}
+
+func evalGoPureIntConst(expr ast.Expr) (constant.Value, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return evalGoPureIntConst(e.X)
+	case *ast.BasicLit:
+		if e.Kind != token.INT && e.Kind != token.CHAR {
+			return nil, false
+		}
+		v := constant.MakeFromLiteral(e.Value, e.Kind, 0)
+		if v.Kind() != constant.Int {
+			return nil, false
+		}
+		return v, true
+	case *ast.UnaryExpr:
+		x, ok := evalGoPureIntConst(e.X)
+		if !ok {
+			return nil, false
+		}
+		switch e.Op {
+		case token.ADD, token.SUB, token.XOR:
+			v := constant.UnaryOp(e.Op, x, 0)
+			if v.Kind() != constant.Int {
+				return nil, false
+			}
+			return v, true
+		default:
+			return nil, false
+		}
+	case *ast.BinaryExpr:
+		x, ok := evalGoPureIntConst(e.X)
+		if !ok {
+			return nil, false
+		}
+		y, ok := evalGoPureIntConst(e.Y)
+		if !ok {
+			return nil, false
+		}
+		switch e.Op {
+		case token.ADD, token.SUB, token.MUL, token.AND, token.OR, token.XOR, token.AND_NOT:
+			v := constant.BinaryOp(x, e.Op, y)
+			if v.Kind() != constant.Int {
+				return nil, false
+			}
+			return v, true
+		case token.QUO:
+			if constant.Sign(y) == 0 {
+				return nil, false
+			}
+			// Go constant integer division uses token.QUO_ASSIGN in go/constant.
+			v := constant.BinaryOp(x, token.QUO_ASSIGN, y)
+			if v.Kind() != constant.Int {
+				return nil, false
+			}
+			return v, true
+		case token.REM:
+			if constant.Sign(y) == 0 {
+				return nil, false
+			}
+			v := constant.BinaryOp(x, token.REM, y)
+			if v.Kind() != constant.Int {
+				return nil, false
+			}
+			return v, true
+		case token.SHL, token.SHR:
+			s, exact := constant.Uint64Val(y)
+			if !exact || s > 63 {
+				return nil, false
+			}
+			v := constant.Shift(x, e.Op, uint(s))
+			if v.Kind() != constant.Int {
+				return nil, false
+			}
+			return v, true
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+}
+
+func formatGoCanonicalType(expr ast.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return sanitizeIdentifier(e.Name)
+	case *ast.SelectorExpr:
+		x := formatGoCanonicalType(e.X)
+		if e.Sel == nil {
+			return x
+		}
+		sel := sanitizeIdentifier(e.Sel.Name)
+		if x != "" && sel != "" {
+			return x + "." + sel
+		}
+		return sel
+	case *ast.StarExpr:
+		inner := formatGoCanonicalType(e.X)
+		if inner == "" {
+			return ""
+		}
+		return "*" + inner
+	case *ast.ParenExpr:
+		return formatGoCanonicalType(e.X)
+	case *ast.ArrayType:
+		elt := formatGoCanonicalType(e.Elt)
+		if elt == "" {
+			return ""
+		}
+		if e.Len == nil {
+			return "[]" + elt
+		}
+		arrLen, ok := evalGoLiteralArrayLen(e.Len)
+		if !ok {
+			return ""
+		}
+		return "[" + strconv.FormatUint(arrLen, 10) + "]" + elt
+	case *ast.Ellipsis:
+		elt := formatGoCanonicalType(e.Elt)
+		if elt == "" {
+			return ""
+		}
+		return "..." + elt
+	case *ast.MapType:
+		k := formatGoCanonicalType(e.Key)
+		v := formatGoCanonicalType(e.Value)
+		if k == "" || v == "" {
+			return ""
+		}
+		return "map[" + k + "]" + v
+	case *ast.ChanType:
+		val := formatGoCanonicalType(e.Value)
+		if val == "" {
+			return ""
+		}
+		switch e.Dir {
+		case ast.SEND:
+			return "chan<- " + val
+		case ast.RECV:
+			return "<-chan " + val
+		default:
+			return "chan " + val
+		}
+	case *ast.FuncType:
+		sig := formatGoCanonicalFuncSig(e)
+		if sig == "" {
+			return ""
+		}
+		return "func" + sig
+	case *ast.InterfaceType:
+		if e.Methods == nil || len(e.Methods.List) == 0 {
+			return "interface{}"
+		}
+		var elems []string
+		for _, m := range e.Methods.List {
+			if len(m.Names) == 0 {
+				t := formatGoInterfaceElemType(m.Type)
+				if t == "" {
+					return ""
+				}
+				elems = append(elems, t)
+				continue
+			}
+			t := formatGoCanonicalType(m.Type)
+			if t == "" {
+				return ""
+			}
+			for _, n := range m.Names {
+				name := sanitizeIdentifier(n.Name)
+				if name == "" {
+					return ""
+				}
+				elems = append(elems, name+":"+t)
+			}
+		}
+		sort.Strings(elems)
+		return "interface{" + strings.Join(elems, ";") + "}"
+	case *ast.StructType:
+		if e.Fields == nil || len(e.Fields.List) == 0 {
+			return "struct{}"
+		}
+		var fields []string
+		for _, f := range e.Fields.List {
+			t := formatGoCanonicalType(f.Type)
+			if t == "" {
+				return ""
+			}
+			tagSuffix := ""
+			if f.Tag != nil && strings.TrimSpace(f.Tag.Value) != "" {
+				unquoted, err := strconv.Unquote(f.Tag.Value)
+				if err != nil {
+					return ""
+				}
+				if unquoted != "" {
+					// Preserve spaces inside struct tags across sanitizeText whitespace collapsing.
+					tagSuffix = " " + strings.ReplaceAll(strconv.Quote(unquoted), " ", `\x20`)
+				}
+			}
+			if len(f.Names) == 0 {
+				fields = append(fields, t+tagSuffix)
+				continue
+			}
+			for _, n := range f.Names {
+				name := sanitizeIdentifier(n.Name)
+				if name == "" {
+					return ""
+				}
+				fields = append(fields, name+":"+t+tagSuffix)
+			}
+		}
+		return "struct{" + strings.Join(fields, ";") + "}"
+	case *ast.IndexExpr:
+		x := formatGoCanonicalType(e.X)
+		idx := formatGoCanonicalType(e.Index)
+		if x == "" || idx == "" {
+			return ""
+		}
+		return x + "[" + idx + "]"
+	case *ast.IndexListExpr:
+		x := formatGoCanonicalType(e.X)
+		if x == "" {
+			return ""
+		}
+		idxs := make([]string, 0, len(e.Indices))
+		for _, ie := range e.Indices {
+			idx := formatGoCanonicalType(ie)
+			if idx == "" {
+				return ""
+			}
+			idxs = append(idxs, idx)
+		}
+		return x + "[" + strings.Join(idxs, ",") + "]"
+	case *ast.BasicLit:
+		return sanitizeIdentifier(e.Value)
+	case *ast.BinaryExpr:
+		x := formatGoCanonicalType(e.X)
+		y := formatGoCanonicalType(e.Y)
+		if x == "" || y == "" {
+			return ""
+		}
+		return x + e.Op.String() + y
+	case *ast.UnaryExpr:
+		x := formatGoCanonicalType(e.X)
+		if x == "" {
+			return ""
+		}
+		return e.Op.String() + x
+	case *ast.BadExpr:
+		return ""
+	default:
+		return strings.Join(strings.Fields(formatGoExpr(token.NewFileSet(), expr)), " ")
+	}
+}
+
+func formatGoInterfaceElemType(expr ast.Expr) string {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
+	if be, ok := expr.(*ast.BinaryExpr); ok && be.Op == token.OR {
+		var terms []string
+		var collect func(ast.Expr) bool
+		collect = func(cur ast.Expr) bool {
+			for {
+				p, ok := cur.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				cur = p.X
+			}
+			if b, isOr := cur.(*ast.BinaryExpr); isOr && b.Op == token.OR {
+				return collect(b.X) && collect(b.Y)
+			}
+			t := formatGoCanonicalType(cur)
+			if t == "" {
+				return false
+			}
+			terms = append(terms, t)
+			return true
+		}
+		if !collect(be) || len(terms) == 0 {
+			return ""
+		}
+		sort.Strings(terms)
+		return strings.Join(terms, "|")
+	}
+	return formatGoCanonicalType(expr)
+}
+
+func recordGoSigImports(meta map[string]string, sig string, fileImports map[string]string, hasDotImport bool) {
+	if meta == nil {
+		return
+	}
+	if hasDotImport {
+		meta["has_dot_import"] = "true"
+	}
+	if sig == "" || len(fileImports) == 0 {
+		return
+	}
+	for _, qual := range extractGoSigQualifiers(sig) {
+		if impPath, ok := fileImports[qual]; ok && impPath != "" {
+			meta["imp_pkg:"+qual] = impPath
+		}
+	}
+}
+
+func recordGoEmbedImports(meta map[string]string, embedded []string, fileImports map[string]string) {
+	if meta == nil || len(embedded) == 0 || len(fileImports) == 0 {
+		return
+	}
+	for _, emb := range embedded {
+		prefix := emb
+		if br := strings.IndexByte(prefix, '['); br >= 0 {
+			prefix = prefix[:br]
+		}
+		if dot := strings.IndexByte(prefix, '.'); dot > 0 {
+			qual := prefix[:dot]
+			if impPath, ok := fileImports[qual]; ok && impPath != "" {
+				meta["imp_pkg:"+qual] = impPath
+			}
+		}
+	}
 }
 
 var goBuiltinSkip = map[string]bool{

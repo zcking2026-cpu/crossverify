@@ -22,6 +22,17 @@ const (
 	ProjectActionImprove    = "improve"
 )
 
+// IsStaticOnlyProjectAction reports whether action is strictly static ($0) and
+// does not support model reasoning options.
+func IsStaticOnlyProjectAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery, ProjectActionImprove:
+		return true
+	default:
+		return false
+	}
+}
+
 const (
 	DefaultProjectMaxFiles         = 2000
 	MaxProjectMaxFiles             = 20000
@@ -77,15 +88,32 @@ func (r *ProjectRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if !alias.UseModel {
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(data, &raw); err == nil {
-			if _, ok := raw["use_model"]; ok {
-				alias.useModelExplicitFalse = true
-			}
+		var useModelProbe struct {
+			UseModel *bool `json:"use_model"`
+		}
+		if err := json.Unmarshal(data, &useModelProbe); err == nil && useModelProbe.UseModel != nil && !*useModelProbe.UseModel {
+			alias.useModelExplicitFalse = true
 		}
 	}
 	*r = ProjectRequest(alias)
 	return nil
+}
+
+// MarshalJSON preserves explicit `use_model: false` opt-outs across JSON
+// serialization while omitting `use_model` when unset and emitting `true` when enabled.
+func (r ProjectRequest) MarshalJSON() ([]byte, error) {
+	type projectRequestAlias ProjectRequest
+	if !r.IsUseModelExplicitFalse() {
+		return json.Marshal(projectRequestAlias(r))
+	}
+	explicitFalse := false
+	return json.Marshal(struct {
+		projectRequestAlias
+		UseModel *bool `json:"use_model"`
+	}{
+		projectRequestAlias: projectRequestAlias(r),
+		UseModel:            &explicitFalse,
+	})
 }
 
 // SetUseModelExplicitFalse records that the caller explicitly passed use_model=false
@@ -241,8 +269,7 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 		out.Perspectives = nil
 	}
 
-	switch action {
-	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery:
+	if IsStaticOnlyProjectAction(action) {
 		if out.UseModel {
 			return ProjectRequest{}, fmt.Errorf("action %q is strictly static and does not support use_model=true", action)
 		}

@@ -50,14 +50,60 @@ func canonicalContractBaseline(src []DecisionContractSignature) []DecisionContra
 	return cp
 }
 
+// NormalizeProposalDispositions deterministically normalizes proposal disposition keys
+// (trimming whitespace) and values (upper-casing trimmed strings). Any empty trimmed key or
+// empty normalized value is omitted; if two distinct raw keys normalize to the same
+// non-empty trimmed key, an error is returned deterministically.
+func NormalizeProposalDispositions(src map[string]string) (map[string]string, error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	rawKeys := make([]string, 0, len(src))
+	for k := range src {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	seenNormalized := make(map[string]struct{}, len(rawKeys))
+	out := make(map[string]string, len(rawKeys))
+	for _, k := range rawKeys {
+		tk := strings.TrimSpace(k)
+		if tk == "" {
+			continue
+		}
+		if _, dup := seenNormalized[tk]; dup {
+			return nil, fmt.Errorf("conflicting proposal_dispositions keys normalizing to %q", tk)
+		}
+		seenNormalized[tk] = struct{}{}
+		tv := strings.ToUpper(strings.TrimSpace(src[k]))
+		if tv == "" {
+			continue
+		}
+		out[tk] = tv
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func canonicalProposalDispositions(src map[string]string) map[string]string {
 	if len(src) == 0 {
 		return nil
 	}
+	if norm, err := NormalizeProposalDispositions(src); err == nil {
+		return norm
+	}
+	rawKeys := make([]string, 0, len(src))
+	for k := range src {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
 	out := make(map[string]string, len(src))
-	for k, v := range src {
+	for _, k := range rawKeys {
 		tk := strings.TrimSpace(k)
-		tv := strings.ToUpper(strings.TrimSpace(v))
+		tv := strings.ToUpper(strings.TrimSpace(src[k]))
 		if tk == "" || tv == "" {
 			continue
 		}
@@ -92,6 +138,9 @@ func CanonicalizeDecisionRecord(rec DecisionRecord) DecisionRecord {
 // by both internal/collab and internal/intel (INV-10, INV-11) so ledger replay and graph
 // projection can never diverge.
 func ComputeDecisionRecordDigest(rec DecisionRecord) (string, error) {
+	if _, err := NormalizeProposalDispositions(rec.ProposalDispositions); err != nil {
+		return "", err
+	}
 	cp := CanonicalizeDecisionRecord(rec)
 	raw, err := json.Marshal(cp)
 	if err != nil {

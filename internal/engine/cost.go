@@ -407,34 +407,43 @@ func (l *CostLedger) MarkUncertain(reservationID string) {
 	entry.Status = "uncertain"
 }
 
-func (l *CostLedger) Release(reservationID string) {
+// ReleaseWithError releases an unused reservation and returns any durable store
+// persistence error while conservatively retaining the in-memory reservation.
+func (l *CostLedger) ReleaseWithError(reservationID string) error {
 	if l == nil || reservationID == "" {
-		return
+		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if l.store != nil {
-		if snap, err := l.store.Release(reservationID); err == nil {
-			l.applySnapshotLocked(snap)
+		snap, err := l.store.Release(reservationID)
+		if err != nil {
+			// On persistence error, retain reservation in memory conservatively.
+			return fmt.Errorf("release cost reservation %q: %w", reservationID, err)
 		}
-		// On persistence error, retain reservation in memory conservatively.
-		return
+		l.applySnapshotLocked(snap)
+		return nil
 	}
 
 	idx, ok := l.entryIndex[reservationID]
 	if !ok {
-		return
+		return nil
 	}
 	entry := &l.entries[idx]
 	if entry.Status != "reserved" {
-		return
+		return nil
 	}
 	l.reservedUSD -= entry.ReservedUSD
 	if l.reservedUSD < 1e-12 {
 		l.reservedUSD = 0
 	}
 	entry.Status = "released"
+	return nil
+}
+
+func (l *CostLedger) Release(reservationID string) {
+	_ = l.ReleaseWithError(reservationID)
 }
 
 func (l *CostLedger) Snapshot() types.CostLedgerSnapshot {
@@ -460,5 +469,43 @@ func (l *CostLedger) Snapshot() types.CostLedgerSnapshot {
 		BoundViolated:        l.boundViolated,
 		BoundViolationReason: l.boundViolationReason,
 		Entries:              entriesCopy,
+	}
+}
+
+// CostLedgerTotals captures the scalar accounting state of a CostLedger without
+// allocating or copying its Entries slice.
+type CostLedgerTotals struct {
+	BudgetUSD            float64
+	SpentUSD             float64
+	ReservedUSD          float64
+	UncertainUSD         float64
+	BoundViolated        bool
+	BoundViolationReason string
+	EntryCount           int
+}
+
+// Totals returns a lightweight scalar summary of the CostLedger without allocating or
+// copying its Entries slice. For store-backed ledgers, it refreshes from the store first.
+func (l *CostLedger) Totals() CostLedgerTotals {
+	if l == nil {
+		return CostLedgerTotals{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.store != nil {
+		if snap, err := l.store.Snapshot(); err == nil {
+			l.applySnapshotLocked(snap)
+		}
+	}
+
+	return CostLedgerTotals{
+		BudgetUSD:            l.budgetUSD,
+		SpentUSD:             l.spentUSD,
+		ReservedUSD:          l.reservedUSD,
+		UncertainUSD:         l.uncertainUSD,
+		BoundViolated:        l.boundViolated,
+		BoundViolationReason: l.boundViolationReason,
+		EntryCount:           len(l.entries),
 	}
 }

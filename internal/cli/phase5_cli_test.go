@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -719,6 +723,151 @@ models:
 		}
 		if !strings.Contains(strings.ToLower(errOut.String()), "not enabled") {
 			t.Fatalf("expected stderr to explain live execution not enabled, got %q", errOut.String())
+		}
+	})
+
+	// 3b. CROSSVERIFY_ENABLE_LIVE_BENCHMARK=1 env var MUST NOT authorize live calls; ONLY explicit --enable-live-runner may.
+	t.Run("live_env_var_does_not_enable_live_runner", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{}"}}]}`))
+		}))
+		defer srv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "local_live_config.yaml")
+		cfgYAML := fmt.Sprintf(`providers:
+  mock:
+    type: openai_compat
+    base_url: %q
+    api_key: "sk-test-local-live"
+models:
+  - alias: mock-gpt
+    family: openai
+    provider: mock
+    model: "gpt-mock"
+    pricing:
+      input_per_1m: 0.5
+      output_per_1m: 0.5
+      fixed_per_call_usd: 0.01
+`, srv.URL)
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write local live config: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+		t.Setenv("CROSSVERIFY_ENABLE_LIVE_BENCHMARK", "1")
+		benchDir := repoBenchmarksDir(t)
+
+		// Help output must not advertise CROSSVERIFY_ENABLE_LIVE_BENCHMARK.
+		var helpOut, helpErr bytes.Buffer
+		if code := Run(ctx, []string{"eval", "--help"}, strings.NewReader(""), &helpOut, &helpErr); code != 0 {
+			t.Fatalf("eval --help failed: code=%d stderr=%q", code, helpErr.String())
+		}
+		if strings.Contains(helpOut.String(), "CROSSVERIFY_ENABLE_LIVE_BENCHMARK") {
+			t.Fatalf("eval --help must not mention CROSSVERIFY_ENABLE_LIVE_BENCHMARK:\n%s", helpOut.String())
+		}
+
+		// (a) Omitted --enable-live-runner with CROSSVERIFY_ENABLE_LIVE_BENCHMARK=1 -> nonzero exit, ZERO HTTP requests.
+		var outA, errA bytes.Buffer
+		codeA := Run(ctx, []string{"eval", "--live", "--budget-usd", "1.0", "--benchmarks-dir", benchDir, "--json"}, strings.NewReader(""), &outA, &errA)
+		if codeA == 0 {
+			t.Fatalf("expected nonzero exit when --enable-live-runner is omitted despite CROSSVERIFY_ENABLE_LIVE_BENCHMARK=1 (stdout=%q stderr=%q)", outA.String(), errA.String())
+		}
+		if outA.Len() != 0 {
+			t.Fatalf("expected empty stdout when live runner is not enabled, got %q", outA.String())
+		}
+		if !strings.Contains(strings.ToLower(errA.String()), "not enabled") {
+			t.Fatalf("expected stderr to state live execution not enabled, got %q", errA.String())
+		}
+		if strings.Contains(errA.String(), "CROSSVERIFY_ENABLE_LIVE_BENCHMARK") {
+			t.Fatalf("stderr must not suggest CROSSVERIFY_ENABLE_LIVE_BENCHMARK: %q", errA.String())
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected ZERO provider HTTP requests when --enable-live-runner is omitted, got %d", calls.Load())
+		}
+
+		// (b) Explicit --enable-live-runner=false with CROSSVERIFY_ENABLE_LIVE_BENCHMARK=1 -> nonzero exit, ZERO HTTP requests.
+		var outB, errB bytes.Buffer
+		codeB := Run(ctx, []string{"eval", "--live", "--enable-live-runner=false", "--budget-usd", "1.0", "--benchmarks-dir", benchDir, "--json"}, strings.NewReader(""), &outB, &errB)
+		if codeB == 0 {
+			t.Fatalf("expected nonzero exit when --enable-live-runner=false despite CROSSVERIFY_ENABLE_LIVE_BENCHMARK=1 (stdout=%q stderr=%q)", outB.String(), errB.String())
+		}
+		if outB.Len() != 0 {
+			t.Fatalf("expected empty stdout when --enable-live-runner=false, got %q", outB.String())
+		}
+		if !strings.Contains(strings.ToLower(errB.String()), "not enabled") {
+			t.Fatalf("expected stderr to state live execution not enabled, got %q", errB.String())
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected ZERO provider HTTP requests when --enable-live-runner=false, got %d", calls.Load())
+		}
+	})
+
+	// 3c. Human-readable CLI output includes bound_violated and uncertain cost when ModelAssisted executed.
+	t.Run("live_cli_prints_bound_violated_and_uncertain_cost", func(t *testing.T) {
+		tmpRoot := t.TempDir()
+		indDir := filepath.Join(tmpRoot, "ind")
+		orcDir := filepath.Join(tmpRoot, "ind_oracles")
+		pDir := filepath.Join(indDir, "p1_cli_bound", "pkg")
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatalf("mkdir pDir: %v", err)
+		}
+		if err := os.MkdirAll(orcDir, 0o755); err != nil {
+			t.Fatalf("mkdir orcDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(indDir, "p1_cli_bound", "go.mod"), []byte("module example.com/p1\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\nfunc Run() error { return nil }\n"), 0o600); err != nil {
+			t.Fatalf("write svc.go: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(orcDir, "p1_cli_bound.json"), []byte(`{"project_id":"p1_cli_bound","language":"go","description":"CLI bound test"}`), 0o600); err != nil {
+			t.Fatalf("write oracle: %v", err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-cli","choices":[{"index":0,"message":{"role":"assistant","content":"{\"opportunities\":[],\"evolution_risks\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2000000,"completion_tokens":1000000,"total_tokens":3000000}}`))
+		}))
+		defer srv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "cli_bound_config.yaml")
+		cfgYAML := fmt.Sprintf(`providers:
+  mock:
+    type: openai_compat
+    base_url: %q
+    api_key: "sk-test-cli-bound"
+models:
+  - alias: mock-gpt
+    family: openai
+    provider: mock
+    model: "gpt-mock"
+    pricing:
+      input_per_1m: 1.0
+      output_per_1m: 1.0
+      fixed_per_call_usd: 0.01
+`, srv.URL)
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"eval", "--live", "--enable-live-runner", "--budget-usd", "0.50", "--benchmarks-dir", indDir}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("expected exit 0 on structured bound-violated live report, got %d (stdout=%q stderr=%q)", code, out.String(), errOut.String())
+		}
+		for _, want := range []string{
+			"stop=provider_billing_bound_violated",
+			"bound_violated=true",
+			"cost=$3.0100",
+			"uncertain=$0.0000",
+			"BoundViolation:",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("expected live CLI output to contain %q, got:\n%s", want, out.String())
+			}
 		}
 	})
 

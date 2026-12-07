@@ -84,7 +84,7 @@ Actions:
   understand  Synthesize epistemically stratified project understanding (static by default; --use-model optional)
   discover    Discover prioritized capability gaps, quality issues, and evolution risks (static by default; --use-model optional)
   impact      Analyze 9-dimension change blast radius, requirement conflicts, and simplifications (static by default; --use-model optional)
-  improve     Run a read-only continuous improvement scan over repeated defects, rolled-back tasks, stale decisions, and architectural hotspots (static, advisory)
+  improve     Run a strictly read-only, static ($0) continuous improvement scan over repeated defects, rolled-back tasks, stale decisions, and architectural hotspots with in-memory auto-sync (never writes persistent graph state; advisory)
 
 Flags:
   -w, --workspace <path>                  Target workspace root path (defaults to current working directory)
@@ -103,14 +103,14 @@ Flags:
       --include-evolution-risks[=true|false]  Include evolutionary risk analysis in discover (unset defaults to true)
       --max-opportunities <int>           Maximum discovery opportunities (default 20, max 100)
       --max-depth <int>                   Maximum graph traversal depth for query/impact (default 3, max 10)
-      --auto-sync[=true|false]            Auto-sync missing/drifted graph before understand/discover/impact (unset defaults to true)
+      --auto-sync[=true|false]            Auto-sync missing/drifted graph before understand/discover/impact (persisted) or improve (in-memory only, never writes persistent graph state) (unset defaults to true)
       --task-type <type>                  Engineering task type adapting discovery/impact/reasoning depth (BUG_FIX|FEATURE_IMPLEMENTATION|FEATURE_EXTENSION|ARCHITECTURE_REVIEW|PRODUCT_IMPROVEMENT|...)
       --objective <text>                  Short engineering objective used to classify task complexity and focus reasoning
       --reasoning-depth <fast|standard|deep>  Reasoning depth override (when unset, adapts from --task-type/--objective)
-      --use-model[=true|false]            Enable or explicitly disable optional tool-free model enrichment (understand/discover/impact only)
+      --use-model[=true|false]            Enable or explicitly disable optional tool-free model enrichment (understand/discover/impact only; rejected on static sync/invalidate/query/improve)
       --disable-model                     Hard opt-out forcing deterministic $0 static-only execution
-      --adaptive[=true|false]             Enable or disable task-aware adaptive model reasoning with graceful static degradation
-      --max-model-calls <int>             Optional request-wide ceiling on outbound provider send attempts (0 uses depth default, max 16)
+      --adaptive[=true|false]             Enable or disable task-aware adaptive model reasoning with graceful static degradation (understand/discover/impact only)
+      --max-model-calls <int>             Optional request-wide ceiling on outbound provider send attempts (0 uses depth default, max 16; understand/discover/impact only)
       --models <alias>                    Explicit reviewer model alias/ID for --use-model (repeatable or comma-separated)
       --budget <usd>                      Optional non-negative USD cost budget cap for --use-model
       --detail <full|compact>             Response detail level (default full)
@@ -294,11 +294,14 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	// Step 4: Load operator config (fail closed on explicit --config missing or invalid YAML).
+	// Strictly static actions (sync/invalidate/query/improve) never require model config.
 	cfgPath := strings.TrimSpace(*cfgPathFlag)
 	if !cfgVisited {
 		cfgPath = config.DefaultConfigPath()
 	}
-	cfg, warnings, err := loadProjectConfig(cfgPath, cfgVisited, req.UseModel)
+	staticOnly := transport.IsStaticOnlyProjectAction(req.Action)
+	requireModelConfig := req.UseModel && !staticOnly
+	cfg, warnings, err := loadProjectConfig(cfgPath, cfgVisited, requireModelConfig)
 	if err != nil {
 		writeRedactedErrf(stderr, "project config error: %v\n", err)
 		return 1
@@ -312,7 +315,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	svc := buildServiceWithStore(cfg, store)
 
 	var onProgress engine.ProgressCallback
-	wantProgress := !*asJSON && (req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning))
+	wantProgress := !*asJSON && !staticOnly && (req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning))
 	if wantProgress {
 		var stopProgress func()
 		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
@@ -805,6 +808,40 @@ func printProjectOpportunities(w io.Writer, heading string, items []types.Discov
 	}
 }
 
+func printProjectReasoningTrace(w io.Writer, trace []types.ReasoningLayerRecord) {
+	if len(trace) == 0 {
+		return
+	}
+	writeRedacted(w, "\nReasoning Trace:\n")
+	for _, rec := range trace {
+		layer := fallbackDash(singleLineRedacted(rec.Layer))
+		status := fallbackDash(singleLineRedacted(rec.Status))
+		details := make([]string, 0, 3)
+		if len(rec.ModelsUsed) > 0 {
+			models := make([]string, 0, len(rec.ModelsUsed))
+			for _, m := range rec.ModelsUsed {
+				if clean := singleLineRedacted(m); clean != "" {
+					models = append(models, clean)
+				}
+			}
+			if len(models) > 0 {
+				details = append(details, "models="+strings.Join(models, ", "))
+			}
+		}
+		if rec.DurationMs > 0 {
+			details = append(details, fmt.Sprintf("duration=%dms", rec.DurationMs))
+		}
+		if reason := singleLineRedacted(rec.Reason); reason != "" {
+			details = append(details, "reason="+reason)
+		}
+		if len(details) > 0 {
+			writeRedactedf(w, "  - %s [%s] | %s\n", layer, status, strings.Join(details, " | "))
+		} else {
+			writeRedactedf(w, "  - %s [%s]\n", layer, status)
+		}
+	}
+}
+
 func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail string, asJSON bool) {
 	if w == nil {
 		return
@@ -1091,6 +1128,13 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 					singleLineRedacted(r.Rationale))
 			}
 		}
+	}
+	trace := resp.ReasoningTrace
+	if len(trace) == 0 && resp.ModelReasoning != nil {
+		trace = resp.ModelReasoning.ExecutedLayers
+	}
+	if len(trace) > 0 {
+		printProjectReasoningTrace(w, trace)
 	}
 	if ds := resp.DeveloperSummary; ds != nil {
 		writeRedactedf(w, "\nDeveloper Summary:\n")

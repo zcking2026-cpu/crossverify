@@ -414,6 +414,7 @@ type IndependentProjectResult struct {
 	RegressionsDetected          int      `json:"regressions_detected"`
 	CostUSD                      float64  `json:"cost_usd"`
 	LatencyMs                    int64    `json:"latency_ms"`
+	SetupAndProbeLatencyMs       int64    `json:"setup_and_probe_latency_ms,omitempty"`
 	ModelReasoningMode           string   `json:"model_reasoning_mode,omitempty"`
 	Degraded                     bool     `json:"degraded,omitempty"`
 	DegradedReason               string   `json:"degraded_reason,omitempty"`
@@ -480,19 +481,22 @@ type BenchmarkDeltaSummary struct {
 // ModelAssistedBenchmarkReport records live model-assisted benchmark execution separately from
 // StaticOnly baselines, never fabricating metrics when offline or budget-capped (F-008, F-010).
 type ModelAssistedBenchmarkReport struct {
-	Executed           bool                       `json:"executed"`
-	SkipReason         string                     `json:"skip_reason,omitempty"`
-	BudgetCapUSD       float64                    `json:"budget_cap_usd,omitempty"`
-	StopReason         string                     `json:"stop_reason,omitempty"`
-	PairedProjectIDs   []string                   `json:"paired_project_ids,omitempty"`
-	SkippedProjectIDs  []string                   `json:"skipped_project_ids,omitempty"`
-	DegradedProjectIDs []string                   `json:"degraded_project_ids,omitempty"`
-	Projects           []IndependentProjectResult `json:"projects,omitempty"`
-	StaticPaired       *IndependentMetricSummary  `json:"static_paired,omitempty"`
-	ModelPaired        *IndependentMetricSummary  `json:"model_paired,omitempty"`
-	DeltaSummary       *BenchmarkDeltaSummary     `json:"delta_summary,omitempty"`
-	TotalCostUSD       float64                    `json:"total_cost_usd"`
-	TotalLatencyMs     int64                      `json:"total_latency_ms"`
+	Executed             bool                       `json:"executed"`
+	SkipReason           string                     `json:"skip_reason,omitempty"`
+	BudgetCapUSD         float64                    `json:"budget_cap_usd,omitempty"`
+	StopReason           string                     `json:"stop_reason,omitempty"`
+	BoundViolated        bool                       `json:"bound_violated,omitempty"`
+	BoundViolationReason string                     `json:"bound_violation_reason,omitempty"`
+	PairedProjectIDs     []string                   `json:"paired_project_ids,omitempty"`
+	SkippedProjectIDs    []string                   `json:"skipped_project_ids,omitempty"`
+	DegradedProjectIDs   []string                   `json:"degraded_project_ids,omitempty"`
+	Projects             []IndependentProjectResult `json:"projects,omitempty"`
+	StaticPaired         *IndependentMetricSummary  `json:"static_paired,omitempty"`
+	ModelPaired          *IndependentMetricSummary  `json:"model_paired,omitempty"`
+	DeltaSummary         *BenchmarkDeltaSummary     `json:"delta_summary,omitempty"`
+	TotalCostUSD         float64                    `json:"total_cost_usd"`
+	UncertainCostUSD     float64                    `json:"uncertain_cost_usd,omitempty"`
+	TotalLatencyMs       int64                      `json:"total_latency_ms"`
 }
 
 // IndependentIntelligenceReport aggregates engineering intelligence metrics across

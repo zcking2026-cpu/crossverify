@@ -1110,7 +1110,8 @@ func TestCreateOrder(t *testing.T) {}
 		t.Fatalf("features_depending_on_module expected CONFIRMED, got %s", q2.EpistemicTier)
 	}
 
-	// 3. blast_radius
+	// 3. blast_radius (traverses name-resolved EdgeCalls Login->Hash and CreateOrder->Login,
+	//    so under INV-13 / F-003 ClosureVerified is true while EpistemicTier stays capped at INFERRED).
 	q3, err := RunQuery(sb, g, types.QueryBlastRadius, "", []string{"pkg/crypto/hash.go"}, 4, nil)
 	if err != nil {
 		t.Fatalf("blast_radius: %v", err)
@@ -1118,8 +1119,9 @@ func TestCreateOrder(t *testing.T) {}
 	if !hasNode(q3, "module:pkg/auth") || !hasNode(q3, "module:pkg/orders") || !hasNode(q3, "test:pkg/auth/login_test.go:TestLogin") {
 		t.Fatalf("blast_radius missing expected impacted nodes: %+v", q3.Nodes)
 	}
-	if q3.EpistemicTier != types.EpistemicConfirmed {
-		t.Fatalf("blast_radius expected CONFIRMED, got %s", q3.EpistemicTier)
+	if !q3.ClosureVerified || q3.InventoryDrifted || q3.EpistemicTier != types.EpistemicInferred {
+		t.Fatalf("blast_radius traversing heuristic EdgeCalls expected ClosureVerified=true, InventoryDrifted=false, EpistemicTier=INFERRED, got closure=%v drift=%v tier=%s",
+			q3.ClosureVerified, q3.InventoryDrifted, q3.EpistemicTier)
 	}
 
 	// 4. tests_covering_scope

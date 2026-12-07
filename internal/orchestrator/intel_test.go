@@ -4973,6 +4973,60 @@ func TestBeforeSendLocalOnlyAllowsLocalFallbackOnProjectAndStartAudit(t *testing
 	if got := localCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 local fallback HTTP call for Project(understand), got %d", got)
 	}
+	assertUnderstandLocalFallback := func(label string, r *transport.ProjectResponse) {
+		t.Helper()
+		if r.ModelReasoning == nil || len(r.ModelReasoning.IndependentAnalyses) != 1 || r.ModelReasoning.IndependentAnalyses[0].ModelAlias != "local-fallback" {
+			t.Fatalf("%s: expected ModelReasoning.IndependentAnalyses to record winning local-fallback, got %+v", label, r.ModelReasoning)
+		}
+		var layerFound bool
+		for _, l := range r.ReasoningTrace {
+			if l.Layer == "primary_model" {
+				layerFound = true
+				if len(l.ModelsUsed) != 1 || l.ModelsUsed[0] != "local-fallback" {
+					t.Fatalf("%s: expected ReasoningTrace primary_model ModelsUsed=[local-fallback], got %+v", label, l)
+				}
+			}
+		}
+		if !layerFound {
+			t.Fatalf("%s: expected primary_model in ReasoningTrace, got %+v", label, r.ReasoningTrace)
+		}
+		var execLayerFound bool
+		for _, l := range r.ModelReasoning.ExecutedLayers {
+			if l.Layer == "primary_model" {
+				execLayerFound = true
+				if len(l.ModelsUsed) != 1 || l.ModelsUsed[0] != "local-fallback" {
+					t.Fatalf("%s: expected ModelReasoning.ExecutedLayers primary_model ModelsUsed=[local-fallback], got %+v", label, l)
+				}
+			}
+		}
+		if !execLayerFound {
+			t.Fatalf("%s: expected primary_model in ModelReasoning.ExecutedLayers, got %+v", label, r.ModelReasoning.ExecutedLayers)
+		}
+		if r.DeveloperSummary == nil || len(r.DeveloperSummary.ContributingModels) != 1 ||
+			!strings.Contains(r.DeveloperSummary.ContributingModels[0], "local-fallback") ||
+			strings.Contains(r.DeveloperSummary.ContributingModels[0], "remote-primary") {
+			t.Fatalf("%s: expected DeveloperSummary.ContributingModels to identify local-fallback, got %+v", label, r.DeveloperSummary)
+		}
+	}
+	assertUnderstandLocalFallback("live", uResp)
+
+	// Cached replay must also preserve local-fallback across DeveloperSummary, ReasoningTrace, and ModelReasoning.
+	uRespCached, err := svc.Project(context.Background(), transport.ProjectRequest{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspacePath: ws,
+		UseModel:      true,
+		CostBudgetUSD: 5.0,
+	}, nil)
+	if err != nil {
+		t.Fatalf("cached Project(understand, use_model=true) failed: %v", err)
+	}
+	if got := localCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 extra HTTP calls on cached local-fallback replay, got total=%d", got)
+	}
+	if uRespCached.ModelReasoning == nil || !uRespCached.ModelReasoning.ReusedCachedSynthesis {
+		t.Fatalf("expected ReusedCachedSynthesis=true on repeat local-fallback call, got %+v", uRespCached.ModelReasoning)
+	}
+	assertUnderstandLocalFallback("cached", uRespCached)
 
 	// 2. Graph-enabled StartAudit (auto-routed, failover enabled) succeeds via allowed local fallback.
 	mode.Store("audit_pass")
