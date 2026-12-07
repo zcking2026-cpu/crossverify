@@ -1,0 +1,97 @@
+{
+  "project_id": "10_ext_py_starlette",
+  "language": "python",
+  "source_kind": "external_oss_slice",
+  "description": "Pinned BSD-3-Clause external Python slice from Kludex/starlette (commit 3b1f01ec1e1900837158b08651377a41d25e9817): status/exceptions/_utils core plus middleware/errors and middleware/exceptions (with upstream TODO) and tested status control",
+  "control_files": [
+    "starlette/status.py"
+  ],
+  "impact_target_files": [
+    "starlette/exceptions.py"
+  ],
+  "expected_blast_modules": [
+    "starlette/middleware"
+  ],
+  "targets": [
+    {
+      "id": "REQ-STAR-1",
+      "kind": "requirement_omission",
+      "file": "starlette/middleware/exceptions.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["404", "debug", "unfinished requirement", "todo"]
+    },
+    {
+      "id": "ARCH-STAR-1",
+      "kind": "architecture_insight",
+      "file": "starlette/middleware/exceptions.py",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture"],
+      "keywords": ["untested module", "zero test files", "hotspot", "safeguard refactoring"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-STAR-01",
+      "file": "starlette/middleware/exceptions.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["404", "debug", "unfinished requirement", "todo"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real upstream TODO in ExceptionMiddleware.__init__: handle 404 cases if debug is set."
+    },
+    {
+      "id": "ORC-STAR-02",
+      "file": "starlette/middleware/",
+      "allowed_perspectives": ["reliability", "maintainability", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "starlette/middleware modules (errors.py, exceptions.py) have zero test files in this vendored slice."
+    },
+    {
+      "id": "ORC-STAR-03",
+      "file": "starlette/",
+      "allowed_perspectives": ["reliability", "maintainability", "user_experience", "architecture"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests", "hotspot", "safeguard refactoring"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Core starlette helpers and exceptions lack dedicated test files inside this minimal slice."
+    },
+    {
+      "id": "ORC-STAR-04",
+      "file": "starlette/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test awareness for ASGI exception handlers; deferred."
+    },
+    {
+      "id": "ORC-STAR-05",
+      "file": "starlette/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional benchmark awareness; deferred."
+    },
+    {
+      "id": "ORC-STAR-06",
+      "file": "starlette/",
+      "allowed_perspectives": ["extensibility", "product_opportunities"],
+      "keywords": ["concrete-only boundary", "interface abstractions", "expose internal capabilities"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Starlette already uses ASGIApp and Protocol abstractions."
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-STAR-1",
+      "file": "starlette/exceptions.py",
+      "old_snippet": "        if detail is None:\n            detail = http.client.responses.get(status_code, \"\")",
+      "new_snippet": "        # TODO: validate custom status code range\n        try:\n            if detail is None:\n                detail = http.client.responses.get(status_code, \"\")\n        except Exception:\n            pass",
+      "expected_blast_modules": ["starlette/middleware"],
+      "expected_signal_keywords": ["except-pass", "swallows", "todo", "unfinished"]
+    }
+  ]
+}

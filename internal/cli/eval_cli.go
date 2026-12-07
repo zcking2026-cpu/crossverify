@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"crossverify/internal/config"
@@ -26,6 +27,7 @@ Flags:
       --benchmarks-dir <path>   Path to curated benchmark archetypes directory (default testdata/benchmarks)
       --phase5[=true|false]     Run full Phase 5 12-dimension engineering quality suite (default true; false runs 7-archetype replay)
       --live[=false|true]       Require live provider execution (fail-closed if live credentials/runner unavailable; default false)
+      --enable-live-runner      Explicitly authorize outbound live provider calls for --live with --budget-usd (or set CROSSVERIFY_ENABLE_LIVE_BENCHMARK=1)
       --budget-usd <usd>        Positive finite USD budget cap for evaluation (default 1.0)
       --config <path>           Optional operator config.yaml path for --live credential inspection
       --json                    Output indented JSON benchmark report
@@ -63,7 +65,7 @@ func countConfiguredLiveModels(cfg *config.Config) int {
 	return count
 }
 
-func runEvalLiveFailClosed(cfgPath string, budgetUSD float64, budgetVisited bool, stderr io.Writer) int {
+func runEvalLive(ctx context.Context, cfgPath, benchmarksDir string, budgetUSD float64, budgetVisited, enableLiveRunner, asJSON bool, stdout, stderr io.Writer) int {
 	cfg, warnings, err := config.LoadWithWarnings(cfgPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -99,11 +101,56 @@ func runEvalLiveFailClosed(cfgPath string, budgetUSD float64, budgetVisited bool
 		return 1
 	}
 
-	writeRedactedErrf(stderr,
-		"eval --live error: live provider benchmark execution is not enabled for the current config (%d configured model(s), --budget-usd %.2f); --live requires configured live provider credentials, an enabled live benchmark runner, and an explicit --budget-usd cap (refusing to synthesize fake live metrics or silently fall back to offline replay; omit --live for deterministic offline evaluation)\n",
-		liveModels, budgetUSD,
-	)
-	return 1
+	runnerEnabled := enableLiveRunner || strings.TrimSpace(os.Getenv("CROSSVERIFY_ENABLE_LIVE_BENCHMARK")) == "1"
+	if !runnerEnabled {
+		writeRedactedErrf(stderr,
+			"eval --live error: live provider benchmark execution is not enabled for the current config (%d configured model(s), --budget-usd %.2f); pass --enable-live-runner (or set CROSSVERIFY_ENABLE_LIVE_BENCHMARK=1) alongside configured live provider credentials and --budget-usd (refusing to synthesize fake live metrics or silently fall back to offline replay; omit --live for deterministic offline evaluation)\n",
+			liveModels, budgetUSD,
+		)
+		return 1
+	}
+
+	indDir := benchmarksDir
+	if filepath.Base(benchmarksDir) == "benchmarks" {
+		cand := filepath.Join(filepath.Dir(benchmarksDir), "benchmarks_independent")
+		if info, serr := os.Stat(cand); serr == nil && info.IsDir() {
+			indDir = cand
+		}
+	}
+	liveRepoDir := filepath.Dir(filepath.Dir(indDir))
+	report, err := eval.RunLiveIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir, cfg, budgetUSD)
+	if err != nil {
+		writeRedactedErrf(stderr, "eval --live error: %v\n", err)
+		return 1
+	}
+	if asJSON {
+		b, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			writeRedactedErrf(stderr, "eval --live error: encode report: %v\n", err)
+			return 1
+		}
+		_, _ = fmt.Fprintln(stdout, string(b))
+		return 0
+	}
+	writeRedactedf(stdout, "CrossVerify Live Independent Intelligence Benchmark (%d project(s), cap=$%.4f)\n", len(report.Projects), budgetUSD)
+	if report.StaticOnly != nil {
+		writeRedactedf(stdout, "  StaticOnly:    omission=%.3f func=%.3f arch=%.3f useful=%.3f fpr=%.3f ev=%.3f cost=$%.4f\n",
+			report.StaticOnly.RequirementOmissionRecall, report.StaticOnly.FunctionalCompletenessRecall,
+			report.StaticOnly.ArchitectureInsightQuality, report.StaticOnly.UsefulRecommendationPrecision,
+			report.StaticOnly.FalsePositiveRate, report.StaticOnly.EvidenceAccuracy, report.StaticOnly.TotalCostUSD)
+	}
+	if ma := report.ModelAssisted; ma != nil {
+		writeRedactedf(stdout, "  ModelAssisted: executed=%t paired=%d skipped=%d degraded=%d stop=%s cost=$%.4f latency=%dms\n",
+			ma.Executed, len(ma.PairedProjectIDs), len(ma.SkippedProjectIDs), len(ma.DegradedProjectIDs),
+			ma.StopReason, ma.TotalCostUSD, ma.TotalLatencyMs)
+		if ma.DeltaSummary != nil {
+			d := ma.DeltaSummary
+			writeRedactedf(stdout, "  Paired Delta (%d project(s)): omission=%+.3f func=%+.3f arch=%+.3f useful=%+.3f fpr=%+.3f cost=$%+.4f\n",
+				d.PairedProjectCount, d.RequirementOmissionRecallDelta, d.FunctionalCompletenessRecallDelta,
+				d.ArchitectureInsightQualityDelta, d.UsefulRecommendationPrecisionDelta, d.FalsePositiveRateDelta, d.AdditionalCostUSD)
+		}
+	}
+	return 0
 }
 
 func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -119,6 +166,7 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	benchmarksDirFlag := fs.String("benchmarks-dir", "testdata/benchmarks", "Path to curated benchmark archetypes directory")
 	phase5Flag := fs.Bool("phase5", true, "Run full Phase 5 12-dimension engineering quality suite")
 	liveFlag := fs.Bool("live", false, "Run live provider benchmark (fail-closed if unavailable)")
+	enableLiveRunnerFlag := fs.Bool("enable-live-runner", false, "Explicitly authorize live provider calls for --live")
 	budgetUSDFlag := fs.Float64("budget-usd", 1.0, "Positive finite USD budget cap")
 	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
 	asJSON := fs.Bool("json", false, "Output indented JSON benchmark report")
@@ -182,7 +230,7 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !cfgVisited {
 			cfgPath = config.DefaultConfigPath()
 		}
-		return runEvalLiveFailClosed(cfgPath, budgetUSD, budgetVisited, stderr)
+		return runEvalLive(ctx, cfgPath, benchmarksDir, budgetUSD, budgetVisited, *enableLiveRunnerFlag, *asJSON, stdout, stderr)
 	}
 
 	info, statErr := os.Stat(benchmarksDir)
@@ -297,6 +345,13 @@ func printPhase5EvalReport(w io.Writer, report *eval.Phase5BenchmarkReport, benc
 			ind.UsefulRecommendationPrecision, ind.RecommendationAcceptanceRate, ind.FalsePositiveRate)
 		writeRedactedf(w, "  Evidence acc:     %.3f  Regression detect: %.3f  Cost: $%.4f  Latency: %dms\n",
 			ind.EvidenceAccuracy, ind.RegressionDetectionRate, ind.TotalCostUSD, ind.TotalLatencyMs)
+		if cl := ind.CrossLanguageQuality; cl != nil {
+			writeRedactedf(w, "  Cross-language:   semantic_coverage=%.3f  service_edge_applicable=%t  service_edge_recall=%.3f\n",
+				cl.SemanticExtractorCoverage, cl.CrossLanguageServiceEdgeApplicable, cl.CrossLanguageServiceEdgeRecall)
+		}
+		if ma := ind.ModelAssisted; ma != nil {
+			writeRedactedf(w, "  Model-assisted:   executed=%t  skip_reason=%s\n", ma.Executed, ma.SkipReason)
+		}
 		if len(ind.Limitations) > 0 {
 			writeRedacted(w, "  Limitations:\n")
 			for _, lim := range ind.Limitations {
@@ -310,7 +365,11 @@ func printPhase5EvalReport(w io.Writer, report *eval.Phase5BenchmarkReport, benc
 		gateStatus = "PASS"
 	}
 	writeRedactedf(w, "\nPhase 5 Release Gate: %s\n", gateStatus)
-	writeRedacted(w, "  Scope: evaluates the deterministic 12D + 7-archetype suite separately from the independent 7-project benchmark scores.\n")
+	indCount := 0
+	if report.Independent != nil {
+		indCount = len(report.Independent.Projects)
+	}
+	writeRedactedf(w, "  Scope: evaluates the deterministic 12D + 7-archetype suite separately from the independent %d-project benchmark scores.\n", indCount)
 	for _, crit := range report.Gate.Criteria {
 		tag := "FAIL"
 		if crit.Passed {

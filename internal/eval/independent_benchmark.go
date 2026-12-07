@@ -91,20 +91,24 @@ func populateIndependentReportDisclosures(report *IndependentIntelligenceReport)
 		return
 	}
 	syntheticCount := 0
+	externalOSSCount := 0
 	liveCount := 0
 	for _, p := range report.Projects {
-		if p.IsLiveProductionCode {
+		switch {
+		case p.IsLiveProductionCode:
 			liveCount++
-		} else {
+		case p.IsExternalOSSSlice:
+			externalOSSCount++
+		default:
 			syntheticCount++
 		}
 	}
 	report.GateCoverage = "Advisory diagnostic benchmark reported alongside, and evaluated separately from, the Phase 5 Release Gate (which gates the deterministic 12D and 7-archetype suite)."
 	report.Limitations = []string{
-		"Offline deterministic static-only evaluation ($0 cost, zero live LLM provider calls); model-assisted reasoning requires explicit --live execution with configured credentials.",
-		fmt.Sprintf("Scope covers %d curated synthetic fixture(s) plus %d selected internal Go package slice(s) of CrossVerify (not external third-party repositories).", syntheticCount, liveCount),
+		"Offline deterministic static-only evaluation ($0 cost, zero live LLM provider calls); model-assisted reasoning requires explicit --live --enable-live-runner execution with configured credentials and --budget-usd.",
+		fmt.Sprintf("Scope covers %d curated synthetic fixture(s), %d pinned MIT/BSD external open-source project slice(s) (go-chi/chi, honojs/hono, Kludex/starlette), plus %d selected internal Go package slice(s) of CrossVerify.", syntheticCount, externalOSSCount, liveCount),
 		"Evidence accuracy verifies that cited workspace paths and line numbers exist on disk (not full semantic runtime equivalence).",
-		"Known static signal bounds: boolean-only connect() methods without concrete resource handles are not flagged as connection leaks, and Go cross-module resolution supports single-level local go.mod replace directives without a full go.work or external module graph.",
+		"Known static signal bounds: boolean-only connect() methods without concrete resource handles are not flagged as connection leaks, TS/JS and Python extraction uses pure-Go structural parsers (capped below Go AST epistemic CONFIRMED), and Go cross-module resolution supports go.work and single-level local go.mod replace directives.",
 	}
 }
 
@@ -313,13 +317,22 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		}
 	}
 
+	codeFiles, semanticFiles := countSemanticExtractorCoverage(graph)
+	svcExp, svcMatched := scoreExpectedServiceEdges(graph, manifest.ExpectedServiceEdges)
+
 	res := IndependentProjectResult{
-		ProjectID:         manifest.ProjectID,
-		Language:          manifest.Language,
-		IndexedFiles:      len(graph.Files),
-		IndexedNodes:      len(graph.Nodes),
-		ControlFilesTotal: len(manifest.ControlFiles),
-		RegressionsTotal:  len(manifest.Regressions),
+		ProjectID:                   manifest.ProjectID,
+		Language:                    manifest.Language,
+		SourceKind:                  manifest.SourceKind,
+		IsExternalOSSSlice:          manifest.SourceKind == "external_oss_slice",
+		IndexedFiles:                len(graph.Files),
+		IndexedNodes:                len(graph.Nodes),
+		CodeFilesTotal:              codeFiles,
+		SemanticExtractorFiles:      semanticFiles,
+		ExpectedServiceEdgesTotal:   svcExp,
+		ExpectedServiceEdgesMatched: svcMatched,
+		ControlFilesTotal:           len(manifest.ControlFiles),
+		RegressionsTotal:            len(manifest.Regressions),
 	}
 
 	// Build control file set (normalized slash paths).
@@ -754,15 +767,19 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 		return IndependentProjectResult{}, err
 	}
 
+	codeFiles, semanticFiles := countSemanticExtractorCoverage(graph)
 	controlSet := buildControlSet(manifest.ControlFiles)
 	res := IndependentProjectResult{
-		ProjectID:            manifest.ProjectID,
-		Language:             lang,
-		IsLiveProductionCode: true,
-		IndexedFiles:         len(graph.Files),
-		IndexedNodes:         len(graph.Nodes),
-		ControlFilesTotal:    len(controlSet),
-		RegressionsTotal:     1,
+		ProjectID:              manifest.ProjectID,
+		Language:               lang,
+		SourceKind:             "live_internal_go_slice",
+		IsLiveProductionCode:   true,
+		IndexedFiles:           len(graph.Files),
+		IndexedNodes:           len(graph.Nodes),
+		CodeFilesTotal:         codeFiles,
+		SemanticExtractorFiles: semanticFiles,
+		ControlFilesTotal:      len(controlSet),
+		RegressionsTotal:       1,
 	}
 
 	for _, wantMod := range manifest.ExpectedBlastModules {
@@ -1425,7 +1442,51 @@ func safePrecisionRatio(num, denom int) float64 {
 	return float64(num) / float64(denom)
 }
 
-func aggregateIndependentReport(r *IndependentIntelligenceReport) {
+func countSemanticExtractorCoverage(g *types.ProjectKnowledgeGraph) (codeFiles int, semanticFiles int) {
+	if g == nil {
+		return 0, 0
+	}
+	for _, fs := range g.Files {
+		switch fs.ExtractorKind {
+		case intel.ExtractorGoAST, intel.ExtractorTSJSParser, intel.ExtractorPythonParser:
+			codeFiles++
+			semanticFiles++
+		case intel.ExtractorRegexHeuristic:
+			codeFiles++
+		}
+	}
+	return codeFiles, semanticFiles
+}
+
+func scoreExpectedServiceEdges(g *types.ProjectKnowledgeGraph, expected []ExpectedServiceEdge) (total int, matched int) {
+	if len(expected) == 0 {
+		return 0, 0
+	}
+	total = len(expected)
+	if g == nil {
+		return total, 0
+	}
+	for _, want := range expected {
+		wantFrom := normBenchPath(want.FromPath)
+		wantTo := normBenchPath(want.ToPath)
+		wantPrefix := strings.TrimSpace(want.RoutePrefix)
+		for _, e := range g.Edges {
+			if e.Tombstoned || e.Kind != types.EdgeDependsOn || e.Metadata["cross_language_service"] != "true" {
+				continue
+			}
+			fromOK := wantFrom == "" || strings.HasSuffix(e.FromID, ":"+wantFrom) || strings.Contains(e.FromID, wantFrom)
+			toOK := wantTo == "" || strings.HasSuffix(e.ToID, ":"+wantTo) || strings.Contains(e.ToID, wantTo)
+			prefixOK := wantPrefix == "" || strings.Contains(e.Metadata["target_route"], wantPrefix) || strings.Contains(e.Metadata["route"], wantPrefix)
+			if fromOK && toOK && prefixOK {
+				matched++
+				break
+			}
+		}
+	}
+	return total, matched
+}
+
+func summarizeIndependentProjects(projects []IndependentProjectResult) IndependentMetricSummary {
 	var (
 		reqTotal, reqHit         int
 		funcTotal, funcHit       int
@@ -1436,8 +1497,10 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 		ctrlTotal, ctrlFlag      int
 		evTotal, evVerified      int
 		regTotal, regDetected    int
+		totalCost                float64
+		totalLatency             int64
 	)
-	for _, p := range r.Projects {
+	for _, p := range projects {
 		reqTotal += p.RequirementOmissionsTotal
 		reqHit += p.RequirementOmissionsMatched
 		funcTotal += p.FunctionalGapsTotal
@@ -1457,19 +1520,128 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 		evVerified += p.EvidenceRefsVerified
 		regTotal += p.RegressionsTotal
 		regDetected += p.RegressionsDetected
-		r.TotalCostUSD += p.CostUSD
-		r.TotalLatencyMs += p.LatencyMs
+		totalCost += p.CostUSD
+		totalLatency += p.LatencyMs
 	}
-	r.RequirementOmissionRecall = safeBenchRatio(reqHit, reqTotal)
-	r.FunctionalCompletenessRecall = safeBenchRatio(funcHit, funcTotal)
-	r.ArchitectureInsightQuality = safeBenchRatio(archHit, archTotal)
-	r.ArchitectureInsightPrecision = safePrecisionRatio(archValid, archEmitted)
-	r.BlastRadiusRecall = safeBenchRatio(blastHit, blastTotal)
-	r.UsefulRecommendationPrecision = safeBenchRatio(recUse, recTotal)
+	fpr := 0.0
 	if ctrlTotal > 0 {
-		r.FalsePositiveRate = float64(ctrlFlag) / float64(ctrlTotal)
+		fpr = float64(ctrlFlag) / float64(ctrlTotal)
 	}
-	r.EvidenceAccuracy = safeBenchRatio(evVerified, evTotal)
-	r.RecommendationAcceptanceRate = safeBenchRatio(recAcc, recTotal)
-	r.RegressionDetectionRate = safeBenchRatio(regDetected, regTotal)
+	return IndependentMetricSummary{
+		ProjectCount:                  len(projects),
+		RequirementOmissionRecall:     safeBenchRatio(reqHit, reqTotal),
+		FunctionalCompletenessRecall:  safeBenchRatio(funcHit, funcTotal),
+		ArchitectureInsightQuality:    safeBenchRatio(archHit, archTotal),
+		ArchitectureInsightPrecision:  safePrecisionRatio(archValid, archEmitted),
+		BlastRadiusRecall:             safeBenchRatio(blastHit, blastTotal),
+		UsefulRecommendationPrecision: safeBenchRatio(recUse, recTotal),
+		FalsePositiveRate:             fpr,
+		EvidenceAccuracy:              safeBenchRatio(evVerified, evTotal),
+		RecommendationAcceptanceRate:  safeBenchRatio(recAcc, recTotal),
+		RegressionDetectionRate:       safeBenchRatio(regDetected, regTotal),
+		TotalCostUSD:                  totalCost,
+		TotalLatencyMs:                totalLatency,
+	}
+}
+
+func buildCrossLanguageQualityReport(projects []IndependentProjectResult) *CrossLanguageQualityReport {
+	type langAccum struct {
+		projCount   int
+		files       int
+		codeFiles   int
+		semFiles    int
+		blastTotal  int
+		blastHit    int
+		evTotal     int
+		evHit       int
+		ctrlTotal   int
+		ctrlFlagged int
+	}
+	byLangAcc := map[string]*langAccum{}
+	totalCode, totalSem := 0, 0
+	totalSvcExp, totalSvcHit := 0, 0
+
+	for _, p := range projects {
+		lang := strings.ToLower(strings.TrimSpace(p.Language))
+		if lang == "" {
+			lang = "unknown"
+		}
+		acc := byLangAcc[lang]
+		if acc == nil {
+			acc = &langAccum{}
+			byLangAcc[lang] = acc
+		}
+		acc.projCount++
+		acc.files += p.IndexedFiles
+		acc.codeFiles += p.CodeFilesTotal
+		acc.semFiles += p.SemanticExtractorFiles
+		acc.blastTotal += p.BlastRadiusTotal
+		acc.blastHit += p.BlastRadiusMatched
+		acc.evTotal += p.EvidenceRefsTotal
+		acc.evHit += p.EvidenceRefsVerified
+		acc.ctrlTotal += p.ControlFilesTotal
+		acc.ctrlFlagged += p.ControlFilesFlagged
+
+		totalCode += p.CodeFilesTotal
+		totalSem += p.SemanticExtractorFiles
+		totalSvcExp += p.ExpectedServiceEdgesTotal
+		totalSvcHit += p.ExpectedServiceEdgesMatched
+	}
+
+	byLang := make(map[string]LanguageQualitySummary, len(byLangAcc))
+	for lang, acc := range byLangAcc {
+		fpr := 0.0
+		if acc.ctrlTotal > 0 {
+			fpr = float64(acc.ctrlFlagged) / float64(acc.ctrlTotal)
+		}
+		byLang[lang] = LanguageQualitySummary{
+			Language:                  lang,
+			ProjectCount:              acc.projCount,
+			IndexedFiles:              acc.files,
+			CodeFilesTotal:            acc.codeFiles,
+			SemanticExtractorFiles:    acc.semFiles,
+			SemanticExtractorCoverage: safePrecisionRatio(acc.semFiles, acc.codeFiles),
+			BlastRadiusRecall:         safeBenchRatio(acc.blastHit, acc.blastTotal),
+			EvidenceAccuracy:          safeBenchRatio(acc.evHit, acc.evTotal),
+			FalsePositiveRate:         fpr,
+		}
+	}
+	svcApplicable := totalSvcExp > 0
+	svcRecall := 0.0
+	if svcApplicable {
+		svcRecall = float64(totalSvcHit) / float64(totalSvcExp)
+	}
+	return &CrossLanguageQualityReport{
+		ByLanguage:                         byLang,
+		SemanticExtractorCoverage:          safePrecisionRatio(totalSem, totalCode),
+		CrossLanguageServiceEdgeApplicable: svcApplicable,
+		CrossLanguageServiceEdgesExpected:  totalSvcExp,
+		CrossLanguageServiceEdgesMatched:   totalSvcHit,
+		CrossLanguageServiceEdgeRecall:     svcRecall,
+	}
+}
+
+func aggregateIndependentReport(r *IndependentIntelligenceReport) {
+	sum := summarizeIndependentProjects(r.Projects)
+	r.RequirementOmissionRecall = sum.RequirementOmissionRecall
+	r.FunctionalCompletenessRecall = sum.FunctionalCompletenessRecall
+	r.ArchitectureInsightQuality = sum.ArchitectureInsightQuality
+	r.ArchitectureInsightPrecision = sum.ArchitectureInsightPrecision
+	r.BlastRadiusRecall = sum.BlastRadiusRecall
+	r.UsefulRecommendationPrecision = sum.UsefulRecommendationPrecision
+	r.FalsePositiveRate = sum.FalsePositiveRate
+	r.EvidenceAccuracy = sum.EvidenceAccuracy
+	r.RecommendationAcceptanceRate = sum.RecommendationAcceptanceRate
+	r.RegressionDetectionRate = sum.RegressionDetectionRate
+	r.TotalCostUSD = sum.TotalCostUSD
+	r.TotalLatencyMs = sum.TotalLatencyMs
+	r.CrossLanguageQuality = buildCrossLanguageQualityReport(r.Projects)
+	staticCopy := sum
+	r.StaticOnly = &staticCopy
+	if r.ModelAssisted == nil {
+		r.ModelAssisted = &ModelAssistedBenchmarkReport{
+			Executed:   false,
+			SkipReason: "offline_static_only_mode",
+		}
+	}
 }

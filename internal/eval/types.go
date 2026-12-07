@@ -352,6 +352,14 @@ type IndependentRegressionSpec struct {
 	ExpectedSignalKeywords []string `json:"expected_signal_keywords"`
 }
 
+// ExpectedServiceEdge declares an expected cross-language HTTP/RPC service dependency edge
+// in an independent benchmark manifest (F-010).
+type ExpectedServiceEdge struct {
+	FromPath    string `json:"from_path"`
+	ToPath      string `json:"to_path"`
+	RoutePrefix string `json:"route_prefix,omitempty"`
+}
+
 // IndependentProjectManifest is loaded strictly from the sibling oracle directory
 // (<independentDir>_oracles/<project_id>.json), never from inside the analyzer fixture tree.
 type IndependentProjectManifest struct {
@@ -364,6 +372,7 @@ type IndependentProjectManifest struct {
 	ImpactTargetFiles    []string                    `json:"impact_target_files"`
 	ImpactProposal       string                      `json:"impact_proposal,omitempty"`
 	ExpectedBlastModules []string                    `json:"expected_blast_modules"`
+	ExpectedServiceEdges []ExpectedServiceEdge       `json:"expected_service_edges,omitempty"`
 	RegressionTargetFile string                      `json:"regression_target_file,omitempty"`
 	Targets              []IndependentTargetSpec     `json:"targets"`
 	RecommendationOracle []RecommendationOracleRule  `json:"recommendation_oracle"`
@@ -374,9 +383,15 @@ type IndependentProjectManifest struct {
 type IndependentProjectResult struct {
 	ProjectID                    string   `json:"project_id"`
 	Language                     string   `json:"language"`
+	SourceKind                   string   `json:"source_kind,omitempty"`
 	IsLiveProductionCode         bool     `json:"is_live_production_code,omitempty"`
+	IsExternalOSSSlice           bool     `json:"is_external_oss_slice,omitempty"`
 	IndexedFiles                 int      `json:"indexed_files"`
 	IndexedNodes                 int      `json:"indexed_nodes"`
+	CodeFilesTotal               int      `json:"code_files_total,omitempty"`
+	SemanticExtractorFiles       int      `json:"semantic_extractor_files,omitempty"`
+	ExpectedServiceEdgesTotal    int      `json:"expected_service_edges_total,omitempty"`
+	ExpectedServiceEdgesMatched  int      `json:"expected_service_edges_matched,omitempty"`
 	RequirementOmissionsTotal    int      `json:"requirement_omissions_total"`
 	RequirementOmissionsMatched  int      `json:"requirement_omissions_matched"`
 	FunctionalGapsTotal          int      `json:"functional_gaps_total"`
@@ -399,28 +414,108 @@ type IndependentProjectResult struct {
 	RegressionsDetected          int      `json:"regressions_detected"`
 	CostUSD                      float64  `json:"cost_usd"`
 	LatencyMs                    int64    `json:"latency_ms"`
+	ModelReasoningMode           string   `json:"model_reasoning_mode,omitempty"`
+	Degraded                     bool     `json:"degraded,omitempty"`
+	DegradedReason               string   `json:"degraded_reason,omitempty"`
 	MissedTargetIDs              []string `json:"missed_target_ids,omitempty"`
 	FlaggedControlFiles          []string `json:"flagged_control_files,omitempty"`
 }
 
+// LanguageQualitySummary breaks down benchmark metrics per language.
+type LanguageQualitySummary struct {
+	Language                  string  `json:"language"`
+	ProjectCount              int     `json:"project_count"`
+	IndexedFiles              int     `json:"indexed_files"`
+	CodeFilesTotal            int     `json:"code_files_total"`
+	SemanticExtractorFiles    int     `json:"semantic_extractor_files"`
+	SemanticExtractorCoverage float64 `json:"semantic_extractor_coverage"`
+	BlastRadiusRecall         float64 `json:"blast_radius_recall"`
+	EvidenceAccuracy          float64 `json:"evidence_accuracy"`
+	FalsePositiveRate         float64 `json:"false_positive_rate"`
+}
+
+// CrossLanguageQualityReport captures per-language semantic extraction coverage and explicit
+// zero-denominator-safe cross-language service-edge recall (F-010).
+type CrossLanguageQualityReport struct {
+	ByLanguage                         map[string]LanguageQualitySummary `json:"by_language,omitempty"`
+	SemanticExtractorCoverage          float64                           `json:"semantic_extractor_coverage"`
+	CrossLanguageServiceEdgeApplicable bool                              `json:"cross_language_service_edge_applicable"`
+	CrossLanguageServiceEdgesExpected  int                               `json:"cross_language_service_edges_expected"`
+	CrossLanguageServiceEdgesMatched   int                               `json:"cross_language_service_edges_matched"`
+	CrossLanguageServiceEdgeRecall     float64                           `json:"cross_language_service_edge_recall"`
+}
+
+// IndependentMetricSummary holds an aggregate metric snapshot over a set of evaluated projects.
+type IndependentMetricSummary struct {
+	ProjectCount                  int     `json:"project_count"`
+	RequirementOmissionRecall     float64 `json:"requirement_omission_recall"`
+	FunctionalCompletenessRecall  float64 `json:"functional_completeness_recall"`
+	ArchitectureInsightQuality    float64 `json:"architecture_insight_quality"`
+	ArchitectureInsightPrecision  float64 `json:"architecture_insight_precision"`
+	BlastRadiusRecall             float64 `json:"blast_radius_recall"`
+	UsefulRecommendationPrecision float64 `json:"useful_recommendation_precision"`
+	FalsePositiveRate             float64 `json:"false_positive_rate"`
+	EvidenceAccuracy              float64 `json:"evidence_accuracy"`
+	RecommendationAcceptanceRate  float64 `json:"recommendation_acceptance_rate"`
+	RegressionDetectionRate       float64 `json:"regression_detection_rate"`
+	TotalCostUSD                  float64 `json:"total_cost_usd"`
+	TotalLatencyMs                int64   `json:"total_latency_ms"`
+}
+
+// BenchmarkDeltaSummary records paired (ModelAssisted - StaticOnly) metric deltas computed
+// strictly over PairedProjectIDs with identical projects, inputs, and oracle rules (F-010).
+type BenchmarkDeltaSummary struct {
+	PairedProjectCount                int     `json:"paired_project_count"`
+	RequirementOmissionRecallDelta    float64 `json:"requirement_omission_recall_delta"`
+	FunctionalCompletenessRecallDelta float64 `json:"functional_completeness_recall_delta"`
+	ArchitectureInsightQualityDelta   float64 `json:"architecture_insight_quality_delta"`
+	UsefulRecommendationPrecisionDelta float64 `json:"useful_recommendation_precision_delta"`
+	FalsePositiveRateDelta            float64 `json:"false_positive_rate_delta"`
+	EvidenceAccuracyDelta             float64 `json:"evidence_accuracy_delta"`
+	RecommendationAcceptanceDelta     float64 `json:"recommendation_acceptance_delta"`
+	AdditionalCostUSD                 float64 `json:"additional_cost_usd"`
+	AdditionalLatencyMs               int64   `json:"additional_latency_ms"`
+}
+
+// ModelAssistedBenchmarkReport records live model-assisted benchmark execution separately from
+// StaticOnly baselines, never fabricating metrics when offline or budget-capped (F-008, F-010).
+type ModelAssistedBenchmarkReport struct {
+	Executed           bool                       `json:"executed"`
+	SkipReason         string                     `json:"skip_reason,omitempty"`
+	BudgetCapUSD       float64                    `json:"budget_cap_usd,omitempty"`
+	StopReason         string                     `json:"stop_reason,omitempty"`
+	PairedProjectIDs   []string                   `json:"paired_project_ids,omitempty"`
+	SkippedProjectIDs  []string                   `json:"skipped_project_ids,omitempty"`
+	DegradedProjectIDs []string                   `json:"degraded_project_ids,omitempty"`
+	Projects           []IndependentProjectResult `json:"projects,omitempty"`
+	StaticPaired       *IndependentMetricSummary  `json:"static_paired,omitempty"`
+	ModelPaired        *IndependentMetricSummary  `json:"model_paired,omitempty"`
+	DeltaSummary       *BenchmarkDeltaSummary     `json:"delta_summary,omitempty"`
+	TotalCostUSD       float64                    `json:"total_cost_usd"`
+	TotalLatencyMs     int64                      `json:"total_latency_ms"`
+}
+
 // IndependentIntelligenceReport aggregates engineering intelligence metrics across
-// independent multi-language projects and live production codebase packages.
+// independent multi-language projects, external OSS slices, and live production codebase packages.
 type IndependentIntelligenceReport struct {
-	EvaluationMode                string                     `json:"evaluation_mode"`
-	GeneratedAt                   time.Time                  `json:"generated_at"`
-	Projects                      []IndependentProjectResult `json:"projects"`
-	RequirementOmissionRecall     float64                    `json:"requirement_omission_recall"`
-	FunctionalCompletenessRecall  float64                    `json:"functional_completeness_recall"`
-	ArchitectureInsightQuality    float64                    `json:"architecture_insight_quality"`
-	ArchitectureInsightPrecision  float64                    `json:"architecture_insight_precision"`
-	BlastRadiusRecall             float64                    `json:"blast_radius_recall"`
-	UsefulRecommendationPrecision float64                    `json:"useful_recommendation_precision"`
-	FalsePositiveRate             float64                    `json:"false_positive_rate"`
-	EvidenceAccuracy              float64                    `json:"evidence_accuracy"`
-	RecommendationAcceptanceRate  float64                    `json:"recommendation_acceptance_rate"`
-	RegressionDetectionRate       float64                    `json:"regression_detection_rate"`
-	TotalCostUSD                  float64                    `json:"total_cost_usd"`
-	TotalLatencyMs                int64                      `json:"total_latency_ms"`
-	GateCoverage                  string                     `json:"gate_coverage,omitempty"`
-	Limitations                   []string                   `json:"limitations,omitempty"`
+	EvaluationMode                string                        `json:"evaluation_mode"`
+	GeneratedAt                   time.Time                     `json:"generated_at"`
+	Projects                      []IndependentProjectResult    `json:"projects"`
+	RequirementOmissionRecall     float64                       `json:"requirement_omission_recall"`
+	FunctionalCompletenessRecall  float64                       `json:"functional_completeness_recall"`
+	ArchitectureInsightQuality    float64                       `json:"architecture_insight_quality"`
+	ArchitectureInsightPrecision  float64                       `json:"architecture_insight_precision"`
+	BlastRadiusRecall             float64                       `json:"blast_radius_recall"`
+	UsefulRecommendationPrecision float64                       `json:"useful_recommendation_precision"`
+	FalsePositiveRate             float64                       `json:"false_positive_rate"`
+	EvidenceAccuracy              float64                       `json:"evidence_accuracy"`
+	RecommendationAcceptanceRate  float64                       `json:"recommendation_acceptance_rate"`
+	RegressionDetectionRate       float64                       `json:"regression_detection_rate"`
+	TotalCostUSD                  float64                       `json:"total_cost_usd"`
+	TotalLatencyMs                int64                         `json:"total_latency_ms"`
+	CrossLanguageQuality          *CrossLanguageQualityReport   `json:"cross_language_quality,omitempty"`
+	StaticOnly                    *IndependentMetricSummary     `json:"static_only,omitempty"`
+	ModelAssisted                 *ModelAssistedBenchmarkReport `json:"model_assisted,omitempty"`
+	GateCoverage                  string                        `json:"gate_coverage,omitempty"`
+	Limitations                   []string                      `json:"limitations,omitempty"`
 }

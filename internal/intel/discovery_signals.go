@@ -807,6 +807,71 @@ func discScanGoSourceAST(
 	return out
 }
 
+func extractScriptCommentSegment(rawLine, ext string) string {
+	trimmed := strings.TrimSpace(rawLine)
+	if trimmed == "" {
+		return ""
+	}
+	if ext == ".py" {
+		if strings.HasPrefix(trimmed, "#") {
+			return trimmed
+		}
+		var quote byte
+		escaped := false
+		for i := 0; i < len(rawLine); i++ {
+			c := rawLine[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if quote != 0 {
+				if c == '\\' {
+					escaped = true
+				} else if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '\'' || c == '"' {
+				quote = c
+				continue
+			}
+			if c == '#' {
+				return strings.TrimSpace(rawLine[i:])
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+		return trimmed
+	}
+	var quote byte
+	escaped := false
+	for i := 0; i < len(rawLine)-1; i++ {
+		c := rawLine[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' || c == '`' {
+			quote = c
+			continue
+		}
+		if c == '/' && (rawLine[i+1] == '/' || rawLine[i+1] == '*') {
+			return strings.TrimSpace(rawLine[i:])
+		}
+	}
+	return ""
+}
+
 func discScanScriptSource(
 	fp, ext, src string,
 	allow func(types.DiscoveryPerspective) bool,
@@ -817,13 +882,11 @@ func discScanScriptSource(
 	if allow(types.PerspectiveFunctionalCompleteness) {
 		lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
 		for idx, rawLine := range lines {
-			trimmed := strings.TrimSpace(rawLine)
-			isComment := (ext == ".py" && strings.HasPrefix(trimmed, "#")) ||
-				(ext != ".py" && (strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*")))
-			if !isComment {
+			commentSeg := extractScriptCommentSegment(rawLine, ext)
+			if commentSeg == "" {
 				continue
 			}
-			m := discCodeTodoCommentRe.FindStringSubmatch(trimmed)
+			m := discCodeTodoCommentRe.FindStringSubmatch(commentSeg)
 			if len(m) < 3 {
 				continue
 			}

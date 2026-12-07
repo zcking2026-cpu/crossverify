@@ -293,6 +293,31 @@ func computeReasoningNoveltyKey(
 	return types.SHA256Hex([]byte(payload))[:24]
 }
 
+type suiteCostLedgerCtxKey struct{}
+
+// WithSuiteCostLedger attaches a suite-wide SecondaryCostLedger to ctx so all tool-free
+// project model reasoning calls enforce both per-workspace and suite-wide budget ceilings
+// atomically inside the engine (F-008).
+func WithSuiteCostLedger(ctx context.Context, ledger *engine.CostLedger) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ledger == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, suiteCostLedgerCtxKey{}, ledger)
+}
+
+func suiteCostLedgerFromContext(ctx context.Context) *engine.CostLedger {
+	if ctx == nil {
+		return nil
+	}
+	if l, ok := ctx.Value(suiteCostLedgerCtxKey{}).(*engine.CostLedger); ok {
+		return l
+	}
+	return nil
+}
+
 // verifyReasoningPreflight enforces context cancellation, live egress policy across candidate
 // providers, and durable budget limits BEFORE consulting the novelty cache so policy/budget
 // restrictions can NEVER be bypassed via cached model syntheses.
@@ -305,6 +330,16 @@ func (ic *intelCoordinator) verifyReasoningPreflight(
 ) (types.CostLedgerSnapshot, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return types.CostLedgerSnapshot{}, false, err
+	}
+	if suiteLedger := suiteCostLedgerFromContext(ctx); suiteLedger != nil && suiteLedger.BudgetUSD() > 0 {
+		sSnap := suiteLedger.Snapshot()
+		if sSnap.BoundViolated {
+			return sSnap, false, fmt.Errorf("%w: suite budget ledger violated: %s", engine.ErrProviderBillingBoundViolated, sSnap.BoundViolationReason)
+		}
+		if sSnap.SpentUSD+sSnap.ReservedUSD+sSnap.UncertainUSD >= sSnap.BudgetUSD {
+			return sSnap, false, fmt.Errorf("%w: suite budget exhausted (spent=%.6f reserved=%.6f uncertain=%.6f cap=%.6f)",
+				engine.ErrCostBudgetExceeded, sSnap.SpentUSD, sSnap.ReservedUSD, sSnap.UncertainUSD, sSnap.BudgetUSD)
+		}
 	}
 	// Verify at least one candidate model is allowed under the live EgressPolicy.
 	if livePol != nil && ic.cfg != nil && len(targets) > 0 {
@@ -591,8 +626,9 @@ func (ic *intelCoordinator) runSingleToolFreeTarget(
 		MaxTurns:         maxTurns,
 		SoftContextBytes: ic.cfg.Defaults.SoftContextBytes,
 		HardContextBytes: ic.cfg.Defaults.HardContextBytes,
-		EgressPolicy:     &egressCopy,
-		CostLedger:       costLedger,
+		EgressPolicy:        &egressCopy,
+		CostLedger:          costLedger,
+		SecondaryCostLedger: suiteCostLedgerFromContext(ctx),
 		Validator: func(in engine.TurnValidationInput) engine.TurnValidationResult {
 			return validate(in, liveSB)
 		},

@@ -215,6 +215,7 @@ type RetryOptions struct {
 	Phase               string
 	Breaker             *CircuitBreaker
 	Ledger              *CostLedger
+	SecondaryLedger     *CostLedger
 	Bound               BillableUpperBound
 	Pricing             types.ModelPricing
 	BudgetEnforced      bool
@@ -412,41 +413,76 @@ func DoWithRetryAndBreaker(
 			}
 		}
 
-		var resID string
-		if opts.Ledger != nil {
-			var rerr error
-			resID, rerr = opts.Ledger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
-			if errors.Is(rerr, ErrBudgetCeilingActivated) {
-				if opts.ReestimateOnCeiling == nil {
-					if opts.Breaker != nil {
-						opts.Breaker.CancelProbe()
-					}
-					return ProviderChatResponse{}, rerr
+		secLedger := opts.SecondaryLedger
+		if secLedger == opts.Ledger {
+			secLedger = nil
+		}
+		reserveLedgersOnce := func() (string, string, error) {
+			var r1, r2 string
+			var err error
+			if opts.Ledger != nil {
+				r1, err = opts.Ledger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
+				if err != nil {
+					return "", "", err
 				}
-				newBound, newPricing, reErr := opts.ReestimateOnCeiling()
-				if reErr != nil {
-					if opts.Breaker != nil {
-						opts.Breaker.CancelProbe()
-					}
-					return ProviderChatResponse{}, reErr
-				}
-				opts.Bound = newBound
-				opts.Pricing = newPricing
-				opts.BudgetEnforced = true
-				resID, rerr = opts.Ledger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
 			}
-			if rerr != nil {
+			if secLedger != nil {
+				r2, err = secLedger.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
+				if err != nil {
+					if opts.Ledger != nil && r1 != "" {
+						opts.Ledger.Release(r1)
+					}
+					return "", "", err
+				}
+			}
+			return r1, r2, nil
+		}
+		releaseLedgers := func(r1, r2 string) {
+			if opts.Ledger != nil && r1 != "" {
+				opts.Ledger.Release(r1)
+			}
+			if secLedger != nil && r2 != "" {
+				secLedger.Release(r2)
+			}
+		}
+		markLedgersUncertain := func(r1, r2 string) {
+			if opts.Ledger != nil && r1 != "" {
+				opts.Ledger.MarkUncertain(r1)
+			}
+			if secLedger != nil && r2 != "" {
+				secLedger.MarkUncertain(r2)
+			}
+		}
+
+		resID, secResID, rerr := reserveLedgersOnce()
+		if errors.Is(rerr, ErrBudgetCeilingActivated) {
+			if opts.ReestimateOnCeiling == nil {
 				if opts.Breaker != nil {
 					opts.Breaker.CancelProbe()
 				}
 				return ProviderChatResponse{}, rerr
 			}
+			newBound, newPricing, reErr := opts.ReestimateOnCeiling()
+			if reErr != nil {
+				if opts.Breaker != nil {
+					opts.Breaker.CancelProbe()
+				}
+				return ProviderChatResponse{}, reErr
+			}
+			opts.Bound = newBound
+			opts.Pricing = newPricing
+			opts.BudgetEnforced = true
+			resID, secResID, rerr = reserveLedgersOnce()
+		}
+		if rerr != nil {
+			if opts.Breaker != nil {
+				opts.Breaker.CancelProbe()
+			}
+			return ProviderChatResponse{}, rerr
 		}
 
 		if err := ctx.Err(); err != nil {
-			if opts.Ledger != nil {
-				opts.Ledger.Release(resID)
-			}
+			releaseLedgers(resID, secResID)
 			if opts.Breaker != nil {
 				opts.Breaker.CancelProbe()
 			}
@@ -458,26 +494,44 @@ func DoWithRetryAndBreaker(
 			if opts.Breaker != nil {
 				opts.Breaker.RecordSuccess()
 			}
-			if opts.Ledger != nil {
+			if opts.Ledger != nil || secLedger != nil {
 				settlePricing := opts.Pricing
 				if opts.Bound.Pricing.IsConfigured() {
 					settlePricing = opts.Bound.Pricing
 				}
-				if !resp.Usage.UsageComplete && settlePricing.IsConfigured() && (opts.BudgetEnforced || opts.Ledger.BudgetUSD() > 0) {
-					opts.Ledger.MarkUncertain(resID)
-				} else if serr := opts.Ledger.Settle(resID, resp.Usage, settlePricing); serr != nil {
-					return ProviderChatResponse{}, serr
+				anyBudgetActive := opts.BudgetEnforced ||
+					(opts.Ledger != nil && opts.Ledger.BudgetUSD() > 0) ||
+					(secLedger != nil && secLedger.BudgetUSD() > 0)
+				if !resp.Usage.UsageComplete && settlePricing.IsConfigured() && anyBudgetActive {
+					markLedgersUncertain(resID, secResID)
+				} else {
+					var primaryErr error
+					if opts.Ledger != nil {
+						if serr := opts.Ledger.Settle(resID, resp.Usage, settlePricing); serr != nil {
+							primaryErr = serr
+						}
+					}
+					if secLedger != nil {
+						if primaryErr != nil {
+							secLedger.MarkUncertain(secResID)
+						} else if serr := secLedger.Settle(secResID, resp.Usage, settlePricing); serr != nil {
+							return ProviderChatResponse{}, serr
+						}
+					}
+					if primaryErr != nil {
+						return ProviderChatResponse{}, primaryErr
+					}
 				}
 			}
 			return resp, nil
 		}
 
 		lastErr = sendErr
-		if opts.Ledger != nil {
+		if opts.Ledger != nil || secLedger != nil {
 			if isPreSendLocalError(sendErr) {
-				opts.Ledger.Release(resID)
+				releaseLedgers(resID, secResID)
 			} else {
-				opts.Ledger.MarkUncertain(resID)
+				markLedgersUncertain(resID, secResID)
 			}
 		}
 

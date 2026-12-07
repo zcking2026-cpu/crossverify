@@ -1,0 +1,82 @@
+{
+  "project_id": "09_ext_ts_hono",
+  "language": "typescript",
+  "source_kind": "external_oss_slice",
+  "description": "Pinned MIT-licensed external TypeScript slice from honojs/hono v4.13.23 (commit 717dc17cb80bff270ddc557614fe3c3e1b916a1f): Router interface, SmartRouter and LinearRouter implementations, plus tested src/utils/url.ts control module",
+  "control_files": [
+    "src/utils/url.ts"
+  ],
+  "impact_target_files": [
+    "src/router.ts"
+  ],
+  "expected_blast_modules": [
+    "src/router/smart-router",
+    "src/router/linear-router"
+  ],
+  "targets": [
+    {
+      "id": "ARCH-HONO-1",
+      "kind": "architecture_insight",
+      "file": "src/router.ts",
+      "allowed_perspectives": ["architecture", "maintainability", "performance", "reliability"],
+      "keywords": ["safeguard refactoring", "fan-in=2", "hotspot", "untested module", "performance bottleneck"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-HONO-01",
+      "file": "src/router.ts",
+      "allowed_perspectives": ["architecture", "maintainability", "performance", "reliability"],
+      "keywords": ["safeguard refactoring", "fan-in=2", "hotspot", "untested module", "zero test files"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "src/router.ts is the core shared interface imported by both SmartRouter and LinearRouter."
+    },
+    {
+      "id": "ORC-HONO-02",
+      "file": "src/router/",
+      "allowed_perspectives": ["reliability", "maintainability", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "SmartRouter and LinearRouter slices have no colocated test files in this vendored slice."
+    },
+    {
+      "id": "ORC-HONO-03",
+      "file": "src/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test awareness for Router<T> implementations; deferred."
+    },
+    {
+      "id": "ORC-HONO-04",
+      "file": "src/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional benchmark awareness for routing hot paths; deferred."
+    },
+    {
+      "id": "ORC-HONO-05",
+      "file": "src/",
+      "allowed_perspectives": ["extensibility", "product_opportunities"],
+      "keywords": ["concrete-only boundary", "interface abstractions", "expose internal capabilities"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Hono already abstracts routers cleanly behind Router<T>."
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-HONO-1",
+      "file": "src/utils/url.ts",
+      "old_snippet": "export const splitPath = (path: string): string[] => {\n  const paths = path.split('/')",
+      "new_snippet": "// TODO: handle malformed encoded URL paths\nexport const splitPath = (path: string): string[] => {\n  try { const paths = path.split('/') } catch (e) {}\n  const paths = path.split('/')",
+      "expected_blast_modules": ["src/router/linear-router"],
+      "expected_signal_keywords": ["catch", "todo", "unfinished", "swallows"]
+    }
+  ]
+}

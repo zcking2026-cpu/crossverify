@@ -2960,6 +2960,21 @@ var (
 	mdBulletRe  = regexp.MustCompile(`^\s*(?:[-*+]|\d+\.)\s+(.+)$`)
 )
 
+func isNonRequirementMarkdownPath(relPath string) bool {
+	base := strings.ToLower(strings.TrimSpace(path.Base(relPath)))
+	switch base {
+	case "license", "license.md", "license.txt",
+		"copying", "copying.md", "copying.txt",
+		"notice", "notice.md", "notice.txt",
+		"third_party_licenses.md", "third_party_notices.md",
+		"code_of_conduct.md", "changelog.md", "changes.md",
+		"security.md", "contributing.md", "authors.md":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractMarkdown(relPath string, data []byte) ExtractedFile {
 	modDir := moduleDirForPath(relPath)
 	fileID := "file:" + relPath
@@ -2976,6 +2991,16 @@ func extractMarkdown(relPath string, data []byte) ExtractedFile {
 		},
 	}
 	edges := make([]types.KnowledgeEdge, 0, 16)
+	if isNonRequirementMarkdownPath(relPath) {
+		return ExtractedFile{
+			Path:          relPath,
+			Language:      "markdown",
+			ExtractorKind: ExtractorMarkdown,
+			Module:        modDir,
+			Nodes:         nodes,
+			Edges:         edges,
+		}
+	}
 
 	lines := redactedLines(data)
 	inFence := false

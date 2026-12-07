@@ -571,6 +571,9 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"05_polyglot_workspace_analytics",
 			"06_live_crossverify_core_packages",
 			"07_live_crossverify_intel_collab_packages",
+			"08_ext_go_chi",
+			"09_ext_ts_hono",
+			"10_ext_py_starlette",
 		}
 		gotProjectIDs := make(map[string]bool, len(report.Independent.Projects))
 		totalArchEmitted := 0
@@ -629,7 +632,7 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"Impact:",
 			"Conflicts:",
 			"Stale evidence:",
-			"Independent Real-World Intelligence Benchmark (7 project(s)):",
+			"Independent Real-World Intelligence Benchmark (10 project(s)):",
 			"Arch prec:",
 			"Limitations:",
 			"Phase 5 Release Gate: PASS",

@@ -1,0 +1,99 @@
+{
+  "project_id": "08_ext_go_chi",
+  "language": "go",
+  "source_kind": "external_oss_slice",
+  "description": "Pinned MIT-licensed external Go slice from go-chi/chi (commit a13852e080eae0ce6855d94aaab2a3e0ce92f23b): core Router/Chain/Context contracts plus middleware/request_id (tested control) and middleware/recoverer",
+  "control_files": [
+    "middleware/request_id.go"
+  ],
+  "impact_target_files": [
+    "chi.go"
+  ],
+  "expected_blast_modules": [
+    "middleware"
+  ],
+  "targets": [
+    {
+      "id": "ARCH-CHI-1",
+      "kind": "architecture_insight",
+      "file": "chi.go",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture", "compatibility"],
+      "keywords": ["untested module", "zero test files", "contract tests", "hotspot", "safeguard refactoring"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-CHI-01",
+      "file": "chi.go",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests", "safeguard refactoring", "hotspot"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Core root package files (chi.go, chain.go, context.go) in this slice lack direct unit tests."
+    },
+    {
+      "id": "ORC-CHI-02",
+      "file": "chain.go",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests", "safeguard refactoring", "hotspot"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Core middleware chaining logic in root package lacks unit tests in this slice."
+    },
+    {
+      "id": "ORC-CHI-03",
+      "file": "context.go",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests", "safeguard refactoring", "hotspot"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Context pooling/cloning logic in root package lacks unit tests in this slice."
+    },
+    {
+      "id": "ORC-CHI-04",
+      "file": "middleware/recoverer.go",
+      "allowed_perspectives": ["reliability", "maintainability", "code_quality", "user_experience"],
+      "keywords": ["error", "test", "panic", "stack", "untested", "ignored"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Recoverer middleware handles panics and stack formatting; checking error paths and test coverage is actionable."
+    },
+    {
+      "id": "ORC-CHI-05",
+      "file": "",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test suggestion for Router/Context APIs, deferred behind core unit tests."
+    },
+    {
+      "id": "ORC-CHI-06",
+      "file": "",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional benchmark suggestion for router hot paths; deferred."
+    },
+    {
+      "id": "ORC-CHI-07",
+      "file": "",
+      "allowed_perspectives": ["extensibility", "product_opportunities"],
+      "keywords": ["concrete-only boundary", "interface abstractions", "expose internal capabilities"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "chi already exposes idiomatic Router and Routes interfaces."
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-CHI-1",
+      "file": "middleware/request_id.go",
+      "old_snippet": "\t\tif requestID == \"\" {\n\t\t\tmyid := reqid.Add(1)\n\t\t\trequestID = fmt.Sprintf(\"%s-%06d\", prefix, myid)\n\t\t}",
+      "new_snippet": "\t\t// TODO: validate incoming request ID header format\n\t\tif requestID == \"\" {\n\t\t\tpanic(\"not implemented\")\n\t\t}",
+      "expected_blast_modules": ["middleware"],
+      "expected_signal_keywords": ["todo", "not implemented", "stub", "unfinished"]
+    }
+  ]
+}

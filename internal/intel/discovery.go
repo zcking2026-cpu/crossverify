@@ -2397,9 +2397,9 @@ func discCodeQuality(
 			continue
 		}
 
-		// Signal B: Oversized source file (> 25 KiB) or high function density (>= 15 functions).
+		// Signal B: Oversized source file (> 25 KiB) or dense multi-responsibility file (>= 15 functions and >= 16 KiB).
 		funcCount := len(idx.fileFuncs[fp])
-		if fs.Size > discOversizedFileBytes || funcCount >= discManyFuncsPerFile {
+		if fs.Size > discOversizedFileBytes || (funcCount >= discManyFuncsPerFile && fs.Size >= discPerfDenseBytes) {
 			tier := structuralTier
 			if staleSet[fp] || fs.Stale {
 				tier = types.EpistemicInferred
@@ -2616,7 +2616,7 @@ func discMaintainability(
 		untested := len(m.TestFiles) == 0 && len(m.Tests) == 0
 		monolithic := len(m.SourceFiles) >= discMonolithicModuleFiles ||
 			m.TotalBytes >= discMonolithicModuleBytes ||
-			len(m.Functions) >= discManyFuncsPerFile
+			(len(m.Functions) >= discManyFuncsPerFile && m.TotalBytes >= discPerfDenseBytes)
 
 		if untested {
 			out = append(out, types.DiscoveryOpportunity{

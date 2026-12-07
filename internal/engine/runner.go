@@ -829,7 +829,8 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			}
 		}
 
-		budgetEnforced := req.CostLedger != nil && req.CostLedger.BudgetUSD() > 0
+		budgetEnforced := (req.CostLedger != nil && req.CostLedger.BudgetUSD() > 0) ||
+			(req.SecondaryCostLedger != nil && req.SecondaryCostLedger.BudgetUSD() > 0)
 		if budgetEnforced && (!hasPricing || (adapter.Type() != config.ProviderTypeOllama && !pricing.IsConfigured())) {
 			return failOutcome(fmt.Errorf("%w: model %q (%s) has no configured pricing under active cost budget", ErrUnknownModelPricing, req.Target.Alias, req.Target.Model))
 		}
@@ -921,6 +922,7 @@ func (m *MultiProviderEngine) runSingleCandidate(
 			Phase:               fmt.Sprintf("round_%d_turn_%d", req.Round, turn),
 			Breaker:             m.breakerFor(adapter),
 			Ledger:              req.CostLedger,
+			SecondaryLedger:     req.SecondaryCostLedger,
 			Bound:               bound,
 			Pricing:             effPricing,
 			BudgetEnforced:      budgetEnforced,
