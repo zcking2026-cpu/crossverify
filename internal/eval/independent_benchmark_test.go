@@ -19,23 +19,38 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
+	oracleDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles")
+
+	// Enforce strict separation: ZERO oracle manifest files may reside inside analyzer fixture workspaces.
+	if err := filepath.WalkDir(indDir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if !d.IsDir() && strings.EqualFold(d.Name(), "benchmark_manifest.json") {
+			t.Fatalf("oracle leakage: found %s inside analyzer input tree %s (oracles must live strictly in %s)", p, indDir, oracleDir)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", indDir, err)
+	}
 
 	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, repoRoot)
 	if err != nil {
 		t.Fatalf("RunIndependentIntelligenceBenchmark: %v", err)
 	}
-	if report == nil || len(report.Projects) < 4 {
-		t.Fatalf("expected at least 4 independent benchmark projects (3 multi-language + 1 live Go production codebase), got %+v", report)
+	if report == nil || len(report.Projects) < 7 {
+		t.Fatalf("expected at least 7 independent benchmark projects (5 multi-language/multi-module fixtures + 2 live Go production slices), got %+v", report)
 	}
 
 	gotIDs := map[string]bool{}
 	for _, p := range report.Projects {
 		gotIDs[p.ProjectID] = true
-		t.Logf("project=%s lang=%s live=%t files=%d nodes=%d req=%d/%d func=%d/%d arch=%d/%d blast=%d/%d rec=%d(useful=%d,acc=%d) ctrl_fp=%d/%d ev=%d/%d reg=%d/%d latency=%dms missed=%v flagged_ctrl=%v",
+		t.Logf("project=%s lang=%s live=%t files=%d nodes=%d req=%d/%d func=%d/%d arch=%d/%d arch_prec=%d/%d blast=%d/%d rec=%d(useful=%d,acc=%d) ctrl_fp=%d/%d ev=%d/%d reg=%d/%d latency=%dms missed=%v flagged_ctrl=%v",
 			p.ProjectID, p.Language, p.IsLiveProductionCode, p.IndexedFiles, p.IndexedNodes,
 			p.RequirementOmissionsMatched, p.RequirementOmissionsTotal,
 			p.FunctionalGapsMatched, p.FunctionalGapsTotal,
 			p.ArchitectureInsightsMatched, p.ArchitectureInsightsTotal,
+			p.ArchitectureInsightsValid, p.ArchitectureInsightsEmitted,
 			p.BlastRadiusMatched, p.BlastRadiusTotal,
 			p.EmittedRecommendations, p.UsefulRecommendations, p.AcceptedRecommendations,
 			p.ControlFilesFlagged, p.ControlFilesTotal,
@@ -48,17 +63,21 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 		"01_go_invoice_service",
 		"02_ts_taskflow_api",
 		"03_py_pipeline_worker",
-		"04_live_go_production_packages",
+		"04_go_multi_module_order_platform",
+		"05_polyglot_workspace_analytics",
+		"06_live_crossverify_core_packages",
+		"07_live_crossverify_intel_collab_packages",
 	} {
 		if !gotIDs[wantID] {
 			t.Fatalf("expected independent report to include project %q, got %v", wantID, gotIDs)
 		}
 	}
 
-	t.Logf("AGGREGATE: req_omission=%.3f func_complete=%.3f arch_quality=%.3f blast_recall=%.3f useful_prec=%.3f fpr=%.3f ev_acc=%.3f accept=%.3f reg_detect=%.3f cost=$%.4f latency=%dms",
+	t.Logf("AGGREGATE: req_omission=%.3f func_complete=%.3f arch_recall=%.3f arch_prec=%.3f blast_recall=%.3f useful_prec=%.3f fpr=%.3f ev_acc=%.3f accept=%.3f reg_detect=%.3f cost=$%.4f latency=%dms",
 		report.RequirementOmissionRecall,
 		report.FunctionalCompletenessRecall,
 		report.ArchitectureInsightQuality,
+		report.ArchitectureInsightPrecision,
 		report.BlastRadiusRecall,
 		report.UsefulRecommendationPrecision,
 		report.FalsePositiveRate,
@@ -83,6 +102,9 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 	}
 	if report.ArchitectureInsightQuality < 0.70 {
 		t.Fatalf("expected ArchitectureInsightQuality >= 0.70, got %.3f", report.ArchitectureInsightQuality)
+	}
+	if report.ArchitectureInsightPrecision < 0.70 {
+		t.Fatalf("expected ArchitectureInsightPrecision >= 0.70, got %.3f", report.ArchitectureInsightPrecision)
 	}
 	if report.BlastRadiusRecall < 0.90 {
 		t.Fatalf("expected BlastRadiusRecall >= 0.90, got %.3f", report.BlastRadiusRecall)
@@ -241,7 +263,7 @@ func TestIndependentMatchesTargetPerspectiveAndBehaviorAlignment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	rawManifest, err := os.ReadFile(filepath.Join(repoRoot, "testdata", "benchmarks_independent", "03_py_pipeline_worker", "benchmark_manifest.json"))
+	rawManifest, err := os.ReadFile(filepath.Join(repoRoot, "testdata", "benchmarks_independent_oracles", "03_py_pipeline_worker.json"))
 	if err != nil {
 		t.Fatalf("read python manifest: %v", err)
 	}
@@ -344,14 +366,14 @@ func TestIndependentPropagatesLiveGoError(t *testing.T) {
 	}
 	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
 
-	// 1. A directory that is NOT a Go module (no go.mod) is cleanly skipped (3 projects, no error).
+	// 1. A directory that is NOT a Go module (no go.mod) is cleanly skipped (5 fixture projects, no error).
 	emptyLive := t.TempDir()
 	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, emptyLive)
 	if err != nil {
 		t.Fatalf("expected non-Go liveRepoDir to skip cleanly, got err=%v", err)
 	}
-	if len(report.Projects) != 3 {
-		t.Fatalf("expected 3 fixture projects when liveRepoDir is not a Go repo, got %d", len(report.Projects))
+	if len(report.Projects) != 5 {
+		t.Fatalf("expected 5 fixture projects when liveRepoDir is not a Go repo, got %d", len(report.Projects))
 	}
 
 	// 2. A live Go repo dir where a required package path is corrupted (regular file instead of directory)

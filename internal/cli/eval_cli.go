@@ -291,8 +291,8 @@ func printPhase5EvalReport(w io.Writer, report *eval.Phase5BenchmarkReport, benc
 	if report.Independent != nil {
 		ind := report.Independent
 		writeRedactedf(w, "\nIndependent Real-World Intelligence Benchmark (%d project(s)):\n", len(ind.Projects))
-		writeRedactedf(w, "  Omission recall:  %.3f  Functional recall: %.3f  Architecture: %.3f\n",
-			ind.RequirementOmissionRecall, ind.FunctionalCompletenessRecall, ind.ArchitectureInsightQuality)
+		writeRedactedf(w, "  Omission recall:  %.3f  Functional recall: %.3f  Arch recall: %.3f  Arch prec: %.3f\n",
+			ind.RequirementOmissionRecall, ind.FunctionalCompletenessRecall, ind.ArchitectureInsightQuality, ind.ArchitectureInsightPrecision)
 		writeRedactedf(w, "  Useful precision: %.3f  Acceptance rate:   %.3f  False pos:    %.3f\n",
 			ind.UsefulRecommendationPrecision, ind.RecommendationAcceptanceRate, ind.FalsePositiveRate)
 		writeRedactedf(w, "  Evidence acc:     %.3f  Regression detect: %.3f  Cost: $%.4f  Latency: %dms\n",

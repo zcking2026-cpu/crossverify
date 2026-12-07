@@ -378,6 +378,8 @@ type IndependentProjectResult struct {
 	FunctionalGapsMatched       int      `json:"functional_gaps_matched"`
 	ArchitectureInsightsTotal   int      `json:"architecture_insights_total"`
 	ArchitectureInsightsMatched int      `json:"architecture_insights_matched"`
+	ArchitectureInsightsEmitted int      `json:"architecture_insights_emitted"`
+	ArchitectureInsightsValid   int      `json:"architecture_insights_valid"`
 	BlastRadiusTotal            int      `json:"blast_radius_total"`
 	BlastRadiusMatched          int      `json:"blast_radius_matched"`
 	EmittedRecommendations      int      `json:"emitted_recommendations"`
@@ -404,6 +406,7 @@ type IndependentIntelligenceReport struct {
 	RequirementOmissionRecall     float64                    `json:"requirement_omission_recall"`
 	FunctionalCompletenessRecall  float64                    `json:"functional_completeness_recall"`
 	ArchitectureInsightQuality    float64                    `json:"architecture_insight_quality"`
+	ArchitectureInsightPrecision  float64                    `json:"architecture_insight_precision"`
 	BlastRadiusRecall             float64                    `json:"blast_radius_recall"`
 	UsefulRecommendationPrecision float64                    `json:"useful_recommendation_precision"`
 	FalsePositiveRate             float64                    `json:"false_positive_rate"`

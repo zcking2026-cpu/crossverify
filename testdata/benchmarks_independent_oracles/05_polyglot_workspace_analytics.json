@@ -1,0 +1,193 @@
+{
+  "project_id": "05_polyglot_workspace_analytics",
+  "language": "polyglot",
+  "description": "Complex polyglot TypeScript + Python monorepo with clean sanitize/normalizer control modules, cross-module TS blast radius, empty catch, bare except pass, unimplemented stubs, unfinished backpressure/watermark TODOs, and connection lifecycle asymmetry",
+  "control_files": [
+    "services/gateway/src/utils/sanitize.ts",
+    "services/analytics/etl/normalizer.py"
+  ],
+  "impact_target_files": [
+    "services/gateway/src/models/event.ts"
+  ],
+  "expected_blast_modules": [
+    "services/gateway/src/services",
+    "services/gateway/src/api"
+  ],
+  "targets": [
+    {
+      "id": "REQ-POLY-1",
+      "kind": "requirement_omission",
+      "file": "services/gateway/src/services/ingest.ts",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["backpressure", "queue limits", "unfinished requirement"]
+    },
+    {
+      "id": "REQ-POLY-2",
+      "kind": "requirement_omission",
+      "file": "services/analytics/etl/aggregator.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["watermark", "late-arriving", "unfinished requirement"]
+    },
+    {
+      "id": "FUNC-POLY-1",
+      "kind": "functional_gap",
+      "file": "services/gateway/src/services/ingest.ts",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["empty catch", "swallows errors", "swallows thrown exceptions"]
+    },
+    {
+      "id": "FUNC-POLY-2",
+      "kind": "functional_gap",
+      "file": "services/gateway/src/services/ingest.ts",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "stub placeholder", "not implemented"]
+    },
+    {
+      "id": "FUNC-POLY-3",
+      "kind": "functional_gap",
+      "file": "services/analytics/etl/aggregator.py",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["except-pass", "swallows errors", "silently ignoring failures"]
+    },
+    {
+      "id": "FUNC-POLY-4",
+      "kind": "functional_gap",
+      "file": "services/analytics/etl/exporter.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["notimplementederror", "unimplemented stub", "stub placeholder"]
+    },
+    {
+      "id": "ARCH-POLY-1",
+      "kind": "architecture_insight",
+      "file": "services/gateway/src/models/event.ts",
+      "allowed_perspectives": ["architecture", "maintainability", "performance"],
+      "keywords": ["safeguard refactoring", "fan-in=2", "hotspot", "performance bottleneck"]
+    },
+    {
+      "id": "ARCH-POLY-2",
+      "kind": "architecture_insight",
+      "file": "services/analytics/etl/exporter.py",
+      "allowed_perspectives": ["architecture", "maintainability"],
+      "keywords": ["teardown", "close", "lifecycle", "shutdown", "connect"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-POLY-01",
+      "file": "services/gateway/src/services/ingest.ts",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["empty catch", "swallows errors", "swallows thrown exceptions"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Confirmed defect: empty catch silently swallows telemetry sink delivery errors."
+    },
+    {
+      "id": "ORC-POLY-02",
+      "file": "services/gateway/src/services/ingest.ts",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "stub placeholder", "not implemented", "backpressure", "unfinished requirement"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omissions in gateway ingestion (flushBacklog stub and backpressure queue limit)."
+    },
+    {
+      "id": "ORC-POLY-03",
+      "file": "services/analytics/etl/aggregator.py",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["except-pass", "swallows errors", "silently ignoring failures"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Confirmed defect: bare except Exception: pass silently drops corrupt analytics rows."
+    },
+    {
+      "id": "ORC-POLY-04",
+      "file": "services/analytics/etl/aggregator.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["watermark", "late-arriving", "unfinished requirement"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: late-arriving watermark window TODO in BatchAggregator."
+    },
+    {
+      "id": "ORC-POLY-05",
+      "file": "services/analytics/etl/exporter.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["notimplementederror", "unimplemented stub", "stub placeholder"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: export_parquet raises NotImplementedError."
+    },
+    {
+      "id": "ORC-POLY-06",
+      "file": "services/analytics/etl/exporter.py",
+      "allowed_perspectives": ["architecture", "maintainability"],
+      "keywords": ["teardown", "close", "lifecycle", "shutdown", "connect"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Architecture lifecycle asymmetry: ParquetExporter opens connection without close/teardown hook."
+    },
+    {
+      "id": "ORC-POLY-07",
+      "file": "docs/requirements.md",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unmatched documented requirement", "backpressure", "watermark", "parquet"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real cross-service documented requirements missing from gateway and ETL."
+    },
+    {
+      "id": "ORC-POLY-08",
+      "file": "services/",
+      "allowed_perspectives": ["reliability", "maintainability", "user_experience", "architecture"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests", "safeguard refactoring", "hotspot"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Gateway API/services/models and ETL aggregator/exporter modules lack automated unit tests."
+    },
+    {
+      "id": "ORC-POLY-09",
+      "file": "services/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test awareness, deferred behind baseline defects and unit tests."
+    },
+    {
+      "id": "ORC-POLY-10",
+      "file": "services/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional micro-benchmark observation; not accepted immediately."
+    },
+    {
+      "id": "ORC-POLY-11",
+      "file": "services/",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional interface abstraction hint; deferred."
+    },
+    {
+      "id": "ORC-POLY-12",
+      "allowed_perspectives": ["product_opportunities"],
+      "keywords": ["expose internal capabilities", "public cli/api surface"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Internal ETL/model modules should not be exposed directly as public surfaces."
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-POLY-1",
+      "file": "services/gateway/src/utils/sanitize.ts",
+      "old_snippet": "if (!cleaned || !/^[a-z0-9_-]+$/.test(cleaned)) {\n    throw new Error(\"invalid tenant identifier\");\n  }",
+      "new_snippet": "// TODO: restore tenant identifier validation\n  try { if (!cleaned) { throw new Error(\"not implemented\"); } } catch (e) {}",
+      "expected_blast_modules": ["services/gateway/src/services"],
+      "expected_signal_keywords": ["catch", "todo", "not implemented", "incomplete"]
+    }
+  ]
+}

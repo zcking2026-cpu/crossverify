@@ -566,7 +566,10 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"01_go_invoice_service",
 			"02_ts_taskflow_api",
 			"03_py_pipeline_worker",
-			"04_live_go_production_packages",
+			"04_go_multi_module_order_platform",
+			"05_polyglot_workspace_analytics",
+			"06_live_crossverify_core_packages",
+			"07_live_crossverify_intel_collab_packages",
 		}
 		gotProjectIDs := make(map[string]bool, len(report.Independent.Projects))
 		for _, p := range report.Independent.Projects {
@@ -589,7 +592,8 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"Impact:",
 			"Conflicts:",
 			"Stale evidence:",
-			"Independent Real-World Intelligence Benchmark (4 project(s)):",
+			"Independent Real-World Intelligence Benchmark (7 project(s)):",
+			"Arch prec:",
 			"Release Gate: PASS",
 			"[PASS] all_12_dimensions_covered",
 		} {

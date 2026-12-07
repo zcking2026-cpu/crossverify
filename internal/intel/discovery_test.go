@@ -1274,3 +1274,64 @@ func F4() int { return core.Core() }
 		t.Fatalf("unexpected ranking summary: %+v", summary)
 	}
 }
+
+func TestDiscoverySignalsApiLayerLeakAndLifecycleTeardown(t *testing.T) {
+	ws := t.TempDir()
+	writeTestFiles(t, ws, map[string]string{
+		"go.mod": "module example.com/signals\n\ngo 1.24\n",
+		"pkg/api/constants.go": `package api
+const Topic = "events"
+`,
+		"pkg/domain/order.go": `package domain
+import "example.com/signals/pkg/api"
+func EventTopic() string { return api.Topic }
+`,
+		"worker/client.py": `class StreamClient:
+    def connect(self):
+        return True
+`,
+		"worker/clean_client.py": `class CleanClient:
+    def connect(self):
+        return True
+    def close(self):
+        return None
+`,
+	})
+	sb := newTestSandbox(t, ws, nil)
+	g, err := SyncGraph(context.Background(), sb, nil, SyncOptions{
+		WorkspaceHash: "signals-arch-test",
+		WorkspacePath: ws,
+		VerifyContent: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncGraph: %v", err)
+	}
+	res, err := RunDiscovery(sb, g, DiscoverOptions{
+		Perspectives:     []types.DiscoveryPerspective{types.PerspectiveArchitecture},
+		MaxOpportunities: 20,
+	})
+	if err != nil {
+		t.Fatalf("RunDiscovery: %v", err)
+	}
+	var sawLayerLeak, sawLifecycle, sawCleanFalsePos bool
+	for _, opp := range res.Opportunities {
+		if strings.Contains(opp.ID, "layer_leak:pkg/domain->pkg/api") {
+			sawLayerLeak = true
+		}
+		if strings.Contains(opp.ID, "lifecycle_teardown:worker/client.py") {
+			sawLifecycle = true
+		}
+		if strings.Contains(opp.ID, "lifecycle_teardown:worker/clean_client.py") {
+			sawCleanFalsePos = true
+		}
+	}
+	if !sawLayerLeak {
+		t.Fatalf("expected pkg/domain -> pkg/api layer leak finding, got %+v", res.Opportunities)
+	}
+	if !sawLifecycle {
+		t.Fatalf("expected lifecycle_teardown finding on worker/client.py, got %+v", res.Opportunities)
+	}
+	if sawCleanFalsePos {
+		t.Fatalf("did not expect lifecycle_teardown finding on worker/clean_client.py which implements close()")
+	}
+}

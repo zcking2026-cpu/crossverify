@@ -1,0 +1,190 @@
+{
+  "project_id": "04_go_multi_module_order_platform",
+  "language": "go",
+  "description": "Complex 7-package Go order platform with clean clock/catalog controls, multi-hop catalog->pricing->domain blast radius, domain->api layering leak, silent snapshot write error, TTL expiration omission, dead-letter panic stub, unbounded HTTP body read, and missing CLI --help",
+  "control_files": [
+    "pkg/clock/clock.go",
+    "pkg/catalog/catalog.go"
+  ],
+  "impact_target_files": [
+    "pkg/catalog/catalog.go"
+  ],
+  "expected_blast_modules": [
+    "pkg/pricing",
+    "pkg/domain"
+  ],
+  "targets": [
+    {
+      "id": "REQ-ORD-1",
+      "kind": "requirement_omission",
+      "file": "pkg/inventory/ledger.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["ttl expiration", "reservation ttl", "abandoned carts", "unfinished requirement"]
+    },
+    {
+      "id": "FUNC-ORD-1",
+      "kind": "functional_gap",
+      "file": "pkg/events/bus.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "not implemented", "replaydeadletters"]
+    },
+    {
+      "id": "FUNC-ORD-2",
+      "kind": "functional_gap",
+      "file": "pkg/inventory/ledger.go",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["ignored error", "discards the error", "writefile"]
+    },
+    {
+      "id": "FUNC-ORD-3",
+      "kind": "functional_gap",
+      "file": "pkg/api/handler.go",
+      "allowed_perspectives": ["reliability", "user_experience"],
+      "keywords": ["without size limit", "maxbytesreader", "oversized", "raw internal error"]
+    },
+    {
+      "id": "ARCH-ORD-1",
+      "kind": "architecture_insight",
+      "file": "pkg/domain/order.go",
+      "allowed_perspectives": ["architecture"],
+      "keywords": ["boundary violation", "outer layer", "inverting clean dependency", "architectural layering"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-ORD-01",
+      "file": "pkg/inventory/ledger.go",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["ignored error", "writefile", "blank identifier"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Confirmed defect: discarded os.WriteFile error can silently lose inventory reservation snapshots."
+    },
+    {
+      "id": "ORC-ORD-02",
+      "file": "pkg/inventory/ledger.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["ttl expiration", "reservation ttl", "unfinished requirement"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: abandoned cart reservation TTL expiration cleanup is still TODO."
+    },
+    {
+      "id": "ORC-ORD-03",
+      "file": "pkg/events/bus.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unimplemented stub", "not implemented", "replaydeadletters"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Required omission: ReplayDeadLetters panics at runtime with not implemented."
+    },
+    {
+      "id": "ORC-ORD-04",
+      "file": "pkg/api/handler.go",
+      "allowed_perspectives": ["reliability"],
+      "keywords": ["without size limit", "maxbytesreader", "oversized"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable HTTP reliability hardening against unbounded request body reads."
+    },
+    {
+      "id": "ORC-ORD-05",
+      "file": "pkg/api/handler.go",
+      "allowed_perspectives": ["user_experience"],
+      "keywords": ["raw internal error", "err.error()", "http 5xx"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Actionable API ergonomics fix to avoid exposing raw internal error strings."
+    },
+    {
+      "id": "ORC-ORD-06",
+      "file": "pkg/domain/order.go",
+      "allowed_perspectives": ["architecture"],
+      "keywords": ["boundary violation", "outer layer", "inverting clean dependency"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Critical architectural layering fix: pkg/domain must not import outer HTTP pkg/api."
+    },
+    {
+      "id": "ORC-ORD-07",
+      "file": "cmd/orderd/main.go",
+      "allowed_perspectives": ["user_experience"],
+      "keywords": ["help/usage guidance", "os.args", "--help"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Explicitly required by docs/requirements.md: orderd CLI needs --help output."
+    },
+    {
+      "id": "ORC-ORD-08",
+      "file": "docs/requirements.md",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["unmatched documented requirement", "--help", "ttl expiration", "dead-letter"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real documented requirements missing from implementation."
+    },
+    {
+      "id": "ORC-ORD-09",
+      "file": "pkg/",
+      "allowed_perspectives": ["reliability", "maintainability", "user_experience"],
+      "keywords": ["untested module", "zero test files", "error-feedback tests", "safeguard refactoring", "hotspot"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Untested production order/inventory/pricing/events/api packages lack automated test coverage."
+    },
+    {
+      "id": "ORC-ORD-10",
+      "file": "cmd/orderd/main.go",
+      "allowed_perspectives": ["maintainability", "user_experience"],
+      "keywords": ["zero test files", "error-feedback tests"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "CLI entrypoint has zero automated tests."
+    },
+    {
+      "id": "ORC-ORD-11",
+      "file": "pkg/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional contract-test awareness, deferred behind baseline unit tests and defects."
+    },
+    {
+      "id": "ORC-ORD-12",
+      "file": "pkg/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional micro-benchmark observation; not accepted immediately."
+    },
+    {
+      "id": "ORC-ORD-13",
+      "file": "pkg/",
+      "allowed_perspectives": ["extensibility"],
+      "keywords": ["concrete-only boundary", "lacks interface abstractions"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional abstraction hint on concrete types; deferred."
+    },
+    {
+      "id": "ORC-ORD-14",
+      "allowed_perspectives": ["product_opportunities"],
+      "keywords": ["expose internal capabilities", "public cli/api surface"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Internal packages are fronted by pkg/api and cmd/orderd; exposing internals directly is noise."
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-ORD-1",
+      "file": "pkg/catalog/catalog.go",
+      "old_snippet": "if !ok {\n\t\treturn Product{}, ErrSKUNotFound\n\t}",
+      "new_snippet": "// TODO: restore missing SKU error handling\n\tif !ok {\n\t\tpanic(\"not implemented\")\n\t}",
+      "expected_blast_modules": ["pkg/pricing"],
+      "expected_signal_keywords": ["todo", "not implemented", "stub", "panic", "incomplete"]
+    }
+  ]
+}

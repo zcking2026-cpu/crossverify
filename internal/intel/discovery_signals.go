@@ -29,6 +29,9 @@ var (
 	discCodeTodoCommentRe = regexp.MustCompile(`(?i)\b(TODO|FIXME|TBD)\s*(?:\([^)]*\))?\s*:\s*(.{6,})`)
 	discJSStubRe          = regexp.MustCompile(`(?i)\bthrow\s+new\s+\w*Error\s*\(\s*['"\x60][^'"\x60]*(?:not implemented|unimplemented|todo)[^'"\x60]*['"\x60]`)
 	discPythonStubRe      = regexp.MustCompile(`(?m)\braise\s+NotImplementedError\b`)
+	discPythonConnectRe   = regexp.MustCompile(`(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+connect\s*\(`)
+	discJSConnectRe       = regexp.MustCompile(`(?m)^[ \t]*(?:async[ \t]+)?connect\s*\(`)
+	discTeardownHintRe    = regexp.MustCompile(`(?i)\b(close|disconnect|shutdown|teardown|dispose|__exit__|__aexit__)\b`)
 	discUncheckedErrFuncs = map[string]bool{
 		"Decode":      true,
 		"Unmarshal":   true,
@@ -47,7 +50,9 @@ var (
 		"types": true, "domain": true, "model": true, "models": true, "core": true, "entity": true, "entities": true,
 	}
 	discOuterLayerTokens = map[string]bool{
-		"cli": true, "cmd": true, "mcp": true, "http": true, "server": true, "ui": true, "web": true, "handler": true, "handlers": true, "transport": true,
+		"cli": true, "cmd": true, "mcp": true, "http": true, "server": true, "ui": true, "web": true,
+		"handler": true, "handlers": true, "transport": true, "api": true, "routes": true, "router": true,
+		"controller": true, "controllers": true, "gateway": true,
 	}
 )
 
@@ -147,7 +152,8 @@ func discDeepCodeSignals(
 		allow(types.PerspectiveCodeQuality) ||
 		allow(types.PerspectiveFunctionalCompleteness) ||
 		allow(types.PerspectiveUserExperience) ||
-		allow(types.PerspectiveMaintainability)
+		allow(types.PerspectiveMaintainability) ||
+		allow(types.PerspectiveArchitecture)
 	if !needSourceScan {
 		return out
 	}
@@ -876,6 +882,44 @@ func discScanScriptSource(
 					ImplementationCost:      2,
 					TechnicalRisk:           2,
 					Confidence:              0.96,
+				},
+			})
+		}
+	}
+
+	// 2. Resource/connection lifecycle asymmetry: explicit connect() method without close/teardown hook.
+	if allow(types.PerspectiveArchitecture) && !discTeardownHintRe.MatchString(src) {
+		var connLoc []int
+		if ext == ".py" {
+			connLoc = discPythonConnectRe.FindStringIndex(src)
+		} else {
+			connLoc = discJSConnectRe.FindStringIndex(src)
+		}
+		if connLoc != nil {
+			line := 1 + strings.Count(src[:connLoc[0]], "\n")
+			ref := discFormatCitation(fp, line)
+			out = append(out, discTaggedSignal{
+				kind: "lifecycle_teardown",
+				opp: types.DiscoveryOpportunity{
+					ID:                      fmt.Sprintf("disc:architecture:lifecycle_teardown:%s:%d", fp, line),
+					Title:                   fmt.Sprintf("Connection lifecycle asymmetry: connect() lacks close/teardown hook at %s", ref),
+					Perspective:             types.PerspectiveArchitecture,
+					Classification:          types.DiscoveryStronglySupportedOpportunity,
+					SourceKind:              "static_analysis",
+					EpistemicTier:           types.EpistemicStronglySupported,
+					WhatIsMissing:           fmt.Sprintf("Source file %s defines a connect() lifecycle entrypoint at %s without any corresponding close(), disconnect(), shutdown(), or context-manager teardown method.", fp, ref),
+					WhyItMatters:            "Components that open external connections without an explicit teardown lifecycle leak sockets, file handles, or broker sessions during shutdown and retries.",
+					AffectedWorkflow:        fmt.Sprintf("Connection management and graceful shutdown in %s.", fp),
+					EvidenceRefs:            []string{ref},
+					ConsequenceIfUnresolved: "Long-running workers accumulate leaked connections and cannot shut down cleanly.",
+					RecommendedSolution:     fmt.Sprintf("Add an explicit close()/disconnect() teardown method (or context-manager __exit__ hook in Python) paired with connect() in %s.", fp),
+					EstimatedCost:           "Low (<2 hours to add teardown hook and lifecycle test).",
+					ExpectedBenefit:         "Prevents resource leaks and enables deterministic graceful shutdown.",
+					UserValue:               3,
+					EngineeringImpact:       4,
+					ImplementationCost:      1,
+					TechnicalRisk:           1,
+					Confidence:              0.88,
 				},
 			})
 		}
