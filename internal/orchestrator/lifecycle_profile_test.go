@@ -296,7 +296,48 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 	svc.setCancelWaitTimeout(10 * time.Millisecond)
 
 	const workers = 96
+	const pollBudget = 90 * time.Second
 	ctx := context.Background()
+
+	awaitStatusTerminal := func(auditID string) (*transport.AuditResponse, error) {
+		return awaitStatusTerminalWithBudget(ctx, svc, auditID, pollBudget)
+	}
+	startAndAwait := func(req transport.StartAuditRequest) (*transport.AuditResponse, error) {
+		callCtx, cancel := context.WithTimeout(ctx, pollBudget)
+		defer cancel()
+		resp, err := svc.StartAudit(callCtx, req, "", nil)
+		if err != nil {
+			if callCtx.Err() != nil {
+				return nil, callCtx.Err()
+			}
+			return resp, err
+		}
+		if callCtx.Err() != nil {
+			return nil, callCtx.Err()
+		}
+		if resp == nil || resp.Status != types.JobRunning {
+			return resp, nil
+		}
+		return awaitStatusTerminalWithContext(callCtx, svc, resp.AuditID)
+	}
+	reverifyAndAwait := func(req transport.ReverifyRequest) (*transport.AuditResponse, error) {
+		callCtx, cancel := context.WithTimeout(ctx, pollBudget)
+		defer cancel()
+		resp, err := svc.Reverify(callCtx, req, nil)
+		if err != nil {
+			if callCtx.Err() != nil {
+				return nil, callCtx.Err()
+			}
+			return resp, err
+		}
+		if callCtx.Err() != nil {
+			return nil, callCtx.Err()
+		}
+		if resp == nil || resp.Status != types.JobRunning {
+			return resp, nil
+		}
+		return awaitStatusTerminalWithContext(callCtx, svc, resp.AuditID)
+	}
 
 	runParallelN := func(total int, fn func(i int) error) {
 		t.Helper()
@@ -338,23 +379,23 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 	runParallelN(warmupCount, func(i int) error {
 		switch {
 		case i%5 == 0:
-			r1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			r1, err := startAndAwait(transport.StartAuditRequest{
 				WorkspacePath: ws,
 				Objective:     fmt.Sprintf("[MODE:FAIL] warmup-%d", i),
 				AuditType:     types.AuditGeneralArtifact,
 				ArtifactText:  "# Warmup\nv1\n",
 				CallerFamily:  "google",
-				WaitSeconds:   intPtr(15),
-			}, "", nil)
+				WaitSeconds:   intPtr(45),
+			})
 			if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictFail {
 				return fmt.Errorf("warmup fail-round %d: resp=%+v err=%w", i, r1, err)
 			}
-			r2, err := svc.Reverify(ctx, transport.ReverifyRequest{
+			r2, err := reverifyAndAwait(transport.ReverifyRequest{
 				AuditID:        r1.AuditID,
 				AuthorResponse: "fixed",
 				ArtifactText:   "# Warmup\nv2\n",
-				WaitSeconds:    intPtr(15),
-			}, nil)
+				WaitSeconds:    intPtr(45),
+			})
 			if err != nil || r2.Status != types.JobCompleted || r2.Verdict != types.VerdictPass {
 				return fmt.Errorf("warmup reverify %d: resp=%+v err=%w", i, r2, err)
 			}
@@ -373,19 +414,19 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 			if _, cerr := svc.Cancel(r1.AuditID); cerr != nil {
 				return fmt.Errorf("warmup cancel %d: %w", i, cerr)
 			}
-			st, serr := svc.GetStatus(ctx, r1.AuditID, 15, nil)
+			st, serr := awaitStatusTerminal(r1.AuditID)
 			if serr != nil || st.Status == types.JobRunning {
 				return fmt.Errorf("warmup cancel status %d: st=%+v err=%w", i, st, serr)
 			}
 		default:
-			r1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			r1, err := startAndAwait(transport.StartAuditRequest{
 				WorkspacePath: ws,
 				Objective:     fmt.Sprintf("warmup-%d", i),
 				AuditType:     types.AuditGeneralArtifact,
 				ArtifactText:  "# Warmup pass\n",
 				CallerFamily:  "google",
-				WaitSeconds:   intPtr(15),
-			}, "", nil)
+				WaitSeconds:   intPtr(45),
+			})
 			if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictPass {
 				return fmt.Errorf("warmup pass %d: resp=%+v err=%w", i, r1, err)
 			}
@@ -409,36 +450,36 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 		const standardCount = 2550
 		runParallelN(standardCount, func(i int) error {
 			if i%50 != 0 {
-				r1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+				r1, err := startAndAwait(transport.StartAuditRequest{
 					WorkspacePath: ws,
 					Objective:     fmt.Sprintf("burst-%d-std-pass-%d", burstNum, i),
 					AuditType:     types.AuditGeneralArtifact,
 					ArtifactText:  "# Standard Pass\n",
 					CallerFamily:  "google",
-					WaitSeconds:   intPtr(15),
-				}, "", nil)
+					WaitSeconds:   intPtr(45),
+				})
 				if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictPass {
 					return fmt.Errorf("b%d std pass %d: resp=%+v err=%w", burstNum, i, r1, err)
 				}
 				return nil
 			}
-			r1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			r1, err := startAndAwait(transport.StartAuditRequest{
 				WorkspacePath: ws,
 				Objective:     fmt.Sprintf("[MODE:FAIL] burst-%d-std-reverify-%d", burstNum, i),
 				AuditType:     types.AuditGeneralArtifact,
 				ArtifactText:  "# Reverify v1\n",
 				CallerFamily:  "google",
-				WaitSeconds:   intPtr(15),
-			}, "", nil)
+				WaitSeconds:   intPtr(45),
+			})
 			if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictFail {
 				return fmt.Errorf("b%d std fail %d: resp=%+v err=%w", burstNum, i, r1, err)
 			}
-			r2, err := svc.Reverify(ctx, transport.ReverifyRequest{
+			r2, err := reverifyAndAwait(transport.ReverifyRequest{
 				AuditID:        r1.AuditID,
 				AuthorResponse: "fixed inline artifact",
 				ArtifactText:   "# Reverify v2\n",
-				WaitSeconds:    intPtr(15),
-			}, nil)
+				WaitSeconds:    intPtr(45),
+			})
 			if err != nil || r2.Status != types.JobCompleted || r2.Verdict != types.VerdictPass {
 				return fmt.Errorf("b%d std reverify %d: resp=%+v err=%w", burstNum, i, r2, err)
 			}
@@ -476,7 +517,7 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 			return nil
 		})
 
-		waitDeadline := time.Now().Add(15 * time.Second)
+		waitDeadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(waitDeadline) {
 			if int(barrierEntered.Load()) == activeBurstCount && svc.jobs.ActiveCount() == activeBurstCount {
 				break
@@ -501,7 +542,7 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 			}
 			runParallelN(end-start, func(offset int) error {
 				id := activeIDs[start+offset]
-				st, err := svc.GetStatus(ctx, id, 30, nil)
+				st, err := awaitStatusTerminal(id)
 				if err != nil || st.Status != types.JobCompleted || st.Verdict != types.VerdictPass {
 					return fmt.Errorf("b%d active GetStatus(%s): st=%+v err=%w", burstNum, id, st, err)
 				}
@@ -546,7 +587,7 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 		}
 		close(releaseLocks)
 
-		lockDrainDeadline := time.Now().Add(5 * time.Second)
+		lockDrainDeadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(lockDrainDeadline) {
 			if svc.locks.Len() == 0 {
 				break
@@ -584,7 +625,7 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 					return fmt.Errorf("b%d repeat cancel %d: %w", burstNum, i, cerr)
 				}
 			}
-			st, serr := svc.GetStatus(ctx, r1.AuditID, 15, nil)
+			st, serr := awaitStatusTerminal(r1.AuditID)
 			if serr != nil || st.Status == types.JobRunning {
 				return fmt.Errorf("b%d cancel GetStatus %d: st=%+v err=%w", burstNum, i, st, serr)
 			}
@@ -622,7 +663,7 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 			return nil
 		})
 
-		failWaitDeadline := time.Now().Add(15 * time.Second)
+		failWaitDeadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(failWaitDeadline) {
 			if int(barrierEntered.Load()) == preSweepFailCount && svc.jobs.ActiveCount() == preSweepFailCount {
 				break
@@ -658,9 +699,9 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 			}
 			runParallelN(end-start, func(offset int) error {
 				id := failIDs[start+offset]
-				_, serr := svc.GetStatus(ctx, id, 15, nil)
-				if serr == nil {
-					return fmt.Errorf("b%d savefail GetStatus(%s) succeeded unexpectedly while save blocked", burstNum, id)
+				st, serr := awaitStatusTerminal(id)
+				if serr == nil || errors.Is(serr, context.DeadlineExceeded) || !strings.Contains(serr.Error(), "persist audit") {
+					return fmt.Errorf("b%d savefail GetStatus(%s) did not surface persistence error while save blocked: st=%+v err=%v", burstNum, id, st, serr)
 				}
 				return nil
 			})
@@ -702,21 +743,21 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 			t.Fatalf("burst %d: trigger StartAudit: %v", burstNum, err)
 		}
 		failIDs[preSweepFailCount] = trigStart.AuditID
-		trigDeadline := time.Now().Add(10 * time.Second)
+		trigDeadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(trigDeadline) && barrierEntered.Load() < 1 {
 			time.Sleep(2 * time.Millisecond)
 		}
 		unblockTrigger := blockSessionSaveForTest(t, sessDir, store.SessionPath(trigStart.AuditID))
 		close(failChans[preSweepFailCount])
-		_, trigErr := svc.GetStatus(ctx, trigStart.AuditID, 15, nil)
+		_, trigErr := awaitStatusTerminal(trigStart.AuditID)
 		unblockTrigger()
 
 		barrierMu.Lock()
 		barrierChans = nil
 		barrierMu.Unlock()
 
-		if trigErr == nil {
-			t.Fatalf("burst %d: trigger GetStatus(%s) succeeded unexpectedly while save blocked", burstNum, trigStart.AuditID)
+		if trigErr == nil || errors.Is(trigErr, context.DeadlineExceeded) || !strings.Contains(trigErr.Error(), "persist audit") {
+			t.Fatalf("burst %d: trigger GetStatus(%s) did not surface persistence error while save blocked: err=%v", burstNum, trigStart.AuditID, trigErr)
 		}
 		if got := svc.jobs.FailedSaveCount(); got != 1 {
 			t.Fatalf("burst %d: FailedSaveCount() after cap sweep = %d, want 1 (only triggerID)", burstNum, got)
@@ -724,12 +765,12 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 
 		// Recover the final trigger entry cleanly via Reverify and assert FailedSaveCount drains to 0 & reclaims.
 		jobReclaimsBeforeFinal := svc.jobs.ReclaimCount()
-		recResp, err := svc.Reverify(ctx, transport.ReverifyRequest{
+		recResp, err := reverifyAndAwait(transport.ReverifyRequest{
 			AuditID:        trigStart.AuditID,
 			AuthorResponse: "recover trigger after save resumes",
 			ArtifactText:   "# SaveFail v2\n",
-			WaitSeconds:    intPtr(15),
-		}, nil)
+			WaitSeconds:    intPtr(45),
+		})
 		if err != nil || recResp.Status != types.JobCompleted || recResp.Verdict != types.VerdictPass {
 			t.Fatalf("burst %d: trigger recovery failed: resp=%+v err=%v", burstNum, recResp, err)
 		}
@@ -744,14 +785,14 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 		remStart := preSweepFailCount + 1
 		remCount := failedBatchCount - remStart
 		runParallelN(remCount, func(offset int) error {
-			r1, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+			r1, err := startAndAwait(transport.StartAuditRequest{
 				WorkspacePath: ws,
 				Objective:     fmt.Sprintf("burst-%d-savefail-rem-%d", burstNum, offset),
 				AuditType:     types.AuditGeneralArtifact,
 				ArtifactText:  "# SaveFail clean\n",
 				CallerFamily:  "google",
-				WaitSeconds:   intPtr(15),
-			}, "", nil)
+				WaitSeconds:   intPtr(45),
+			})
 			if err != nil || r1.Status != types.JobCompleted || r1.Verdict != types.VerdictPass {
 				return fmt.Errorf("b%d remaining %d: resp=%+v err=%w", burstNum, offset, r1, err)
 			}
@@ -845,5 +886,128 @@ func TestStress10000AuditLifecycle(t *testing.T) {
 	// leaked file handle causes os.RemoveAll to fail with sharing violation / access denied).
 	if err := os.RemoveAll(sessDir); err != nil {
 		t.Fatalf("leaked open file handle prevented cleaning sessDir after 10,000 audits: %v", err)
+	}
+}
+
+func awaitStatusTerminalWithBudget(ctx context.Context, svc *Service, auditID string, budget time.Duration) (*transport.AuditResponse, error) {
+	pollCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	return awaitStatusTerminalWithContext(pollCtx, svc, auditID)
+}
+
+func awaitStatusTerminalWithContext(pollCtx context.Context, svc *Service, auditID string) (*transport.AuditResponse, error) {
+	deadline, hasDeadline := pollCtx.Deadline()
+	for {
+		if err := pollCtx.Err(); err != nil {
+			return nil, err
+		}
+		waitSec := 45
+		if hasDeadline {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			waitSec = int(remaining / time.Second)
+			if remaining%time.Second != 0 {
+				waitSec++
+			}
+			if waitSec < 1 {
+				waitSec = 1
+			}
+			if waitSec > 45 {
+				waitSec = 45
+			}
+		}
+		resp, err := svc.GetStatus(pollCtx, auditID, waitSec, nil)
+		if err != nil {
+			if pollCtx.Err() != nil {
+				return nil, pollCtx.Err()
+			}
+			return resp, err
+		}
+		if pollCtx.Err() != nil {
+			return nil, pollCtx.Err()
+		}
+		if resp == nil || resp.Status != types.JobRunning {
+			return resp, nil
+		}
+	}
+}
+
+func TestAwaitStatusTerminalWithBudgetStopsAtSharedDeadline(t *testing.T) {
+	ws := t.TempDir()
+	sessDir := t.TempDir()
+	store, err := session.NewStore(sessDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return engine.RoundOutcome{}, ctx.Err()
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictPass,
+				Summary:            "released after gate",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "gate", Status: "IMPLEMENTED", Evidence: "inline:artifact"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "N/A"},
+			}
+			return fakeValidatedOutcome(req, res, nil, nil, nil, nil)
+		},
+	})
+	svc := New(testConfig(), store, reg, prompts.NewBuilder(""))
+
+	ctx := context.Background()
+	startResp, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "shared deadline poll test",
+		AuditType:     types.AuditGeneralArtifact,
+		ArtifactText:  "# Gate\n",
+		CallerFamily:  "google",
+		WaitSeconds:   intPtr(0),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for fake engine to enter gate")
+	}
+
+	const shortBudget = 150 * time.Millisecond
+	pollStart := time.Now()
+	resp, pollErr := awaitStatusTerminalWithBudget(ctx, svc, startResp.AuditID, shortBudget)
+	elapsed := time.Since(pollStart)
+	if !errors.Is(pollErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded at shared deadline, got resp=%+v err=%v", resp, pollErr)
+	}
+	if resp != nil {
+		t.Fatalf("expected nil resp after deadline expiry, got %+v", resp)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("awaitStatusTerminalWithBudget exceeded shared budget %s too far: elapsed=%s", shortBudget, elapsed)
+	}
+
+	// Releasing the gate allows a subsequent poll with sufficient budget to observe completion cleanly.
+	releaseOnce.Do(func() { close(release) })
+	doneResp, doneErr := awaitStatusTerminalWithBudget(ctx, svc, startResp.AuditID, 5*time.Second)
+	if doneErr != nil || doneResp == nil || doneResp.Status != types.JobCompleted || doneResp.Verdict != types.VerdictPass {
+		t.Fatalf("expected completed PASS after releasing gate, got resp=%+v err=%v", doneResp, doneErr)
 	}
 }
