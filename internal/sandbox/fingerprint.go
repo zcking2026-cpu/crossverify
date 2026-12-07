@@ -261,6 +261,9 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 			continue
 		}
 		idxEnt, hasIdx := indexEntries[rel]
+		if !hasIdx && isCrossVerifyAtomicTempFile(path.Base(rel)) {
+			continue
+		}
 		idxTag := ""
 		if hasIdx {
 			idxTag = idxEnt.mode + ":" + idxEnt.oid
@@ -419,7 +422,7 @@ func (s *Sandbox) walkDirEntriesV2(startDir string, opts WorkspaceFingerprintOpt
 					if d != nil && d.Name() != "" {
 						name = d.Name()
 					}
-					if shouldSkipThisDir(relSlash, name) || (opts.ExcludeSensitive && (s.isSensitiveDirSubtree(relSlash, name) || s.isSensitiveOrAncestor(relSlash))) {
+					if isCrossVerifyAtomicTempFile(name) || shouldSkipThisDir(relSlash, name) || (opts.ExcludeSensitive && (s.isSensitiveDirSubtree(relSlash, name) || s.isSensitiveOrAncestor(relSlash))) {
 						if d != nil && d.IsDir() {
 							return filepath.SkipDir
 						}
@@ -484,6 +487,9 @@ func (s *Sandbox) walkDirEntriesV2(startDir string, opts WorkspaceFingerprintOpt
 		}
 
 		if isGitInternalRel(relSlash) {
+			return nil
+		}
+		if isCrossVerifyAtomicTempFile(d.Name()) {
 			return nil
 		}
 		if opts.ExcludeSensitive && s.isSensitiveOrAncestor(relSlash) {

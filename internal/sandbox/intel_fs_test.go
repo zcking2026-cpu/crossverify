@@ -1149,3 +1149,63 @@ func TestEscapedRecursiveDenyGlobValidationWalkAndRead(t *testing.T) {
 		}
 	})
 }
+
+func TestWalkWorkspaceFilesSkipsTransientCrossVerifyAtomicTempFiles(t *testing.T) {
+	ws := t.TempDir()
+	keep := filepath.Join(ws, "app.go")
+	if err := os.WriteFile(keep, []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write app.go: %v", err)
+	}
+	// Create a file matching writeFileAtomic's exact temp filename format AND a near-miss file.
+	atomicTmp := filepath.Join(ws, ".cv-atomic-155780-91661ecc229e2026.tmp")
+	if err := os.WriteFile(atomicTmp, []byte("staging"), 0o600); err != nil {
+		t.Fatalf("write atomic tmp: %v", err)
+	}
+	nearMiss := filepath.Join(ws, ".cv-atomic-custom.tmp")
+	if err := os.WriteFile(nearMiss, []byte("user file"), 0o644); err != nil {
+		t.Fatalf("write near miss: %v", err)
+	}
+
+	sb, err := New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("New sandbox: %v", err)
+	}
+
+	// Simulate the exact Linux CI TOCTOU race: atomicTmp disappears right before Lstat.
+	origLstat := walkLstatFn
+	walkLstatFn = func(p string) (os.FileInfo, error) {
+		if filepath.Clean(p) == filepath.Clean(atomicTmp) {
+			return nil, os.ErrNotExist
+		}
+		return os.Lstat(p)
+	}
+	t.Cleanup(func() { walkLstatFn = origLstat })
+
+	entries, truncated, err := sb.WalkWorkspaceFiles(0)
+	if err != nil || truncated {
+		t.Fatalf("WalkWorkspaceFiles failed on transient atomic temp file: err=%v truncated=%v", err, truncated)
+	}
+	got := make([]string, 0, len(entries))
+	for _, e := range entries {
+		got = append(got, e.RelPath)
+	}
+	want := []string{".cv-atomic-custom.tmp", "app.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("WalkWorkspaceFiles paths mismatch: got=%v want=%v", got, want)
+	}
+
+	// Also verify HashWorkspaceTree and ComputeWorkspaceFileSnapshotV2 skip the exact atomic temp file.
+	if _, herr := sb.HashWorkspaceTree(); herr != nil {
+		t.Fatalf("HashWorkspaceTree with atomic tmp: %v", herr)
+	}
+	snap, serr := sb.ComputeWorkspaceFileSnapshotV2(WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if serr != nil {
+		t.Fatalf("ComputeWorkspaceFileSnapshotV2 with atomic tmp: %v", serr)
+	}
+	if _, leaked := snap.FileHashes[".cv-atomic-155780-91661ecc229e2026.tmp"]; leaked {
+		t.Fatalf("expected atomic temp file omitted from snapshot FileHashes, got %+v", snap.FileHashes)
+	}
+	if _, hasApp := snap.FileHashes["app.go"]; !hasApp {
+		t.Fatalf("expected app.go in snapshot FileHashes, got %+v", snap.FileHashes)
+	}
+}

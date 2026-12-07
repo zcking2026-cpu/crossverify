@@ -586,9 +586,38 @@ var (
 	walkLstatFn = os.Lstat
 )
 
+// isCrossVerifyAtomicTempFile matches CrossVerify's own transient atomic-write staging files
+// created by writeFileAtomic (".cv-atomic-<pid>-<16hex>.tmp"). Skipping them prevents
+// concurrent task promotions from being indexed as workspace files or tripping Lstat ENOENT races.
+func isCrossVerifyAtomicTempFile(name string) bool {
+	if !strings.HasPrefix(name, ".cv-atomic-") || !strings.HasSuffix(name, ".tmp") {
+		return false
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(name, ".cv-atomic-"), ".tmp")
+	pidStr, randHex, ok := strings.Cut(body, "-")
+	if !ok || pidStr == "" || len(randHex) != 16 {
+		return false
+	}
+	for i := 0; i < len(pidStr); i++ {
+		if pidStr[i] < '0' || pidStr[i] > '9' {
+			return false
+		}
+	}
+	for i := 0; i < len(randHex); i++ {
+		c := randHex[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Sandbox) shouldSkipWalkErrorEntry(relSlash, name string, d fs.DirEntry) bool {
 	if relSlash == "" || relSlash == "." {
 		return false
+	}
+	if isCrossVerifyAtomicTempFile(name) {
+		return true
 	}
 	segs := strings.Split(relSlash, "/")
 	for i := 0; i < len(segs)-1; i++ {
@@ -698,6 +727,9 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 		if !d.Type().IsRegular() {
 			return nil
 		}
+		if isCrossVerifyAtomicTempFile(d.Name()) {
+			return nil
+		}
 		if s.isSensitive(relSlash) {
 			return nil
 		}
@@ -751,6 +783,9 @@ func (s *Sandbox) HashWorkspaceTree() (string, error) {
 	var entries []entry
 	err := filepath.WalkDir(s.root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if p != s.root && isCrossVerifyAtomicTempFile(filepath.Base(p)) {
+				return nil
+			}
 			return walkErr
 		}
 		if p == s.root {
@@ -765,6 +800,9 @@ func (s *Sandbox) HashWorkspaceTree() (string, error) {
 			if s.shouldSkipDir(relSlash, d.Name()) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if isCrossVerifyAtomicTempFile(d.Name()) {
 			return nil
 		}
 		if len(entries) >= maxTreeFiles {
