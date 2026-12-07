@@ -4,10 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -299,7 +299,7 @@ func TestDualPlaneEgressRedactionAcrossToolsAndEnvSanitization(t *testing.T) {
 	sentinelAWS := "AKIAIOSFODNN7SENTINL"
 	sentinelPEMBody := "MIIEpAIBAAKCAQEADualPlaneSentinelPEMBodyLine"
 	sentinelCommitMsg := "ghp_CommitLogSentinelToken12345678"
-	sentinelExecOut := "sk-ant-api03-VerifyCmdStdoutSentinel987654"
+	sentinelExecOut := redactProbeSentinelExecOut
 	sentinelEnvOpenAI := "sk-proj-ChildEnvSentinelOpenAI111122223333"
 	sentinelEnvOverride := "ovr_ChildEnvSentinelOverride123456"
 
@@ -346,30 +346,22 @@ func TestDualPlaneEgressRedactionAcrossToolsAndEnvSanitization(t *testing.T) {
 	wantRawSHA := hex.EncodeToString(rawSum[:])
 
 	// Prepare verify command that prints a secret and checks whether secret env vars were stripped.
-	var verifyCmd []string
-	if runtime.GOOS == "windows" {
-		verifyCmd = []string{
-			"powershell", "-NoProfile", "-Command",
-			"Write-Output ('OUT=' + '" + sentinelExecOut + "'); " +
-				"Write-Output ('ENV_OAI=' + $env:OPENAI_API_KEY); " +
-				"Write-Output ('ENV_OVR=' + $env:CROSSVERIFY_OVERRIDE_TOKEN); " +
-				"Write-Output ('ENV_AWS=' + $env:AWS_SECRET_ACCESS_KEY); " +
-				"Write-Output ('ENV_SAFE=' + $env:CROSSVERIFY_SAFE_TEST_VAR)",
-		}
-	} else {
-		verifyCmd = []string{
-			"sh", "-c",
-			"printf 'OUT=%s\\nENV_OAI=%s\\nENV_OVR=%s\\nENV_AWS=%s\\nENV_SAFE=%s\\n' '" + sentinelExecOut + "' \"$OPENAI_API_KEY\" \"$CROSSVERIFY_OVERRIDE_TOKEN\" \"$AWS_SECRET_ACCESS_KEY\" \"$CROSSVERIFY_SAFE_TEST_VAR\"",
-		}
+	// Use the compiled test binary helper instead of spawning PowerShell/CLR on Windows, which can
+	// exceed 15s cold-start under heavy parallel CI runner load.
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
+	verifyCmd := []string{testBin, "-test.run=^TestDualPlaneEgressRedactionHelperProcess$"}
 
+	t.Setenv("CROSSVERIFY_REDACT_PROBE_HELPER", "1")
 	t.Setenv("OPENAI_API_KEY", sentinelEnvOpenAI)
 	t.Setenv("CROSSVERIFY_OVERRIDE_TOKEN", sentinelEnvOverride)
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-sentinel-99999999")
 	t.Setenv("CROSSVERIFY_SAFE_TEST_VAR", "safe-preserved-value")
 
 	sb, err := New(ws, map[string]types.VerifyCommand{
-		"probe": {Cmd: verifyCmd, TimeoutSeconds: 15},
+		"probe": {Cmd: verifyCmd, TimeoutSeconds: 30},
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -515,6 +507,22 @@ func TestDualPlaneEgressRedactionAcrossToolsAndEnvSanitization(t *testing.T) {
 	if !strings.Contains(execRes.Output, "ENV_SAFE=safe-preserved-value") {
 		t.Fatalf("expected non-secret env var to remain intact in child output:\n%s", execRes.Output)
 	}
+}
+
+const redactProbeSentinelExecOut = "sk-ant-api03-VerifyCmdStdoutSentinel987654"
+
+func TestDualPlaneEgressRedactionHelperProcess(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_REDACT_PROBE_HELPER") != "1" {
+		return
+	}
+	fmt.Printf("OUT=%s\nENV_OAI=%s\nENV_OVR=%s\nENV_AWS=%s\nENV_SAFE=%s\n",
+		redactProbeSentinelExecOut,
+		os.Getenv("OPENAI_API_KEY"),
+		os.Getenv("CROSSVERIFY_OVERRIDE_TOKEN"),
+		os.Getenv("AWS_SECRET_ACCESS_KEY"),
+		os.Getenv("CROSSVERIFY_SAFE_TEST_VAR"),
+	)
+	os.Exit(0)
 }
 
 func TestSanitizeVerifyEnvPatterns(t *testing.T) {

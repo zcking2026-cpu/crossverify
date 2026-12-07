@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   test:
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +34,7 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test -count=1 -timeout 25m ./...
+        run: go test -count=1 -timeout 40m ./...
 
       - name: Test session with CGO_ENABLED=0
         if: matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest'
@@ -43,7 +43,7 @@ jobs:
         run: go test -count=1 ./internal/session
 
       - name: Test with race detector
-        run: go test -race -count=1 -timeout 25m ./...
+        run: go test -race -count=1 -timeout 40m ./...
 
   cross-compile:
     runs-on: ubuntu-latest
