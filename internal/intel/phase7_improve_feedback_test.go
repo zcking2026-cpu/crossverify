@@ -527,7 +527,12 @@ func TestPhase7RequirementBaselineCodeInventoryAndDecisionFreshnessOptions(t *te
 	mustWrite("REQUIREMENTS.md", "- Must emit audit events.\n")
 	mustWrite("PRD.md", "- Must stay idempotent.\n")
 	mustWrite("DESIGN.md", "- Must use billing package.\n")
-	mustWrite("docs/arch.md", "- Layered billing architecture.\n")
+	mustWrite("docs/architecture/arch.md", "- Layered billing architecture.\n")
+	mustWrite("docs/adr/001-billing.md", "# ADR 001\n- Idempotent charges.\n")
+	mustWrite("docs/spec.md", "# Service Spec\n- Must track ledger.\n")
+	mustWrite("docs/tutorial.md", "# Getting Started\n- Run go test ./...\n")
+	mustWrite("docs/guide.md", "# User Guide\n- Quickstart notes.\n")
+	mustWrite("docs/getting-started.md", "# Getting Started\n- Hello world.\n")
 	mustWrite("CHANGELOG.md", "## v1.0\n- Initial release.\n")
 	mustWrite("LICENSE", "MIT License\n")
 	mustWrite("notes/scratch.md", "random scratch notes not in baseline allowlist\n")
@@ -551,12 +556,12 @@ func TestPhase7RequirementBaselineCodeInventoryAndDecisionFreshnessOptions(t *te
 			t.Fatalf("expected FileSHA256 for %q", r.Path)
 		}
 	}
-	for _, want := range []string{"DESIGN.md", "PRD.md", "README.md", "REQUIREMENTS.md", "SPEC_v1.md", "docs/arch.md"} {
+	for _, want := range []string{"DESIGN.md", "PRD.md", "README.md", "REQUIREMENTS.md", "SPEC_v1.md", "docs/adr/001-billing.md", "docs/architecture/arch.md", "docs/spec.md"} {
 		if !gotReqPaths[want] {
 			t.Fatalf("expected requirement baseline to include %q, got %+v", want, gotReqPaths)
 		}
 	}
-	for _, forbid := range []string{"CHANGELOG.md", "LICENSE", "notes/scratch.md", "docs/secrets_notes.md", ".env", "requirements.txt"} {
+	for _, forbid := range []string{"CHANGELOG.md", "LICENSE", "notes/scratch.md", "docs/secrets_notes.md", "docs/tutorial.md", "docs/guide.md", "docs/getting-started.md", ".env", "requirements.txt"} {
 		if gotReqPaths[forbid] {
 			t.Fatalf("expected requirement baseline NOT to include %q, got %+v", forbid, gotReqPaths)
 		}
@@ -675,6 +680,55 @@ func TestPhase7RequirementBaselineCodeInventoryAndDecisionFreshnessOptions(t *te
 	stGit := EvaluateDecisionFreshnessWithOptions(sb, gitRec, []types.DecisionRecord{gitRec}, liveFPAfterSpec, reqBaseWithNewSpec, true, codeSHAAfterCode)
 	if stGit.SnapshotComparison != "commit_provenance_only" || stGit.FreshnessVerified {
 		t.Fatalf("expected git_head_sha FreshnessVerified=false, got %+v", stGit)
+	}
+
+	// 6. Batch 2 F-005: Editing an uncited docs/tutorial.md keeps decision fresh (even if docs/tutorial.md
+	//    was present in an already-captured stored rec.RequirementBaseline!), while editing root SPEC.md
+	//    or docs/spec.md / docs/requirements.md STILL triggers RequirementsChanged=true & Stale=true.
+	storedTutorialRec := types.DecisionRecord{
+		ID:                          "dec_legacy_docs_tutorial",
+		Outcome:                     types.DecisionAccept,
+		SnapshotSHA:                 liveFPAfterSpec,
+		SnapshotFormat:              "workspace_fingerprint_v2",
+		ContractBaseline:            []types.DecisionContractSignature{sigCharge},
+		RequirementBaseline:         append(append([]types.DecisionContractSignature{}, reqBaseWithNewSpec...), types.DecisionContractSignature{Path: "docs/tutorial.md", FileSHA256: "old-tutorial-sha"}),
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         codeSHAAfterCode,
+	}
+	mustWrite("docs/tutorial.md", "# Getting Started\n- Updated tutorial step with examples.\n")
+	reqBaseAfterTutorial, err := CollectRequirementBaseline(sb, 100)
+	if err != nil {
+		t.Fatalf("CollectRequirementBaseline after tutorial edit: %v", err)
+	}
+	codeSHAAfterTutorial, _, err := ComputeCodeInventorySHA256(sb, 100)
+	if err != nil {
+		t.Fatalf("ComputeCodeInventorySHA256 after tutorial edit: %v", err)
+	}
+	liveFPAfterTutorial, err := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFingerprint after tutorial edit: %v", err)
+	}
+	stTutorialEdit := EvaluateDecisionFreshnessWithOptions(sb, storedTutorialRec, []types.DecisionRecord{storedTutorialRec}, liveFPAfterTutorial, reqBaseAfterTutorial, true, codeSHAAfterTutorial)
+	if stTutorialEdit.RequirementsChanged || stTutorialEdit.Stale || !stTutorialEdit.FreshnessVerified || stTutorialEdit.RequirementComparison != "unchanged" {
+		t.Fatalf("expected editing uncited docs/tutorial.md (even when present in stored baseline) to stay fresh, got %+v", stTutorialEdit)
+	}
+
+	// If docs/tutorial.md IS explicitly cited in ContractBaseline, editing it still invalidates ContractBaseline.
+	citedTutorialSig := ComputeFileContractSignatureFromBytes("docs/tutorial.md", []byte("# Getting Started\n- Initial.\n"))
+	citedTutorialRec := storedTutorialRec
+	citedTutorialRec.ContractBaseline = []types.DecisionContractSignature{sigCharge, citedTutorialSig}
+	stCitedTutorial := EvaluateDecisionFreshnessWithOptions(sb, citedTutorialRec, []types.DecisionRecord{citedTutorialRec}, liveFPAfterTutorial, reqBaseAfterTutorial, true, codeSHAAfterTutorial)
+	if !stCitedTutorial.Stale || !stCitedTutorial.ContractChanged || stCitedTutorial.RequirementsChanged {
+		t.Fatalf("expected cited docs/tutorial.md in ContractBaseline to mark ContractChanged=true without RequirementsChanged, got %+v", stCitedTutorial)
+	}
+
+	// Editing docs/spec.md STILL triggers RequirementsChanged=true & Stale=true.
+	mustWrite("docs/spec.md", "# Service Spec\n- Updated requirement: enforce ledger reconciliation.\n")
+	reqBaseAfterDocsSpec, _ := CollectRequirementBaseline(sb, 100)
+	liveFPAfterDocsSpec, _ := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	stDocsSpec := EvaluateDecisionFreshnessWithOptions(sb, storedTutorialRec, []types.DecisionRecord{storedTutorialRec}, liveFPAfterDocsSpec, reqBaseAfterDocsSpec, true, codeSHAAfterTutorial)
+	if !stDocsSpec.RequirementsChanged || !stDocsSpec.Stale || stDocsSpec.FreshnessVerified || stDocsSpec.RequirementComparison != "changed" {
+		t.Fatalf("expected editing docs/spec.md to trigger RequirementsChanged=true & Stale=true, got %+v", stDocsSpec)
 	}
 }
 

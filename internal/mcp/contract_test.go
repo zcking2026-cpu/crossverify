@@ -1026,6 +1026,13 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 			t.Fatalf("verify_tasks.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
 		}
 	}
+	accSolProp, _ := tasksProps["accepted_solution_keys"].(map[string]any)
+	accSolDesc, _ := accSolProp["description"].(string)
+	for _, want := range []string{"creation-only", "action='create'", "decision_id", "ignored on action='update'"} {
+		if !strings.Contains(accSolDesc, want) {
+			t.Fatalf("verify_tasks.accepted_solution_keys.description missing %q: %q", want, accSolDesc)
+		}
+	}
 	editsProp := assertPropType(t, tasksProps, "edits", "array", "verify_tasks.properties")
 	editsItems, _ := editsProp["items"].(map[string]any)
 	if editsItems == nil || editsItems["type"] != "object" {
@@ -1100,6 +1107,72 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		if arrItems, _ := arrProp["items"].(map[string]any); arrItems == nil || arrItems["type"] != "string" {
 			t.Fatalf("verify_project.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
 		}
+	}
+
+	// Batch 1 F-003 & Batch 3 F-004: verify_project tool and parameter descriptions accurately document
+	// operator-controlled defaults, zero-call opt-outs (including adaptive_reasoning=false precedence),
+	// atomic per-request vs durable workspace budgets, and compact business_workflows bounds.
+	assertDescContains := func(label, desc string, wants []string) {
+		t.Helper()
+		for _, want := range wants {
+			if !strings.Contains(desc, want) {
+				t.Fatalf("%s missing %q: %q", label, want, desc)
+			}
+		}
+	}
+	projectDesc, _ := byName["verify_project"]["description"].(string)
+	assertDescContains("verify_project.description", projectDesc, []string{
+		"defaults.adaptive_project_reasoning=true",
+		"$0.25",
+		"defaults.project_reasoning_budget_usd",
+		"read-only",
+		"disable_model=true",
+		"use_model=false",
+		"adaptive_reasoning=false",
+		"precedence over use_model=true",
+		"disabled_by_caller",
+		"cost_budget_usd",
+		"atomically",
+	})
+	for propName, wants := range map[string][]string{
+		"adaptive_reasoning": {
+			"defaults.adaptive_project_reasoning",
+			"$0.25",
+			"defaults.project_reasoning_budget_usd",
+			"read-only",
+			"use_model=true",
+			"disabled_by_caller",
+		},
+		"use_model": {
+			"use_model=false",
+			"adaptive_reasoning=false",
+			"precedence over use_model=true",
+			"disabled_by_caller",
+		},
+		"disable_model": {
+			"$0 static-only",
+			"disabled_by_caller",
+			"defaults.adaptive_project_reasoning=true",
+		},
+		"cost_budget_usd": {
+			"durable workspace",
+			"defaults.project_reasoning_budget_usd",
+			"atomically",
+		},
+		"detail": {
+			"business_workflows",
+			"<=10 entities",
+			"<=15 global transitions",
+			"<=8 workflows",
+			"<=6 steps",
+			"<=6 local transitions",
+			"<=10 gaps",
+			"detail='full'",
+		},
+	} {
+		prop, _ := projectProps[propName].(map[string]any)
+		desc, _ := prop["description"].(string)
+		assertDescContains("verify_project.properties."+propName+".description", desc, wants)
 	}
 }
 

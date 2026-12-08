@@ -450,10 +450,10 @@ type CrossLanguageQualityReport struct {
 type IndependentMetricSummary struct {
 	ProjectCount                  int      `json:"project_count"`
 	ProjectIDs                    []string `json:"project_ids,omitempty"`
-	OmissionApplicable            bool     `json:"omission_applicable,omitempty"`
-	FunctionalApplicable          bool     `json:"functional_applicable,omitempty"`
-	ArchPrecisionApplicable       bool     `json:"arch_precision_applicable,omitempty"`
-	RegressionApplicable          bool     `json:"regression_applicable,omitempty"`
+	OmissionApplicable            bool     `json:"omission_applicable"`
+	FunctionalApplicable          bool     `json:"functional_applicable"`
+	ArchPrecisionApplicable       bool     `json:"arch_precision_applicable"`
+	RegressionApplicable          bool     `json:"regression_applicable"`
 	RequirementOmissionRecall     float64  `json:"requirement_omission_recall"`
 	FunctionalCompletenessRecall  float64  `json:"functional_completeness_recall"`
 	ArchitectureInsightQuality    float64  `json:"architecture_insight_quality"`
@@ -497,6 +497,8 @@ type ModelAssistedBenchmarkReport struct {
 	PairedProjectIDs           []string                   `json:"paired_project_ids,omitempty"`
 	SkippedProjectIDs          []string                   `json:"skipped_project_ids,omitempty"`
 	DegradedProjectIDs         []string                   `json:"degraded_project_ids,omitempty"`
+	ProjectDiagnostics         map[string]string          `json:"project_diagnostics,omitempty"`
+	Warnings                   []string                   `json:"warnings,omitempty"`
 	Projects                   []IndependentProjectResult `json:"projects,omitempty"`
 	StaticPaired               *IndependentMetricSummary  `json:"static_paired,omitempty"`
 	ModelPaired                *IndependentMetricSummary  `json:"model_paired,omitempty"`

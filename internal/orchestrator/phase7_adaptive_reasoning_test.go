@@ -811,3 +811,149 @@ func TestPhase7ExplicitSlotAllocationPreventsRetryStarvation(t *testing.T) {
 		t.Fatalf("expected surviving analysis from claude-rev, got %+v", resp.ModelReasoning.IndependentAnalyses)
 	}
 }
+
+func TestPhase7RequestBudgetCeilingEnforcedAlongsideExplicitWorkspaceAndSuiteBudgetsF002(t *testing.T) {
+	ws := setupPhase7AdaptiveWorkspace(t)
+	ctx := context.Background()
+
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		content := `{"opportunities":[{"id":"m1","perspective":"functional_completeness","title":"Add validation","what_is_missing":"Validation","why_it_matters":"Prevents bad data","affected_workflow":"create_order","consequence_if_unresolved":"Invalid requests reach handler","recommended_solution":"Validate request body schema","estimated_cost":"low","expected_benefit":"Fail fast on invalid requests","evidence_refs":["pkg/orders/handler.go:5"],"epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":2,"technical_risk":1,"confidence":0.85}]}`
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+		})
+	}))
+	defer srv.Close()
+
+	svc, cfg := buildPhase7MockDualModelService(t, srv.URL, false)
+	cfg.Defaults.ProjectReasoningBudgetUSD = 0.10
+	priced := &types.ModelPricing{FixedPerCallUSD: 0.15}
+	for i := range cfg.Models {
+		cfg.Models[i].Pricing = priced
+	}
+
+	suiteLedger := engine.NewCostLedger(5.00, nil)
+	ctxWithSuite := WithSuiteCostLedger(ctx, suiteLedger)
+
+	// Explicit CostBudgetUSD=5.00 and suite ceiling=5.00 have plenty of headroom,
+	// but per-request ceiling ($0.10) is smaller than single-call cost ($0.15) ->
+	// explicit use_model=true MUST fail closed with ErrCostBudgetExceeded and 0 HTTP sends.
+	_, err := svc.ProjectWithHost(ctxWithSuite, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskFeatureImplementation,
+		Objective:     "Check per-request cap alongside explicit workspace and suite ceilings",
+		UseModel:      true,
+		CostBudgetUSD: 5.00,
+	}, "google-host", nil)
+	if !errors.Is(err, engine.ErrCostBudgetExceeded) {
+		t.Fatalf("expected ErrCostBudgetExceeded when request cap ($0.10) < call cost ($0.15) even with explicit CostBudgetUSD=5.00, got %v", err)
+	}
+	if gotScope := engine.CostBudgetScope(err); gotScope != engine.BudgetScopeRequest {
+		t.Fatalf("expected CostBudgetScope(err)=%q when request cap denies send, got %q (err=%v)", engine.BudgetScopeRequest, gotScope, err)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("expected 0 provider HTTP sends when request ledger blocks pre-send, got %d", httpCalls.Load())
+	}
+	if tot := suiteLedger.Totals(); tot.SpentUSD != 0 || tot.ReservedUSD != 0 || tot.UncertainUSD != 0 {
+		t.Fatalf("expected suite ledger reservations rolled back cleanly, got %+v", tot)
+	}
+
+	// Adaptive mode with explicit CostBudgetUSD=5.00 and suite ceiling=5.00 must also respect
+	// per-request ceiling ($0.10) with 0 HTTP sends and graceful static degradation.
+	respAdaptive, err := svc.ProjectWithHost(ctxWithSuite, transport.ProjectRequest{
+		Action:            transport.ProjectActionDiscover,
+		WorkspacePath:     ws,
+		TaskType:          types.TaskFeatureImplementation,
+		Objective:         "Check adaptive request cap alongside explicit workspace and suite ceilings",
+		AdaptiveReasoning: boolPtrP7(true),
+		CostBudgetUSD:     5.00,
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("adaptive discover with tight per-request cap should degrade cleanly, got %v", err)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("expected 0 provider HTTP sends on adaptive request-cap block, got %d", httpCalls.Load())
+	}
+	if respAdaptive.ModelReasoning == nil || !respAdaptive.ModelReasoning.Degraded || respAdaptive.ModelReasoning.Mode != "static_only_degraded" {
+		t.Fatalf("expected static_only_degraded summary when request cap blocks send, got %+v", respAdaptive.ModelReasoning)
+	}
+	if tot := suiteLedger.Totals(); tot.SpentUSD != 0 || tot.ReservedUSD != 0 || tot.UncertainUSD != 0 {
+		t.Fatalf("expected suite ledger untouched on adaptive request-cap degradation, got %+v", tot)
+	}
+
+	// Conversely, when per-request ceiling is high ($5.00) and explicit CostBudgetUSD is tight ($0.10),
+	// the explicit workspace ceiling still blocks with 0 HTTP sends.
+	cfg.Defaults.ProjectReasoningBudgetUSD = 5.00
+	_, errWS := svc.ProjectWithHost(ctxWithSuite, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+		TaskType:      types.TaskFeatureImplementation,
+		Objective:     "Check explicit workspace ceiling remains enforced when smaller than request cap",
+		UseModel:      true,
+		CostBudgetUSD: 0.10,
+	}, "google-host", nil)
+	if !errors.Is(errWS, engine.ErrCostBudgetExceeded) {
+		t.Fatalf("expected ErrCostBudgetExceeded when explicit CostBudgetUSD ($0.10) < call cost ($0.15), got %v", errWS)
+	}
+	if gotScope := engine.CostBudgetScope(errWS); gotScope != engine.BudgetScopeWorkspace {
+		t.Fatalf("expected CostBudgetScope(errWS)=%q when workspace cap denies send, got %q (err=%v)", engine.BudgetScopeWorkspace, gotScope, errWS)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("expected 0 provider HTTP sends when explicit workspace cap blocks, got %d", httpCalls.Load())
+	}
+}
+
+func TestPhase7AdaptiveFalseBeatsExplicitUseModelTrueF001(t *testing.T) {
+	ws := setupPhase7AdaptiveWorkspace(t)
+	ctx := context.Background()
+
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		content := `{"opportunities":[{"id":"m1","perspective":"functional_completeness","title":"Add validation","what_is_missing":"Validation","why_it_matters":"Prevents bad data","affected_workflow":"create_order","consequence_if_unresolved":"Invalid requests reach handler","recommended_solution":"Validate request body schema","estimated_cost":"low","expected_benefit":"Fail fast on invalid requests","evidence_refs":["pkg/orders/handler.go:5"],"epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":2,"technical_risk":1,"confidence":0.85}]}`
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+		})
+	}))
+	defer srv.Close()
+
+	svc, cfg := buildPhase7MockDualModelService(t, srv.URL, true)
+	cfg.Defaults.ProjectReasoningBudgetUSD = 5.00
+	priced := &types.ModelPricing{FixedPerCallUSD: 0.05}
+	for i := range cfg.Models {
+		cfg.Models[i].Pricing = priced
+	}
+	suiteLedger := engine.NewCostLedger(5.00, nil)
+	ctxWithSuite := WithSuiteCostLedger(ctx, suiteLedger)
+
+	resp, err := svc.ProjectWithHost(ctxWithSuite, transport.ProjectRequest{
+		Action:            transport.ProjectActionDiscover,
+		WorkspacePath:     ws,
+		TaskType:          types.TaskArchitectureReview,
+		Objective:         "Explicit adaptive_reasoning=false must beat use_model=true",
+		UseModel:          true,
+		AdaptiveReasoning: boolPtrP7(false),
+		CostBudgetUSD:     5.00,
+	}, "google-host", nil)
+	if err != nil {
+		t.Fatalf("discover with UseModel=true and AdaptiveReasoning=false failed: %v", err)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("explicit adaptive_reasoning=false must override use_model=true with 0 HTTP sends, got %d", httpCalls.Load())
+	}
+	if resp.ModelReasoning != nil {
+		t.Fatalf("expected nil ModelReasoning when static_only due to adaptive_reasoning=false, got %+v", resp.ModelReasoning)
+	}
+	if resp.DeveloperSummary == nil || len(resp.DeveloperSummary.ContributingModels) != 1 || resp.DeveloperSummary.ContributingModels[0] != "static_only" {
+		t.Fatalf("expected static_only DeveloperSummary, got %+v", resp.DeveloperSummary)
+	}
+	if len(resp.ReasoningTrace) < 2 || resp.ReasoningTrace[1].Layer != "model_reasoning" || resp.ReasoningTrace[1].Status != "skipped" || resp.ReasoningTrace[1].Reason != "disabled_by_caller" {
+		t.Fatalf("expected ReasoningTrace recording skipped/disabled_by_caller, got %+v", resp.ReasoningTrace)
+	}
+}

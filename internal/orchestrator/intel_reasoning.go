@@ -280,11 +280,18 @@ func (ic *intelCoordinator) newRequestCostLedgers(
 	req transport.ProjectRequest,
 ) requestCostLedgers {
 	wsLedger := newWorkspaceCostLedger(ic.knowledge, livePol.WorkspaceHash, livePol.CanonicalWorkspace, req.CostBudgetUSD)
+	if wsLedger != nil {
+		wsLedger.SetScope(engine.BudgetScopeWorkspace)
+	}
 	suiteLedger := suiteCostLedgerFromContext(ctx)
+	if suiteLedger != nil && suiteLedger.Scope() == "" {
+		suiteLedger.SetScope(engine.BudgetScopeSuite)
+	}
 	var reqLedger *engine.CostLedger
 	var additional []*engine.CostLedger
-	if req.CostBudgetUSD == 0 && ic != nil && ic.cfg != nil && ic.cfg.Defaults.ProjectReasoningBudgetUSD > 0 {
+	if ic != nil && ic.cfg != nil && ic.cfg.Defaults.ProjectReasoningBudgetUSD > 0 {
 		reqLedger = engine.NewCostLedger(ic.cfg.Defaults.ProjectReasoningBudgetUSD, nil)
+		reqLedger.SetScope(engine.BudgetScopeRequest)
 		additional = []*engine.CostLedger{reqLedger}
 	}
 	return requestCostLedgers{
@@ -330,8 +337,13 @@ func (ic *intelCoordinator) verifyReasoningPreflight(
 			return snap, true, fmt.Errorf("%w: %s budget ledger violated: %s", engine.ErrProviderBillingBoundViolated, label, tot.BoundViolationReason)
 		}
 		if tot.BudgetUSD > 0 && (tot.SpentUSD+tot.ReservedUSD+tot.UncertainUSD) >= tot.BudgetUSD-1e-12 {
-			return snap, true, fmt.Errorf("%w: %s budget exhausted (spent=%.6f reserved=%.6f uncertain=%.6f cap=%.6f)",
+			baseErr := fmt.Errorf("%w: %s budget exhausted (spent=%.6f reserved=%.6f uncertain=%.6f cap=%.6f)",
 				engine.ErrCostBudgetExceeded, label, tot.SpentUSD, tot.ReservedUSD, tot.UncertainUSD, tot.BudgetUSD)
+			scope := l.Scope()
+			if scope == "" {
+				scope = label
+			}
+			return snap, true, &engine.ScopedCostBudgetError{Scope: scope, Err: baseErr}
 		}
 		return snap, false, nil
 	}
@@ -391,8 +403,9 @@ func (ic *intelCoordinator) verifyReasoningPreflight(
 		effectiveCeiling = req.CostBudgetUSD
 	}
 	if effectiveCeiling > 0 && (snap.SpentUSD+snap.ReservedUSD+snap.UncertainUSD) >= effectiveCeiling-1e-12 {
-		return snap, false, fmt.Errorf("%w: workspace budget exhausted (spent=%.6f reserved=%.6f uncertain=%.6f cap=%.6f)",
+		baseErr := fmt.Errorf("%w: workspace budget exhausted (spent=%.6f reserved=%.6f uncertain=%.6f cap=%.6f)",
 			engine.ErrCostBudgetExceeded, snap.SpentUSD, snap.ReservedUSD, snap.UncertainUSD, effectiveCeiling)
+		return snap, false, &engine.ScopedCostBudgetError{Scope: engine.BudgetScopeWorkspace, Err: baseErr}
 	}
 	return snap, true, nil
 }

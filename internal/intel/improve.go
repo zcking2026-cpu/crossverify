@@ -24,19 +24,36 @@ func isRequirementBaselinePath(relPath string) bool {
 	if !strings.HasSuffix(base, ".md") {
 		return false
 	}
-	if base == "readme.md" ||
-		strings.HasPrefix(base, "spec") ||
-		strings.HasPrefix(base, "requirements") ||
-		strings.HasPrefix(base, "prd") ||
-		strings.HasPrefix(base, "design") {
+	if low == "readme.md" {
 		return true
 	}
-	return strings.HasPrefix(low, "docs/")
+	for _, prefix := range []string{"spec", "requirements", "prd", "design", "adr", "rfc"} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	for _, dirPrefix := range []string{
+		"docs/specs/",
+		"docs/spec/",
+		"docs/requirements/",
+		"docs/prd/",
+		"docs/adr/",
+		"docs/rfcs/",
+		"docs/architecture/",
+	} {
+		if strings.HasPrefix(low, dirPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // CollectRequirementBaseline captures live SHA-256 signatures for non-sensitive requirement
-// markdown documents matching the authoritative allowlist (README.md, SPEC*.md, REQUIREMENTS*.md,
-// PRD*.md, DESIGN*.md, docs/*.md excluding non-requirement markdown files such as CHANGELOG.md).
+// markdown documents matching the authoritative allowlist (root README.md, SPEC*.md,
+// REQUIREMENTS*.md, PRD*.md, DESIGN*.md, ADR*.md, RFC*.md, or markdown files inside explicit
+// spec subdirs such as docs/specs/, docs/spec/, docs/requirements/, docs/prd/, docs/adr/,
+// docs/rfcs/, docs/architecture/, excluding non-requirement markdown files such as CHANGELOG.md
+// and ordinary docs/ tutorials or guides).
 func CollectRequirementBaseline(sb *sandbox.Sandbox, maxFiles int) ([]types.DecisionContractSignature, error) {
 	if sb == nil {
 		return nil, errors.New("sandbox is nil")
@@ -103,41 +120,26 @@ func isNonCodeDocPathForInventory(relPath string) bool {
 }
 
 // ComputeCodeInventorySHA256 computes a deterministic SHA-256 over all non-sensitive workspace
-// code/manifest files (skipping sensitive paths and non-code documentation files such as
+// non-document files using the exact same executable-mode, Git-index-mode, and symlink semantics
+// as workspace_fingerprint_v2 (skipping sensitive paths and non-code documentation files such as
 // .md, .txt, .rst, LICENSE*, COPYING*, CHANGELOG*, NOTICE*). Returns (shaHex, complete, err)
-// where complete=false if the bounded workspace walk was truncated.
+// where complete=false if the bounded workspace walk exceeded maxFiles or byte limits.
 func ComputeCodeInventorySHA256(sb *sandbox.Sandbox, maxFiles int) (string, bool, error) {
 	if sb == nil {
 		return "", false, errors.New("sandbox is nil")
 	}
-	entries, truncated, err := sb.WalkWorkspaceFiles(maxFiles)
-	if err != nil {
-		return "", false, err
-	}
-	type codeHashEntry struct {
-		path string
-		sha  string
-	}
-	items := make([]codeHashEntry, 0, len(entries))
-	for _, entry := range entries {
-		norm := normalizeSlashPath(entry.RelPath)
-		if norm == "" || norm == "." || sb.IsSensitivePath(norm) || isNonCodeDocPathForInventory(norm) {
-			continue
-		}
-		sha, herr := sb.HashWorkspaceFile(norm)
-		if herr != nil {
-			return "", false, fmt.Errorf("hash code inventory file %q: %w", norm, herr)
-		}
-		items = append(items, codeHashEntry{path: norm, sha: sha})
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].path < items[j].path
+	fp, err := sb.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{
+		ExcludeSensitive: true,
+		MaxNonGitFiles:   maxFiles,
+		ExcludePath:      isNonCodeDocPathForInventory,
 	})
-	h := sha256.New()
-	for _, it := range items {
-		_, _ = fmt.Fprintf(h, "%s\x00%s\n", it.path, it.sha)
+	if err != nil {
+		if sandbox.IsFingerprintBudgetExceeded(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("compute code inventory fingerprint: %w", err)
 	}
-	return hex.EncodeToString(h.Sum(nil)), !truncated, nil
+	return strings.TrimPrefix(fp, sandbox.WorkspaceFingerprintV2Prefix), true, nil
 }
 
 // ComputeFileContractSignatureFromBytes derives both FileSHA256 and ExportedSignatureDigest
@@ -258,7 +260,7 @@ func EvaluateDecisionFreshnessWithOptions(
 		recReqMap := make(map[string]string, len(rec.RequirementBaseline))
 		for _, b := range rec.RequirementBaseline {
 			norm := normalizeSlashPath(b.Path)
-			if norm == "" || norm == "." || (sb != nil && sb.IsSensitivePath(norm)) {
+			if norm == "" || norm == "." || !isRequirementBaselinePath(norm) || (sb != nil && sb.IsSensitivePath(norm)) {
 				continue
 			}
 			recReqMap[norm] = b.FileSHA256
@@ -266,7 +268,7 @@ func EvaluateDecisionFreshnessWithOptions(
 		liveReqMap := make(map[string]string, len(liveReqBaseline))
 		for _, l := range liveReqBaseline {
 			norm := normalizeSlashPath(l.Path)
-			if norm == "" || norm == "." || (sb != nil && sb.IsSensitivePath(norm)) {
+			if norm == "" || norm == "." || !isRequirementBaselinePath(norm) || (sb != nil && sb.IsSensitivePath(norm)) {
 				continue
 			}
 			liveReqMap[norm] = l.FileSHA256

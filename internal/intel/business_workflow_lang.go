@@ -192,15 +192,78 @@ func (st *wfWorkspaceState) extractTSJSWorkflowFacts(relPath string, data []byte
 			})
 		}
 
-		// Guards & status mutations.
+		// Guards, status mutations, and branch-aware calls.
 		bodyLines := strings.Split(bodyRaw, "\n")
+		maskedBodyLines := strings.Split(bodyMasked, "\n")
 		hasGuard := false
 		guardExpr := ""
 		seenRead := 0
+		var tsStack []langBranchFrame
+		lastClosedBranch := map[int]langBranchFrame{}
+		earlyExits := map[langBranchKey]bool{}
+		branchEndOrders := map[langBranchKey]int{}
+		nextOrder := 0
+		allocOrder := func() int {
+			nextOrder++
+			return nextOrder
+		}
+		braceDepth := 0
+
+		recordTSCall := func(full string, branchPath []wfBranchFrame, curLine int) bool {
+			if wfLangKeywordCalls[strings.ToLower(full)] || full == fnName {
+				return false
+			}
+			leaf := full
+			if dot := strings.LastIndexByte(full, '.'); dot >= 0 {
+				leaf = full[dot+1:]
+			}
+			cOrder := allocOrder()
+			if isOutboundHTTPClientCall(full, leaf) {
+				ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+				return true
+			} else if isWriteSideEffectName(full, leaf) {
+				ff.WriteCalls = append(ff.WriteCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+				return true
+			} else if isReadStoreCallName(full, leaf) {
+				ff.ReadCalls = append(ff.ReadCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+				if seenRead == 0 {
+					seenRead = curLine
+				}
+			} else if !isBenignOrHandledCall(full, leaf, map[string]bool{}) {
+				ff.LocalCallees = append(ff.LocalCallees, full)
+				ff.LocalCalleeSites = append(ff.LocalCalleeSites, wfCalleeSite{RawName: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+			}
+			return false
+		}
+
 		for offset, bl := range bodyLines {
 			curLine := startLine + offset
 			trim := strings.TrimSpace(bl)
 			low := strings.ToLower(trim)
+			maskedLine := ""
+			if offset < len(maskedBodyLines) {
+				maskedLine = maskedBodyLines[offset]
+			}
+			trimMasked := strings.TrimSpace(maskedLine)
+
+			// Pop frames for leading '}' before checking else/else-if on this line.
+			leadingCloses := 0
+			for leadingCloses < len(trimMasked) && trimMasked[leadingCloses] == '}' {
+				leadingCloses++
+			}
+			if leadingCloses > 0 {
+				for i := 0; i < leadingCloses && braceDepth > 0; i++ {
+					popLangFramesAbove(&tsStack, braceDepth, lastClosedBranch, branchEndOrders, allocOrder)
+					braceDepth--
+				}
+			}
+
+			restMasked := strings.TrimSpace(trimMasked[leadingCloses:])
+			restLow := strings.ToLower(restMasked)
+			opensOnLine := strings.Count(restMasked, "{")
+			closesAfterOpen := strings.Count(restMasked, "}")
+			inLoopNow := langStackInLoop(tsStack)
+
 			if strings.HasPrefix(low, "if ") || strings.HasPrefix(low, "if(") || strings.HasPrefix(low, "switch ") || strings.HasPrefix(low, "switch(") {
 				if strings.Contains(low, ".status") || strings.Contains(low, ".state") || strings.Contains(low, "cantransition") {
 					hasGuard = true
@@ -210,6 +273,107 @@ func (st *wfWorkspaceState) extractTSJSWorkflowFacts(relPath string, data []byte
 					}
 				}
 			}
+
+			preCondBranchPath := langBranchPathFromStack(ff.Key, tsStack)
+			condOpenBraceOffset := -1
+			if (strings.HasPrefix(restLow, "if ") || strings.HasPrefix(restLow, "if(")) && opensOnLine > 0 {
+				condOpenBraceOffset = strings.IndexByte(maskedLine, '{')
+			}
+			callMatches := wfTSCallRe.FindAllStringSubmatchIndex(bl, -1)
+			lineHasWriteOrHTTP := false
+			if condOpenBraceOffset >= 0 {
+				for _, cm := range callMatches {
+					if cm[0] < condOpenBraceOffset {
+						if recordTSCall(bl[cm[2]:cm[3]], preCondBranchPath, curLine) {
+							lineHasWriteOrHTTP = true
+						}
+					}
+				}
+			}
+
+			// Track branch structure on masked JS/TS lines.
+			switch {
+			case strings.HasPrefix(restLow, "else if ") || strings.HasPrefix(restLow, "else if(") || restLow == "else" || strings.HasPrefix(restLow, "else ") || strings.HasPrefix(restLow, "else{"):
+				targetDepth := braceDepth + 1
+				gid := 0
+				arm := 1
+				if prev, ok := lastClosedBranch[targetDepth]; ok {
+					gid = prev.groupID
+					arm = prev.arm + 1
+					delete(lastClosedBranch, targetDepth)
+				} else {
+					gid = st.allocBranchGroupID()
+				}
+				if opensOnLine > 0 {
+					tsStack = append(tsStack, langBranchFrame{
+						depth:      targetDepth,
+						isBranch:   true,
+						groupID:    gid,
+						arm:        arm,
+						inLoop:     inLoopNow,
+						startOrder: allocOrder(),
+					})
+				} else {
+					ff.HasAmbiguousControlFlow = true
+				}
+			case strings.HasPrefix(restLow, "if ") || strings.HasPrefix(restLow, "if("):
+				if opensOnLine > 0 {
+					tsStack = append(tsStack, langBranchFrame{
+						depth:      braceDepth + 1,
+						isBranch:   true,
+						groupID:    st.allocBranchGroupID(),
+						arm:        0,
+						inLoop:     inLoopNow,
+						startOrder: allocOrder(),
+					})
+				} else if !strings.HasSuffix(restLow, "{") {
+					// Single-line or multi-line braceless if condition.
+					if wfTSCallRe.MatchString(restMasked) {
+						ff.HasAmbiguousControlFlow = true
+					}
+				}
+			case strings.HasPrefix(restLow, "switch ") || strings.HasPrefix(restLow, "switch("):
+				if opensOnLine > 0 {
+					tsStack = append(tsStack, langBranchFrame{
+						depth:    braceDepth + 1,
+						isSwitch: true,
+						groupID:  st.allocBranchGroupID(),
+						nextArm:  0,
+						inLoop:   inLoopNow,
+					})
+				}
+			case strings.HasPrefix(restLow, "case ") || strings.HasPrefix(restLow, "default:"):
+				popSwitchCaseFrame(&tsStack, braceDepth, branchEndOrders, allocOrder)
+				if sw := findSwitchFrame(tsStack, braceDepth); sw != nil {
+					arm := sw.nextArm
+					sw.nextArm++
+					tsStack = append(tsStack, langBranchFrame{
+						depth:      braceDepth,
+						isBranch:   true,
+						groupID:    sw.groupID,
+						arm:        arm,
+						inLoop:     inLoopNow,
+						startOrder: allocOrder(),
+					})
+				}
+			case strings.HasPrefix(restLow, "for ") || strings.HasPrefix(restLow, "for(") || strings.HasPrefix(restLow, "while ") || strings.HasPrefix(restLow, "while("):
+				if opensOnLine > 0 {
+					tsStack = append(tsStack, langBranchFrame{
+						depth:  braceDepth + 1,
+						inLoop: true,
+					})
+				}
+			}
+
+			braceDepth += opensOnLine
+			curBranchPath := langBranchPathFromStack(ff.Key, tsStack)
+			if isTSReturnOrThrow(restLow) && len(tsStack) > 0 {
+				top := tsStack[len(tsStack)-1]
+				if top.isBranch && top.depth == braceDepth {
+					earlyExits[langBranchKey{groupID: top.groupID, arm: top.arm}] = true
+				}
+			}
+
 			for _, sm := range wfTSStatusAssign.FindAllStringSubmatch(bl, -1) {
 				fName := sm[1]
 				rhs := strings.TrimSpace(sm[2])
@@ -248,26 +412,26 @@ func (st *wfWorkspaceState) extractTSJSWorkflowFacts(relPath string, data []byte
 					Path: relPath, Line: curLine, Lang: "typescript", Guarded: hasGuard, FromGoAST: false,
 				})
 			}
-			for _, cm := range wfTSCallRe.FindAllStringSubmatch(bl, -1) {
-				full := cm[1]
-				leaf := full
-				if dot := strings.LastIndexByte(full, '.'); dot >= 0 {
-					leaf = full[dot+1:]
+			for _, cm := range callMatches {
+				if condOpenBraceOffset >= 0 && cm[0] < condOpenBraceOffset {
+					continue
 				}
-				if isOutboundHTTPClientCall(full, leaf) {
-					ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, wfCallSite{Name: full, Line: curLine})
-				} else if isWriteSideEffectName(full, leaf) {
-					ff.WriteCalls = append(ff.WriteCalls, wfCallSite{Name: full, Line: curLine})
-				} else if isReadStoreCallName(full, leaf) {
-					ff.ReadCalls = append(ff.ReadCalls, wfCallSite{Name: full, Line: curLine})
-					if seenRead == 0 {
-						seenRead = curLine
-					}
-				} else if !isBenignOrHandledCall(full, leaf, map[string]bool{}) && full != fnName {
-					ff.LocalCallees = append(ff.LocalCallees, full)
+				if recordTSCall(bl[cm[2]:cm[3]], curBranchPath, curLine) {
+					lineHasWriteOrHTTP = true
 				}
 			}
+			if lineHasWriteOrHTTP && strings.Contains(restMasked, "?") && strings.Contains(restMasked, ":") {
+				ff.HasAmbiguousControlFlow = true
+			}
+
+			for i := 0; i < closesAfterOpen && braceDepth > 0; i++ {
+				popLangFramesAbove(&tsStack, braceDepth, lastClosedBranch, branchEndOrders, allocOrder)
+				braceDepth--
+			}
 		}
+		popLangFramesAbove(&tsStack, 1, lastClosedBranch, branchEndOrders, allocOrder)
+		applyBranchFrameMeta(ff, ff.Key, earlyExits, branchEndOrders)
+		clearGetterFlagIfMutating(ff)
 
 		// RMW detection on TS/JS.
 		if seenRead > 0 && len(ff.WriteCalls) > 0 {
@@ -537,10 +701,56 @@ func (st *wfWorkspaceState) extractPythonWorkflowFacts(relPath string, data []by
 		guardExpr := ""
 		seenRead := 0
 		bodyLines := strings.Split(body, "\n")
+		var pyStack []langBranchFrame
+		lastClosedPyBranch := map[int]langBranchFrame{}
+		pyEarlyExits := map[langBranchKey]bool{}
+		pyEndOrders := map[langBranchKey]int{}
+		nextOrder := 0
+		allocOrder := func() int {
+			nextOrder++
+			return nextOrder
+		}
+
+		recordPyCall := func(full string, branchPath []wfBranchFrame, curLine int) bool {
+			if wfLangKeywordCalls[strings.ToLower(full)] || full == fb.name {
+				return false
+			}
+			leaf := full
+			if dot := strings.LastIndexByte(full, '.'); dot >= 0 {
+				leaf = full[dot+1:]
+			}
+			cOrder := allocOrder()
+			if isOutboundHTTPClientCall(full, leaf) {
+				ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+				return true
+			} else if isWriteSideEffectName(full, leaf) {
+				ff.WriteCalls = append(ff.WriteCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+				return true
+			} else if isReadStoreCallName(full, leaf) {
+				ff.ReadCalls = append(ff.ReadCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+				if seenRead == 0 {
+					seenRead = curLine
+				}
+			} else if !isBenignOrHandledCall(full, leaf, map[string]bool{}) {
+				ff.LocalCallees = append(ff.LocalCallees, full)
+				ff.LocalCalleeSites = append(ff.LocalCalleeSites, wfCalleeSite{RawName: full, Line: curLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+			}
+			return false
+		}
+
 		for offset, bl := range bodyLines {
 			curLine := startLine + offset
 			trim := strings.TrimSpace(bl)
+			if trim == "" {
+				continue
+			}
 			low := strings.ToLower(trim)
+			ind := leadingIndentWidth(bl)
+			if offset > 0 {
+				popLangFramesAtOrAboveIndent(&pyStack, ind, lastClosedPyBranch, pyEndOrders, allocOrder)
+			}
+			inLoopNow := langStackInLoop(pyStack)
+
 			if strings.HasPrefix(low, "if ") || strings.HasPrefix(low, "elif ") {
 				if strings.Contains(low, ".status") || strings.Contains(low, ".state") || strings.Contains(low, "can_transition") {
 					hasGuard = true
@@ -550,6 +760,74 @@ func (st *wfWorkspaceState) extractPythonWorkflowFacts(relPath string, data []by
 					}
 				}
 			}
+
+			preIfBranchPath := langBranchPathFromStack(ff.Key, pyStack)
+			isPyIfHeader := (strings.HasPrefix(low, "if ") || strings.HasPrefix(low, "if(")) &&
+				func() bool {
+					colon := strings.IndexByte(trim, ':')
+					return colon >= 0 && strings.TrimSpace(trim[colon+1:]) == ""
+				}()
+			lineHasWriteOrHTTP := false
+			pyCallMatches := pyCallExprRe.FindAllStringSubmatch(bl, -1)
+			if isPyIfHeader {
+				for _, cm := range pyCallMatches {
+					if recordPyCall(cm[1], preIfBranchPath, curLine) {
+						lineHasWriteOrHTTP = true
+					}
+				}
+			}
+
+			switch {
+			case strings.HasPrefix(low, "if ") || strings.HasPrefix(low, "if("):
+				if colon := strings.IndexByte(trim, ':'); colon >= 0 && strings.TrimSpace(trim[colon+1:]) != "" {
+					ff.HasAmbiguousControlFlow = true
+				} else {
+					pyStack = append(pyStack, langBranchFrame{
+						depth:      ind,
+						isBranch:   true,
+						groupID:    st.allocBranchGroupID(),
+						arm:        0,
+						inLoop:     inLoopNow,
+						startOrder: allocOrder(),
+					})
+				}
+			case strings.HasPrefix(low, "elif ") || strings.HasPrefix(low, "elif(") || low == "else:" || strings.HasPrefix(low, "else:"):
+				gid := 0
+				arm := 1
+				if prev, ok := lastClosedPyBranch[ind]; ok {
+					gid = prev.groupID
+					arm = prev.arm + 1
+					delete(lastClosedPyBranch, ind)
+				} else {
+					gid = st.allocBranchGroupID()
+				}
+				if colon := strings.IndexByte(trim, ':'); colon >= 0 && strings.TrimSpace(trim[colon+1:]) != "" {
+					ff.HasAmbiguousControlFlow = true
+				} else {
+					pyStack = append(pyStack, langBranchFrame{
+						depth:      ind,
+						isBranch:   true,
+						groupID:    gid,
+						arm:        arm,
+						inLoop:     inLoopNow,
+						startOrder: allocOrder(),
+					})
+				}
+			case strings.HasPrefix(low, "for ") || strings.HasPrefix(low, "while ") || strings.HasPrefix(low, "async for "):
+				pyStack = append(pyStack, langBranchFrame{
+					depth:  ind,
+					inLoop: true,
+				})
+			}
+
+			curBranchPath := langBranchPathFromStack(ff.Key, pyStack)
+			if (low == "return" || strings.HasPrefix(low, "return ") || low == "raise" || strings.HasPrefix(low, "raise ")) && len(pyStack) > 0 {
+				top := pyStack[len(pyStack)-1]
+				if top.isBranch && ind > top.depth {
+					pyEarlyExits[langBranchKey{groupID: top.groupID, arm: top.arm}] = true
+				}
+			}
+
 			for _, sm := range wfPyStatusAssign.FindAllStringSubmatch(bl, -1) {
 				obj := sm[1]
 				fName := sm[2]
@@ -569,26 +847,20 @@ func (st *wfWorkspaceState) extractPythonWorkflowFacts(relPath string, data []by
 					Path: relPath, Line: curLine, Lang: "python", Guarded: hasGuard, FromGoAST: false,
 				})
 			}
-			for _, cm := range pyCallExprRe.FindAllStringSubmatch(bl, -1) {
-				full := cm[1]
-				leaf := full
-				if dot := strings.LastIndexByte(full, '.'); dot >= 0 {
-					leaf = full[dot+1:]
-				}
-				if isOutboundHTTPClientCall(full, leaf) {
-					ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, wfCallSite{Name: full, Line: curLine})
-				} else if isWriteSideEffectName(full, leaf) {
-					ff.WriteCalls = append(ff.WriteCalls, wfCallSite{Name: full, Line: curLine})
-				} else if isReadStoreCallName(full, leaf) {
-					ff.ReadCalls = append(ff.ReadCalls, wfCallSite{Name: full, Line: curLine})
-					if seenRead == 0 {
-						seenRead = curLine
+			if !isPyIfHeader {
+				for _, cm := range pyCallMatches {
+					if recordPyCall(cm[1], curBranchPath, curLine) {
+						lineHasWriteOrHTTP = true
 					}
-				} else if !isBenignOrHandledCall(full, leaf, map[string]bool{}) && full != fb.name {
-					ff.LocalCallees = append(ff.LocalCallees, full)
 				}
 			}
+			if lineHasWriteOrHTTP && strings.Contains(low, " if ") && strings.Contains(low, " else ") {
+				ff.HasAmbiguousControlFlow = true
+			}
 		}
+		popLangFramesAtOrAboveIndent(&pyStack, 0, lastClosedPyBranch, pyEndOrders, allocOrder)
+		applyBranchFrameMeta(ff, ff.Key, pyEarlyExits, pyEndOrders)
+		clearGetterFlagIfMutating(ff)
 
 		if seenRead > 0 && len(ff.WriteCalls) > 0 {
 			for offset, bl := range bodyLines {
@@ -609,5 +881,153 @@ func (st *wfWorkspaceState) extractPythonWorkflowFacts(relPath string, data []by
 		st.funcsByKey[ff.Key] = ff
 		st.funcsByName[fb.name] = append(st.funcsByName[fb.name], ff)
 		st.funcsByModuleName[modDir+"::"+fb.name] = append(st.funcsByModuleName[modDir+"::"+fb.name], ff)
+	}
+}
+
+var wfLangKeywordCalls = map[string]bool{
+	"if": true, "elif": true, "else": true, "for": true, "while": true,
+	"switch": true, "catch": true, "with": true, "return": true, "throw": true,
+	"assert": true, "raise": true, "except": true, "await": true, "typeof": true,
+	"yield": true, "async": true, "function": true, "def": true,
+}
+
+type langBranchFrame struct {
+	depth      int
+	isBranch   bool
+	isSwitch   bool
+	groupID    int
+	arm        int
+	nextArm    int
+	inLoop     bool
+	startOrder int
+}
+
+type langBranchKey struct {
+	groupID int
+	arm     int
+}
+
+func recordLangBranchEnd(top langBranchFrame, endOrders map[langBranchKey]int, allocOrder func() int) {
+	if !top.isBranch || endOrders == nil || allocOrder == nil {
+		return
+	}
+	k := langBranchKey{groupID: top.groupID, arm: top.arm}
+	if ord := allocOrder(); ord > endOrders[k] {
+		endOrders[k] = ord
+	}
+}
+
+func popLangFramesAbove(stack *[]langBranchFrame, depth int, lastClosed map[int]langBranchFrame, endOrders map[langBranchKey]int, allocOrder func() int) {
+	for len(*stack) > 0 && (*stack)[len(*stack)-1].depth >= depth {
+		top := (*stack)[len(*stack)-1]
+		*stack = (*stack)[:len(*stack)-1]
+		if top.isBranch {
+			lastClosed[top.depth] = top
+			recordLangBranchEnd(top, endOrders, allocOrder)
+		}
+		for d := range lastClosed {
+			if d > top.depth {
+				delete(lastClosed, d)
+			}
+		}
+	}
+}
+
+func popLangFramesAtOrAboveIndent(stack *[]langBranchFrame, indent int, lastClosed map[int]langBranchFrame, endOrders map[langBranchKey]int, allocOrder func() int) {
+	for len(*stack) > 0 && (*stack)[len(*stack)-1].depth >= indent {
+		top := (*stack)[len(*stack)-1]
+		*stack = (*stack)[:len(*stack)-1]
+		if top.isBranch {
+			lastClosed[top.depth] = top
+			recordLangBranchEnd(top, endOrders, allocOrder)
+		}
+		for d := range lastClosed {
+			if d > indent {
+				delete(lastClosed, d)
+			}
+		}
+	}
+}
+
+func popSwitchCaseFrame(stack *[]langBranchFrame, depth int, endOrders map[langBranchKey]int, allocOrder func() int) {
+	if len(*stack) > 0 {
+		top := (*stack)[len(*stack)-1]
+		if top.isBranch && top.depth == depth {
+			*stack = (*stack)[:len(*stack)-1]
+			recordLangBranchEnd(top, endOrders, allocOrder)
+		}
+	}
+}
+
+func findSwitchFrame(stack []langBranchFrame, depth int) *langBranchFrame {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].isSwitch && stack[i].depth == depth {
+			return &stack[i]
+		}
+	}
+	return nil
+}
+
+func langStackInLoop(stack []langBranchFrame) bool {
+	for _, f := range stack {
+		if f.inLoop {
+			return true
+		}
+	}
+	return false
+}
+
+func langBranchPathFromStack(ownerFuncKey string, stack []langBranchFrame) []wfBranchFrame {
+	var bp []wfBranchFrame
+	for _, f := range stack {
+		if f.isBranch {
+			bp = append(bp, wfBranchFrame{
+				GroupID:      f.groupID,
+				Arm:          f.arm,
+				InLoop:       f.inLoop,
+				OwnerFuncKey: ownerFuncKey,
+				StartOrder:   f.startOrder,
+			})
+		}
+	}
+	return bp
+}
+
+func isTSReturnOrThrow(restLow string) bool {
+	return restLow == "return" ||
+		strings.HasPrefix(restLow, "return ") ||
+		strings.HasPrefix(restLow, "return;") ||
+		strings.HasPrefix(restLow, "throw ")
+}
+
+func applyBranchFrameMeta(ff *wfFuncFact, ownerFuncKey string, earlyExits map[langBranchKey]bool, endOrders map[langBranchKey]int) {
+	if ff == nil {
+		return
+	}
+	patch := func(bp []wfBranchFrame) {
+		for i := range bp {
+			k := langBranchKey{groupID: bp[i].GroupID, arm: bp[i].Arm}
+			if bp[i].OwnerFuncKey == "" {
+				bp[i].OwnerFuncKey = ownerFuncKey
+			}
+			if earlyExits[k] {
+				bp[i].ExitsEarly = true
+			}
+			if endOrd := endOrders[k]; endOrd > bp[i].EndOrder {
+				bp[i].EndOrder = endOrd
+			}
+		}
+	}
+	for i := range ff.WriteCalls {
+		patch(ff.WriteCalls[i].BranchPath)
+	}
+	for i := range ff.OutboundHTTPCalls {
+		patch(ff.OutboundHTTPCalls[i].BranchPath)
+	}
+	for i := range ff.ReadCalls {
+		patch(ff.ReadCalls[i].BranchPath)
+	}
+	for i := range ff.LocalCalleeSites {
+		patch(ff.LocalCalleeSites[i].BranchPath)
 	}
 }

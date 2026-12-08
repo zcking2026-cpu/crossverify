@@ -35,6 +35,12 @@ var (
 	errNonGitByteBudgetExceeded = errors.New("workspace tree exceeds byte limit for non-git fingerprinting")
 )
 
+// IsFingerprintBudgetExceeded reports whether err was caused by exceeding the bounded
+// file or byte limits during workspace fingerprinting.
+func IsFingerprintBudgetExceeded(err error) bool {
+	return errors.Is(err, errNonGitFileBudgetExceeded) || errors.Is(err, errNonGitByteBudgetExceeded)
+}
+
 // IsV2WorkspaceFingerprint reports whether sha carries the v2 workspace fingerprint prefix.
 func IsV2WorkspaceFingerprint(sha string) bool {
 	return strings.HasPrefix(strings.TrimSpace(sha), WorkspaceFingerprintV2Prefix)
@@ -45,6 +51,7 @@ type WorkspaceFingerprintOptions struct {
 	ExcludeSensitive bool
 	MaxNonGitFiles   int
 	MaxNonGitBytes   int64
+	ExcludePath      func(relSlash string) bool
 }
 
 // WorkspaceFileSnapshot holds a v2 workspace fingerprint and optional per-file hash inventory.
@@ -195,6 +202,9 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 		if opts.ExcludeSensitive && s.isSensitiveOrAncestor(rel) {
 			continue
 		}
+		if opts.ExcludePath != nil && opts.ExcludePath(rel) {
+			continue
+		}
 		if _, inStatus := statusCodesByPath[rel]; inStatus {
 			continue
 		}
@@ -238,6 +248,9 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 		if opts.ExcludeSensitive && s.isSensitiveOrAncestor(oldRel) {
 			continue
 		}
+		if opts.ExcludePath != nil && opts.ExcludePath(oldRel) {
+			continue
+		}
 		if _, alsoInStatus := statusCodesByPath[oldRel]; !alsoInStatus {
 			markers = append(markers, fingerprintStatusMarker{
 				rel:  oldRel,
@@ -258,6 +271,9 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 			continue
 		}
 		if opts.ExcludeSensitive && s.isSensitiveOrAncestor(rel) {
+			continue
+		}
+		if opts.ExcludePath != nil && opts.ExcludePath(rel) {
 			continue
 		}
 		idxEnt, hasIdx := indexEntries[rel]
@@ -362,10 +378,12 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 				return nil, err
 			}
 			entries = append(entries, subEntries...)
-			markers = append(markers, fingerprintStatusMarker{
-				rel:  rel,
-				line: fmt.Sprintf("S:%s|xy:%s|dir:1\n", rel, xyJoined),
-			})
+			if opts.ExcludePath == nil || len(subEntries) > 0 {
+				markers = append(markers, fingerprintStatusMarker{
+					rel:  rel,
+					line: fmt.Sprintf("S:%s|xy:%s|dir:1\n", rel, xyJoined),
+				})
+			}
 			continue
 		}
 
@@ -389,6 +407,9 @@ func (s *Sandbox) computeGitWorkspaceSnapshotV2(ctx context.Context, opts Worksp
 		})
 	}
 
+	if opts.ExcludePath != nil && opts.MaxNonGitFiles > 0 && len(entries) > opts.MaxNonGitFiles {
+		return nil, fmt.Errorf("%w (%d files)", errNonGitFileBudgetExceeded, opts.MaxNonGitFiles)
+	}
 	return finalizeWorkspaceSnapshotV2(entries, markers, captureFileHashes, true), nil
 }
 
@@ -493,6 +514,9 @@ func (s *Sandbox) walkDirEntriesV2(startDir string, opts WorkspaceFingerprintOpt
 			return nil
 		}
 		if opts.ExcludeSensitive && s.isSensitiveOrAncestor(relSlash) {
+			return nil
+		}
+		if opts.ExcludePath != nil && opts.ExcludePath(relSlash) {
 			return nil
 		}
 

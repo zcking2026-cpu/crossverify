@@ -2,6 +2,8 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -1831,7 +1833,7 @@ func taskMatchesDecisionSolution(ta taskWithAudit, decAuditID, decID, solKey str
 			return false
 		}
 		for _, rawKey := range t.AcceptedSolutionKeys {
-			if strings.EqualFold(strings.TrimSpace(rawKey), solKey) {
+			if strings.TrimSpace(rawKey) == solKey {
 				return true
 			}
 		}
@@ -1893,6 +1895,111 @@ func isLeaseQuarantinedForMemory(lease *types.WorkspaceExecutionLease) bool {
 	return false
 }
 
+func computeCitedEvidenceDigest(sb *sandbox.Sandbox, contractBaseline []types.DecisionContractSignature) (string, bool) {
+	if sb == nil || len(contractBaseline) == 0 {
+		return "", false
+	}
+	seen := make(map[string]struct{}, len(contractBaseline))
+	paths := make([]string, 0, len(contractBaseline))
+	for _, base := range contractBaseline {
+		norm := normalizeRelSlash(base.Path)
+		if norm == "" || norm == "." || sb.IsSensitivePath(norm) {
+			return "", false
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		paths = append(paths, norm)
+	}
+	if len(paths) == 0 {
+		return "", false
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		_, fileSHA, _, _, err := sb.ReadWorkspaceBytes(p)
+		if err != nil {
+			return "", false
+		}
+		_, _ = fmt.Fprintf(h, "%s\x00%s\n", p, fileSHA)
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+func hasMatchingVerifiedWorkspaceProof(
+	sb *sandbox.Sandbox,
+	t types.ImprovementTask,
+	dec types.DecisionRecord,
+	liveFPv2 string,
+	liveCodeInvSHA string,
+) bool {
+	if t.Status != types.TaskVerified || t.DriftDetected {
+		return false
+	}
+	if snapFmt := strings.TrimSpace(t.ImplementedSnapshotFormat); snapFmt != "" && !isNativeV2SnapshotFormat(snapFmt) {
+		return false
+	}
+
+	// Fast path: exact full v2: workspace snapshot match on current task revision.
+	liveFPv2 = strings.TrimSpace(liveFPv2)
+	if liveFPv2 != "" && sandbox.IsV2WorkspaceFingerprint(liveFPv2) {
+		for _, p := range t.VerificationProofs {
+			if !p.ServerObserved {
+				continue
+			}
+			if t.Revision > 0 && p.TaskRevision != t.Revision {
+				continue
+			}
+			if p.Kind != "commit_live_recheck" && p.Kind != "workspace_live_recheck" {
+				continue
+			}
+			snapSHA := strings.TrimSpace(p.SnapshotSHA)
+			if snapSHA != "" && sandbox.IsV2WorkspaceFingerprint(snapSHA) && snapSHA == liveFPv2 {
+				return true
+			}
+		}
+	}
+
+	// Doc-drift-tolerant path: when full snapshot drifted only due to uncited non-code docs,
+	// verify current-revision code_inventory_recheck AND cited_evidence_recheck (when ContractBaseline
+	// is non-empty) against live disk bytes (failing closed on missing/unreadable/sensitive paths).
+	liveCodeInvSHA = strings.TrimSpace(liveCodeInvSHA)
+	if liveCodeInvSHA == "" {
+		return false
+	}
+	hasMatchingCodeInv := false
+	hasMatchingCitedEvidence := len(dec.ContractBaseline) == 0
+	var liveCitedDigest string
+	var liveCitedChecked bool
+	for _, p := range t.VerificationProofs {
+		if !p.ServerObserved {
+			continue
+		}
+		if t.Revision > 0 && p.TaskRevision != t.Revision {
+			continue
+		}
+		switch p.Kind {
+		case "code_inventory_recheck":
+			if strings.TrimSpace(p.SnapshotSHA) == liveCodeInvSHA {
+				hasMatchingCodeInv = true
+			}
+		case "cited_evidence_recheck":
+			if len(dec.ContractBaseline) > 0 && !liveCitedChecked {
+				digest, ok := computeCitedEvidenceDigest(sb, dec.ContractBaseline)
+				liveCitedChecked = true
+				if ok && digest != "" {
+					liveCitedDigest = digest
+				}
+			}
+			if len(dec.ContractBaseline) > 0 && liveCitedDigest != "" && strings.TrimSpace(p.SnapshotSHA) == liveCitedDigest {
+				hasMatchingCitedEvidence = true
+			}
+		}
+	}
+	return hasMatchingCodeInv && hasMatchingCitedEvidence
+}
+
 func buildAcceptedMemoryEntryForSolution(
 	sb *sandbox.Sandbox,
 	ref types.CrossSessionRef,
@@ -1902,6 +2009,8 @@ func buildAcceptedMemoryEntryForSolution(
 	acceptedCount int,
 	allTasks []taskWithAudit,
 	activeLease *types.WorkspaceExecutionLease,
+	liveFPv2 string,
+	liveCodeInvSHA string,
 ) types.AcceptedMemoryEntry {
 	var linked []taskWithAudit
 	for _, ta := range allTasks {
@@ -2127,10 +2236,34 @@ func buildAcceptedMemoryEntryForSolution(
 
 	reverted := false
 	revertedReason := ""
+	var latestVerifiedTask *types.ImprovementTask
 	if len(events) > 0 {
 		last := events[len(events)-1]
 		reverted = last.reverted
 		revertedReason = last.reason
+		if !reverted && last.taskIdx >= 0 && last.taskIdx < len(linked) {
+			cand := linked[last.taskIdx].task
+			if cand.Status == types.TaskVerified && !cand.DriftDetected {
+				latestVerifiedTask = &cand
+			}
+		}
+	}
+
+	stale := fresh.Stale
+	staleReason := fresh.StaleReason
+	contractChanged := fresh.ContractChanged
+	freshnessVerified := fresh.FreshnessVerified
+	if !reverted &&
+		latestVerifiedTask != nil &&
+		!latestVerifiedTask.DriftDetected &&
+		fresh.SupersededBy == "" &&
+		(fresh.RequirementComparison == "unchanged" || !dec.RequirementBaselineCaptured) &&
+		!fresh.RequirementsChanged &&
+		hasMatchingVerifiedWorkspaceProof(sb, *latestVerifiedTask, dec, liveFPv2, liveCodeInvSHA) {
+		freshnessVerified = true
+		stale = false
+		staleReason = ""
+		contractChanged = false
 	}
 
 	return types.AcceptedMemoryEntry{
@@ -2142,12 +2275,12 @@ func buildAcceptedMemoryEntryForSolution(
 		LatestTaskStatus:        latestTaskStatus,
 		Reverted:                reverted,
 		RevertedReason:          revertedReason,
-		Stale:                   fresh.Stale,
-		StaleReason:             fresh.StaleReason,
-		ContractChanged:         fresh.ContractChanged,
+		Stale:                   stale,
+		StaleReason:             staleReason,
+		ContractChanged:         contractChanged,
 		RequirementsChanged:     fresh.RequirementsChanged,
 		SupersededBy:            fresh.SupersededBy,
-		FreshnessVerified:       fresh.FreshnessVerified,
+		FreshnessVerified:       freshnessVerified,
 	}
 }
 
@@ -2429,6 +2562,8 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 					len(acceptedRecs),
 					allTasks,
 					activeLease,
+					liveFPv2,
+					liveCodeInvSHA,
 				))
 			}
 		}

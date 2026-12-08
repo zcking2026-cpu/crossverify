@@ -931,6 +931,6 @@ func TestCLIProjectReasoningPrecedenceTruthTable(t *testing.T) {
 	// 6. Config adaptive default (nil CLI flag) triggers adaptive for FEATURE_IMPLEMENTATION -> degrades gracefully (no models configured).
 	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--task-type", "FEATURE_IMPLEMENTATION", "--json"}, 0, "", true)
 
-	// 7. --use-model=true + --adaptive=false fails closed when no models configured (exit 1, NOT degraded!).
-	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--use-model=true", "--adaptive=false", "--json"}, 1, "", false)
+	// 7. Explicit --adaptive=false takes precedence over --use-model=true -> $0 static_only with disabled_by_caller (even without configured models!).
+	assertTraceReason(t, []string{"discover", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath, "--use-model=true", "--adaptive=false", "--json"}, 0, "disabled_by_caller", false)
 }

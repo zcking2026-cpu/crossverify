@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"crossverify/internal/intel"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -2589,4 +2593,892 @@ func TestPhase7TaskSolutionJoinSuppressionRollbackQuarantineAndRecoveryF009(t *t
 	if len(discSingleRetry.SuppressedRecommendations) == 0 || discSingleRetry.SuppressedRecommendations[0].SuppressedByDecisionID != decSingle.Decision.ID {
 		t.Fatalf("expected single-task retry reaching VERIFIED to restore suppression, opps=%+v sup=%+v", discSingleRetry.Opportunities, discSingleRetry.SuppressedRecommendations)
 	}
+}
+
+func TestPhase7AmbiguousCaseInsensitiveAcceptedSolutionKeysRejectedF007(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/f007ambig\n\ngo 1.24\n")
+	mustWrite("orders/handler.go", "package orders\n\nfunc CreateOrder(id string) error {\n\treturn nil\n}\n")
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	pb := prompts.NewBuilder("")
+	eng := engine.NewMultiProviderEngine(cfg, pb)
+	reg := engine.NewRegistry()
+	eng.RegisterAliases(reg)
+	svc := New(cfg, store, reg, pb)
+
+	auditID := "aud_f007_ambig_keys"
+	seedPhase7AuditSession(t, svc, ws, auditID, "orders/handler.go:3")
+
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:                  "record",
+		AuditID:                 auditID,
+		FindingIDs:              []string{"F-1"},
+		Outcome:                 types.DecisionAccept,
+		Rationale:               "Record two case-distinct accepted recommendation keys.",
+		AcceptedRecommendations: []string{"UseCache", "usecache"},
+	})
+	if err != nil {
+		t.Fatalf("Decide record: %v", err)
+	}
+
+	// Ambiguous case-insensitive candidate "USECACHE" matches both "UseCache" and "usecache" -> MUST reject!
+	_, ambigErr := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              auditID,
+		DecisionID:           decResp.Decision.ID,
+		Title:                "Ambiguous key task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{"USECACHE"},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if ambigErr == nil || !strings.Contains(ambigErr.Error(), "ambiguous case-insensitive accepted_solution_keys match") {
+		t.Fatalf("expected ambiguous case-insensitive accepted_solution_keys match error, got %v", ambigErr)
+	}
+
+	// Exact canonical matches succeed unambiguously and bind their exact key.
+	tskUpper, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              auditID,
+		DecisionID:           decResp.Decision.ID,
+		Title:                "Upper key task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{"UseCache"},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create exact UseCache: %v", err)
+	}
+	if !reflect.DeepEqual(tskUpper.Task.AcceptedSolutionKeys, []string{"UseCache"}) {
+		t.Fatalf("expected canonical [UseCache], got %v", tskUpper.Task.AcceptedSolutionKeys)
+	}
+
+	tskLower, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              auditID,
+		DecisionID:           decResp.Decision.ID,
+		Title:                "Lower key task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{"usecache"},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create exact usecache: %v", err)
+	}
+	if !reflect.DeepEqual(tskLower.Task.AcceptedSolutionKeys, []string{"usecache"}) {
+		t.Fatalf("expected canonical [usecache], got %v", tskLower.Task.AcceptedSolutionKeys)
+	}
+
+	// Verify taskMatchesDecisionSolution enforces exact canonical matching without EqualFold cross-bleed.
+	now := time.Now().UTC()
+	upperVerified := taskWithAudit{
+		auditID: auditID,
+		task: types.ImprovementTask{
+			ID:                   "tsk_upper_v",
+			AuditID:              auditID,
+			DecisionID:           decResp.Decision.ID,
+			AcceptedSolutionKeys: []string{"UseCache"},
+			Status:               types.TaskVerified,
+			UpdatedAt:            now,
+		},
+	}
+	lowerRolledBack := taskWithAudit{
+		auditID: auditID,
+		task: types.ImprovementTask{
+			ID:                   "tsk_lower_rb",
+			AuditID:              auditID,
+			DecisionID:           decResp.Decision.ID,
+			AcceptedSolutionKeys: []string{"usecache"},
+			Status:               types.TaskInProgress,
+			ExecutionHistory: []types.TaskExecutionAttempt{{
+				AttemptID: "exec_rb",
+				Status:    types.TaskExecRolledBack,
+				StartedAt: now.Add(-time.Minute),
+				UpdatedAt: now,
+			}},
+			UpdatedAt: now,
+		},
+	}
+	if !taskMatchesDecisionSolution(upperVerified, auditID, decResp.Decision.ID, "UseCache", 2) {
+		t.Fatalf("expected UseCache task to match UseCache")
+	}
+	if taskMatchesDecisionSolution(upperVerified, auditID, decResp.Decision.ID, "usecache", 2) {
+		t.Fatalf("expected UseCache task NOT to match case-different usecache")
+	}
+	if !taskMatchesDecisionSolution(lowerRolledBack, auditID, decResp.Decision.ID, "usecache", 2) {
+		t.Fatalf("expected usecache task to match usecache")
+	}
+	if taskMatchesDecisionSolution(lowerRolledBack, auditID, decResp.Decision.ID, "UseCache", 2) {
+		t.Fatalf("expected usecache rolled-back task NOT to match UseCache")
+	}
+}
+
+func TestPhase7RecoveryTaskVerifiedRestoresSuppressionAfterSourceChangeF006(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/f006recovery\n\ngo 1.24\n")
+	mustWrite("SPEC.md", "# Orders Spec\nCreateOrder must return an error on empty ID.\n")
+	mustWrite("orders/handler.go", "package orders\n\nfunc CreateOrder(id string) error {\n\treturn nil\n}\n")
+	mustWrite("orders/helper.go", "package orders\n\nfunc Helper() string {\n\treturn \"v1\"\n}\n")
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := testConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{
+				testFileEvidence(t, ws, "orders/handler.go", 1, 5),
+				testFileEvidence(t, ws, "orders/helper.go", 1, 5),
+			}
+			raw, _ := os.ReadFile(filepath.Join(ws, filepath.FromSlash("orders/handler.go")))
+			if strings.Contains(string(raw), "recovered_impl") {
+				reqText := "F-001: Recovery remediation task error validation and CreateOrder coverage"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Recovery remediation task error validation and CreateOrder coverage", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent cross-family re-review verified recovery edit cleanly",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "orders/handler.go:1-10"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "Order handler needs error guard and coverage",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "validate order id", Status: "MISSING", Evidence: "orders/handler.go:3"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{{
+					ID:       "F-001",
+					Stage:    2,
+					Severity: types.SeverityHigh,
+					Location: "orders/handler.go:3",
+					Summary:  "Missing error validation and unit test coverage in CreateOrder",
+					Status:   types.StatusOpen,
+				}},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	// 1. Discover initial static opportunity on orders/handler.go.
+	discInit, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial discover: %v", err)
+	}
+	var targetOpp types.DiscoveryOpportunity
+	for _, o := range discInit.Opportunities {
+		for _, r := range o.EvidenceRefs {
+			if strings.HasPrefix(intel.ParseCitationPath(r), "orders/") {
+				targetOpp = o
+				break
+			}
+		}
+		if targetOpp.ID != "" {
+			break
+		}
+	}
+	if targetOpp.ID == "" {
+		t.Fatalf("expected discovery opportunity referencing orders/, got %+v", discInit.Opportunities)
+	}
+	solKey := intel.RecommendationRejectionKey(targetOpp)
+
+	// 2. Start failing audit and record ACCEPT decision bound to solKey.
+	origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Audit orders handler",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || origAudit.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", origAudit, err)
+	}
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:                  "record",
+		AuditID:                 origAudit.AuditID,
+		FindingIDs:              []string{"F-001"},
+		Outcome:                 types.DecisionAccept,
+		Rationale:               "Accept remediation recommendation on orders handler.",
+		AcceptedRecommendations: []string{solKey},
+	})
+	if err != nil {
+		t.Fatalf("Decide accept: %v", err)
+	}
+
+	// Initially fresh -> suppressed.
+	discFresh, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover fresh: %v", err)
+	}
+	if len(discFresh.SuppressedRecommendations) == 0 || discFresh.SuppressedRecommendations[0].SuppressedByDecisionID != decResp.Decision.ID {
+		t.Fatalf("expected initial accepted decision to suppress targetOpp, got %+v", discFresh.SuppressedRecommendations)
+	}
+
+	// 3. First task rolls back -> recommendation reopens.
+	tsk1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              origAudit.AuditID,
+		DecisionID:           decResp.Decision.ID,
+		FindingIDs:           []string{"F-001"},
+		Title:                "Initial remediation attempt",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{solKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create tsk1: %v", err)
+	}
+	tRB := time.Now().UTC().Add(-time.Minute)
+	if _, err := svc.decide.collab.UpdateTx(origAudit.AuditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, tsk1.Task.ID)
+		st.Tasks[idx].Status = types.TaskInProgress
+		st.Tasks[idx].UpdatedAt = tRB
+		st.Tasks[idx].ExecutionHistory = append(st.Tasks[idx].ExecutionHistory, types.TaskExecutionAttempt{
+			AttemptID:    "exec_rb_f006_1",
+			TaskID:       tsk1.Task.ID,
+			TaskRevision: int(st.Tasks[idx].Revision),
+			AutonomyMode: "collaborative",
+			Status:       types.TaskExecRolledBack,
+			StartedAt:    tRB.Add(-30 * time.Second),
+			UpdatedAt:    tRB,
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed rollback on tsk1: %v", err)
+	}
+
+	discRB, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after rollback: %v", err)
+	}
+	if len(discRB.SuppressedRecommendations) != 0 {
+		t.Fatalf("expected rollback to reopen recommendation, got suppressed=%+v", discRB.SuppressedRecommendations)
+	}
+
+	// 4. Recovery task edits orders/handler.go (changing source code & exported signature relative to original decision!),
+	//    then completes real server-side Verify -> TaskVerified with server-observed v2: proof.
+	tsk2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              origAudit.AuditID,
+		DecisionID:           decResp.Decision.ID,
+		FindingIDs:           []string{"F-001"},
+		Title:                "Recovery remediation task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{solKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create tsk2: %v", err)
+	}
+
+	// Recovery edit mutates orders/handler.go signature so original decResp.Decision drifts (ContractChanged=true, Stale=true).
+	mustWrite("orders/handler.go", "package orders\n\nimport \"errors\"\n\nfunc CreateOrder(id string, amountCents int) error {\n\tif id == \"\" {\n\t\treturn errors.New(\"recovered_impl: empty id\")\n\t}\n\treturn nil\n}\n")
+
+	listDriftedDec, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:  "list",
+		AuditID: origAudit.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Decide list after recovery edit: %v", err)
+	}
+	if !listDriftedDec.Freshness.Entries[0].Stale || !listDriftedDec.Freshness.Entries[0].ContractChanged {
+		t.Fatalf("expected original decision to show Stale=true & ContractChanged=true after recovery edit, got %+v", listDriftedDec.Freshness.Entries[0])
+	}
+
+	impl2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           tsk2.Task.ID,
+		ExpectedRevision: tsk2.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks update IMPLEMENTED tsk2: %v", err)
+	}
+
+	rrAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent cross-family re-review for " + tsk2.Task.ID,
+		PlanText:      fmt.Sprintf("%s (F-001): %s", tsk2.Task.ID, tsk2.Task.Title),
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rrAudit.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rrAudit): resp=%+v err=%v", rrAudit, err)
+	}
+
+	ver2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           tsk2.Task.ID,
+		ExpectedRevision: impl2.Task.Revision,
+		ReReviewAuditID:  rrAudit.AuditID,
+	})
+	if err != nil || ver2.Task == nil || ver2.Task.Status != types.TaskVerified {
+		t.Fatalf("Tasks verify tsk2 failed: resp=%+v err=%v", ver2, err)
+	}
+	hasWorkspaceProof := false
+	hasCodeInventoryProof := false
+	hasCitedEvidenceProof := false
+	for _, p := range ver2.Task.VerificationProofs {
+		if !p.ServerObserved || p.TaskRevision != ver2.Task.Revision {
+			continue
+		}
+		if (p.Kind == "workspace_live_recheck" || p.Kind == "commit_live_recheck") && sandbox.IsV2WorkspaceFingerprint(p.SnapshotSHA) {
+			hasWorkspaceProof = true
+		}
+		if p.Kind == "code_inventory_recheck" && strings.TrimSpace(p.SnapshotSHA) != "" {
+			hasCodeInventoryProof = true
+		}
+		if p.Kind == "cited_evidence_recheck" && strings.TrimSpace(p.SnapshotSHA) != "" {
+			hasCitedEvidenceProof = true
+		}
+	}
+	if !hasWorkspaceProof || !hasCodeInventoryProof || !hasCitedEvidenceProof {
+		t.Fatalf("expected server-observed workspace, code_inventory_recheck, and cited_evidence_recheck proofs on verified recovery task, got %+v", ver2.Task.VerificationProofs)
+	}
+
+	// 5. Suppression MUST now be RESTORED in BOTH discover and improve despite original decision's ContractChanged=true!
+	discRestored, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after recovery verify: %v", err)
+	}
+	foundDiscSup := false
+	for _, s := range discRestored.SuppressedRecommendations {
+		if s.OpportunityID == targetOpp.ID && s.SuppressedByDecisionID == decResp.Decision.ID && s.Reason == "suppressed_by_accepted_decision" {
+			foundDiscSup = true
+			break
+		}
+	}
+	if !foundDiscSup {
+		t.Fatalf("expected discover to restore suppression after server-VERIFIED source-changing recovery task, opps=%+v sup=%+v", discRestored.Opportunities, discRestored.SuppressedRecommendations)
+	}
+
+	impRestored, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionImprove,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("improve after recovery verify: %v", err)
+	}
+	foundImpSup := false
+	for _, s := range impRestored.SuppressedRecommendations {
+		if s.OpportunityID == targetOpp.ID && s.SuppressedByDecisionID == decResp.Decision.ID && s.Reason == "suppressed_by_accepted_decision" {
+			foundImpSup = true
+			break
+		}
+	}
+	if !foundImpSup {
+		t.Fatalf("expected improve to restore suppression after server-VERIFIED source-changing recovery task, sup=%+v", impRestored.SuppressedRecommendations)
+	}
+
+	// 6. Negative guard: if DriftDetected is true on the verified recovery task, suppression must NOT be restored.
+	if _, err := svc.decide.collab.UpdateTx(origAudit.AuditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, tsk2.Task.ID)
+		st.Tasks[idx].DriftDetected = true
+		st.Tasks[idx].DriftReason = "simulated drift flag"
+		return nil
+	}); err != nil {
+		t.Fatalf("set DriftDetected=true: %v", err)
+	}
+	discDriftFlag, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover with DriftDetected=true: %v", err)
+	}
+	if len(discDriftFlag.SuppressedRecommendations) != 0 {
+		t.Fatalf("expected DriftDetected=true to prevent restoration of suppression, got %+v", discDriftFlag.SuppressedRecommendations)
+	}
+	if _, err := svc.decide.collab.UpdateTx(origAudit.AuditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, tsk2.Task.ID)
+		st.Tasks[idx].DriftDetected = false
+		st.Tasks[idx].DriftReason = ""
+		return nil
+	}); err != nil {
+		t.Fatalf("clear DriftDetected: %v", err)
+	}
+
+	// 7. Uncited non-code documentation edit (docs/tutorial.md, not in ContractBaseline, not a requirement spec, not a code file)
+	//    MUST KEEP suppression restored in BOTH discover and improve (even after Tasks(get) live drift check)!
+	mustWrite("docs/tutorial.md", "# Orders Tutorial\nRun go test ./... locally.\n")
+	getAfterTutorial, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:  "get",
+		AuditID: origAudit.AuditID,
+		TaskID:  tsk2.Task.ID,
+	})
+	if err != nil || getAfterTutorial.Task == nil || getAfterTutorial.Task.Status != types.TaskVerified || getAfterTutorial.Task.DriftDetected {
+		t.Fatalf("expected uncited tutorial edit NOT to mark scoped recovery task drifted, got resp=%+v err=%v", getAfterTutorial, err)
+	}
+	assertSuppressedBoth := func(label string) {
+		t.Helper()
+		dResp, derr := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionDiscover,
+			WorkspacePath: ws,
+		}, nil)
+		if derr != nil {
+			t.Fatalf("%s discover: %v", label, derr)
+		}
+		foundD := false
+		for _, s := range dResp.SuppressedRecommendations {
+			if s.OpportunityID == targetOpp.ID && s.SuppressedByDecisionID == decResp.Decision.ID && s.Reason == "suppressed_by_accepted_decision" {
+				foundD = true
+				break
+			}
+		}
+		if !foundD {
+			t.Fatalf("%s expected discover to keep suppression, opps=%+v sup=%+v", label, dResp.Opportunities, dResp.SuppressedRecommendations)
+		}
+		iResp, ierr := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionImprove,
+			WorkspacePath: ws,
+		}, nil)
+		if ierr != nil {
+			t.Fatalf("%s improve: %v", label, ierr)
+		}
+		foundI := false
+		for _, s := range iResp.SuppressedRecommendations {
+			if s.OpportunityID == targetOpp.ID && s.SuppressedByDecisionID == decResp.Decision.ID && s.Reason == "suppressed_by_accepted_decision" {
+				foundI = true
+				break
+			}
+		}
+		if !foundI {
+			t.Fatalf("%s expected improve to keep suppression, sup=%+v", label, iResp.SuppressedRecommendations)
+		}
+	}
+	assertSuppressedBoth("after creating uncited docs/tutorial.md")
+	mustWrite("docs/tutorial.md", "# Orders Tutorial\nUpdated onboarding tutorial notes.\n")
+	assertSuppressedBoth("after updating uncited docs/tutorial.md")
+
+	// 8. Subsequent live code edit AFTER recovery verification (without running Tasks(get) first) ->
+	//    code inventory and workspace fingerprint diverge from recovery proof -> recommendation REOPENS immediately in discover and improve!
+	mustWrite("orders/helper.go", "package orders\n\nfunc Helper() string {\n\treturn \"v2_post_recovery_edit\"\n}\n")
+
+	discPostDrift, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after post-recovery live code edit: %v", err)
+	}
+	reopenedDisc := false
+	for _, o := range discPostDrift.Opportunities {
+		if o.ID == targetOpp.ID && o.ReconsiderationJustified {
+			reopenedDisc = true
+			break
+		}
+	}
+	if len(discPostDrift.SuppressedRecommendations) != 0 || !reopenedDisc {
+		t.Fatalf("expected post-recovery live code edit to reopen recommendation in discover, opps=%+v sup=%+v", discPostDrift.Opportunities, discPostDrift.SuppressedRecommendations)
+	}
+
+	impPostDrift, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionImprove,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("improve after post-recovery live code edit: %v", err)
+	}
+	if len(impPostDrift.SuppressedRecommendations) != 0 {
+		t.Fatalf("expected post-recovery live code edit to reopen recommendation in improve, sup=%+v", impPostDrift.SuppressedRecommendations)
+	}
+
+	// 9. Also verify requirement drift alone blocks restoration even if live proof matched:
+	//    update proof snapshot to match current SPEC-edited workspace while SPEC.md drifts -> MUST stay reopened in discover and improve!
+	mustWrite("SPEC.md", "# Orders Spec\nCreateOrder must return an error on empty ID and reject negative amountCents.\n")
+	sbCheck, _, _, sbErr := buildWorkspaceSandbox(ws, "", cfg)
+	if sbErr != nil {
+		t.Fatalf("buildWorkspaceSandbox: %v", sbErr)
+	}
+	newFP, fpErr := sbCheck.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if fpErr != nil {
+		t.Fatalf("ComputeWorkspaceFingerprint: %v", fpErr)
+	}
+	if _, err := svc.decide.collab.UpdateTx(origAudit.AuditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, tsk2.Task.ID)
+		for pi := range st.Tasks[idx].VerificationProofs {
+			if st.Tasks[idx].VerificationProofs[pi].Kind == "workspace_live_recheck" {
+				st.Tasks[idx].VerificationProofs[pi].SnapshotSHA = newFP
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("update proof to post-SPEC fingerprint: %v", err)
+	}
+	discSpecDrift, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("discover after SPEC drift: %v", err)
+	}
+	reopenedSpec := false
+	for _, o := range discSpecDrift.Opportunities {
+		if o.ID == targetOpp.ID && o.ReconsiderationJustified && strings.Contains(o.ReconsiderationReason, "requirements") {
+			reopenedSpec = true
+			break
+		}
+	}
+	if len(discSpecDrift.SuppressedRecommendations) != 0 || !reopenedSpec {
+		t.Fatalf("expected requirement drift to prevent suppression even with matching snapshot proof, opps=%+v sup=%+v", discSpecDrift.Opportunities, discSpecDrift.SuppressedRecommendations)
+	}
+	impSpecDrift, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionImprove,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("improve after SPEC drift: %v", err)
+	}
+	if len(impSpecDrift.SuppressedRecommendations) != 0 {
+		t.Fatalf("expected requirement drift to keep recommendation reopened in improve, sup=%+v", impSpecDrift.SuppressedRecommendations)
+	}
+}
+
+func TestPhase7RecoveryProofDocDriftCitedVsUncitedAndSpecReopenF006(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	const origSpec = "# Orders Spec\nCreateOrder must return an error on empty ID.\n"
+	mustWrite("go.mod", "module example.com/f006docdrift\n\ngo 1.24\n")
+	mustWrite("SPEC.md", origSpec)
+	mustWrite("docs/guide.md", "# Orders Guide\nCreateOrder validates IDs before persisting.\n")
+	mustWrite("orders/handler.go", "package orders\n\nfunc CreateOrder(id string) error {\n\treturn nil\n}\n")
+	mustWrite("scripts/deploy.sh", "#!/bin/sh\necho deploy\n")
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		out, gerr := cmd.CombinedOutput()
+		if gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("add", "-A")
+	runGit("commit", "-m", "initial")
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := testConfig()
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{
+				testFileEvidence(t, ws, "orders/handler.go", 1, 5),
+				testFileEvidence(t, ws, "docs/guide.md", 1, 2),
+			}
+			raw, _ := os.ReadFile(filepath.Join(ws, filepath.FromSlash("orders/handler.go")))
+			if strings.Contains(string(raw), "recovered_impl") {
+				reqText := "F-001: Recovery remediation task error validation and CreateOrder coverage"
+				if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Recovery remediation task error validation and CreateOrder coverage", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent re-review verified recovery edit",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "orders/handler.go:1-10"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "Order handler and cited guide need alignment",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "validate order id", Status: "MISSING", Evidence: "orders/handler.go:3"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "orders/handler.go:3",
+						Summary:  "Missing error validation and test coverage in CreateOrder",
+						Status:   types.StatusOpen,
+					},
+					{
+						ID:       "F-002",
+						Stage:    2,
+						Severity: types.SeverityMedium,
+						Location: "docs/guide.md:1",
+						Summary:  "Cited operational guide documents CreateOrder contract",
+						Status:   types.StatusOpen,
+					},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	discInit, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial discover: %v", err)
+	}
+	var targetOpp types.DiscoveryOpportunity
+	for _, o := range discInit.Opportunities {
+		for _, r := range o.EvidenceRefs {
+			if strings.HasPrefix(intel.ParseCitationPath(r), "orders/") {
+				targetOpp = o
+				break
+			}
+		}
+		if targetOpp.ID != "" {
+			break
+		}
+	}
+	if targetOpp.ID == "" {
+		t.Fatalf("expected discovery opportunity referencing orders/, got %+v", discInit.Opportunities)
+	}
+	solKey := intel.RecommendationRejectionKey(targetOpp)
+
+	origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Audit orders handler and cited guide",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || origAudit.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", origAudit, err)
+	}
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:                  "record",
+		AuditID:                 origAudit.AuditID,
+		FindingIDs:              []string{"F-001", "F-002"},
+		Outcome:                 types.DecisionAccept,
+		Rationale:               "Accept remediation referencing orders/handler.go and docs/guide.md.",
+		AcceptedRecommendations: []string{solKey},
+	})
+	if err != nil {
+		t.Fatalf("Decide accept: %v", err)
+	}
+	hasGuideBaseline := false
+	for _, cb := range decResp.Decision.ContractBaseline {
+		if cb.Path == "docs/guide.md" {
+			hasGuideBaseline = true
+		}
+	}
+	if !hasGuideBaseline {
+		t.Fatalf("expected docs/guide.md in ContractBaseline, got %+v", decResp.Decision.ContractBaseline)
+	}
+
+	// Simulate rollback then source-changing verified recovery.
+	tsk1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              origAudit.AuditID,
+		DecisionID:           decResp.Decision.ID,
+		FindingIDs:           []string{"F-001"},
+		Title:                "Initial attempt",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{solKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create tsk1: %v", err)
+	}
+	tRB := time.Now().UTC().Add(-time.Minute)
+	if _, err := svc.decide.collab.UpdateTx(origAudit.AuditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, tsk1.Task.ID)
+		st.Tasks[idx].Status = types.TaskInProgress
+		st.Tasks[idx].UpdatedAt = tRB
+		st.Tasks[idx].ExecutionHistory = append(st.Tasks[idx].ExecutionHistory, types.TaskExecutionAttempt{
+			AttemptID:    "exec_rb_f006_cited_1",
+			TaskID:       tsk1.Task.ID,
+			TaskRevision: int(st.Tasks[idx].Revision),
+			AutonomyMode: "collaborative",
+			Status:       types.TaskExecRolledBack,
+			StartedAt:    tRB.Add(-30 * time.Second),
+			UpdatedAt:    tRB,
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed rollback: %v", err)
+	}
+
+	tsk2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              origAudit.AuditID,
+		DecisionID:           decResp.Decision.ID,
+		FindingIDs:           []string{"F-001"},
+		Title:                "Recovery task",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{solKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create tsk2: %v", err)
+	}
+	mustWrite("orders/handler.go", "package orders\n\nimport \"errors\"\n\nfunc CreateOrder(id string, amountCents int) error {\n\tif id == \"\" {\n\t\treturn errors.New(\"recovered_impl: empty id\")\n\t}\n\treturn nil\n}\n")
+	impl2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           tsk2.Task.ID,
+		ExpectedRevision: tsk2.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks update IMPLEMENTED tsk2: %v", err)
+	}
+	rrAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent cross-family re-review for " + tsk2.Task.ID,
+		PlanText:      fmt.Sprintf("%s (F-001): %s", tsk2.Task.ID, tsk2.Task.Title),
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rrAudit.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rrAudit): resp=%+v err=%v", rrAudit, err)
+	}
+	ver2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           tsk2.Task.ID,
+		ExpectedRevision: impl2.Task.Revision,
+		ReReviewAuditID:  rrAudit.AuditID,
+	})
+	if err != nil || ver2.Task == nil || ver2.Task.Status != types.TaskVerified {
+		t.Fatalf("Tasks verify tsk2: resp=%+v err=%v", ver2, err)
+	}
+
+	assertSuppressed := func(step string, want bool) {
+		t.Helper()
+		dResp, derr := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionDiscover,
+			WorkspacePath: ws,
+		}, nil)
+		if derr != nil {
+			t.Fatalf("%s discover: %v", step, derr)
+		}
+		iResp, ierr := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionImprove,
+			WorkspacePath: ws,
+		}, nil)
+		if ierr != nil {
+			t.Fatalf("%s improve: %v", step, ierr)
+		}
+		hasDisc := len(dResp.SuppressedRecommendations) > 0 && dResp.SuppressedRecommendations[0].OpportunityID == targetOpp.ID
+		hasImp := len(iResp.SuppressedRecommendations) > 0 && iResp.SuppressedRecommendations[0].OpportunityID == targetOpp.ID
+		if want && (!hasDisc || !hasImp) {
+			t.Fatalf("%s expected suppression kept in discover and improve, disc=%+v imp=%+v", step, dResp.SuppressedRecommendations, iResp.SuppressedRecommendations)
+		}
+		if !want && (len(dResp.SuppressedRecommendations) != 0 || len(iResp.SuppressedRecommendations) != 0) {
+			t.Fatalf("%s expected recommendation reopened in discover and improve, disc=%+v imp=%+v", step, dResp.SuppressedRecommendations, iResp.SuppressedRecommendations)
+		}
+	}
+
+	// 1. Uncited tutorial edit keeps suppression.
+	mustWrite("docs/tutorial.md", "# Tutorial\nUncited non-code onboarding tutorial.\n")
+	assertSuppressed("uncited tutorial edit", true)
+
+	// 2. Real SPEC.md edit (no manual proof manipulation) immediately reopens!
+	mustWrite("SPEC.md", origSpec+"CreateOrder must reject zero amountCents.\n")
+	assertSuppressed("SPEC.md requirement edit", false)
+
+	// 3. Restoring SPEC.md keeps suppression again even while uncited docs/tutorial.md remains present.
+	mustWrite("SPEC.md", origSpec)
+	assertSuppressed("SPEC.md restored with uncited tutorial present", true)
+
+	// 4. Editing the CITED non-code doc (docs/guide.md in ContractBaseline) reopens via cited_evidence_recheck mismatch!
+	mustWrite("docs/guide.md", "# Orders Guide\nUpdated cited contract guide invalidating prior evidence.\n")
+	assertSuppressed("cited docs/guide.md edit", false)
+
+	// 5. Restore docs/guide.md (keeping uncited docs/tutorial.md present) -> suppression restored;
+	//    then apply a MODE-ONLY executable-bit change on scripts/deploy.sh (identical bytes!) -> MUST reopen!
+	mustWrite("docs/guide.md", "# Orders Guide\nCreateOrder validates IDs before persisting.\n")
+	assertSuppressed("docs/guide.md restored before mode-only drift", true)
+	runGit("update-index", "--chmod=+x", "scripts/deploy.sh")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(ws, "scripts", "deploy.sh"), 0o755); err != nil {
+			t.Fatalf("chmod +x scripts/deploy.sh: %v", err)
+		}
+	}
+	assertSuppressed("mode-only executable-bit change on scripts/deploy.sh", false)
 }

@@ -79,10 +79,20 @@ Actions:
   sync        Index or incrementally refresh the workspace knowledge graph (static)
   invalidate  Invalidate full or path-scoped knowledge graph entries while preserving cost ledger (static)
   query       Run a structured graph or cross-session history query (static)
-  understand  Synthesize epistemically stratified project understanding (static by default; --use-model optional)
-  discover    Discover prioritized capability gaps, quality issues, and evolution risks (static by default; --use-model optional)
-  impact      Analyze 9-dimension change blast radius, requirement conflicts, and simplifications (static by default; --use-model optional)
+  understand  Synthesize epistemically stratified project understanding (operator-controlled adaptive reasoning default; see flags)
+  discover    Discover prioritized capability gaps, quality issues, and evolution risks (operator-controlled adaptive reasoning default; see flags)
+  impact      Analyze 9-dimension change blast radius, requirement conflicts, and simplifications (operator-controlled adaptive reasoning default; see flags)
   improve     Run a strictly read-only, static ($0) continuous improvement scan over repeated defects, rolled-back tasks, stale decisions, and architectural hotspots with in-memory auto-sync (never writes persistent graph state; advisory)
+
+Model Reasoning Defaults & Budgets (understand/discover/impact):
+  Operator default: fresh Collaborative/Autonomous 'crossverify init' enables defaults.adaptive_project_reasoning: true
+  with a $0.25 per-request budget (defaults.project_reasoning_budget_usd); legacy configs omitting it and read-only mode
+  remain $0 static-first.
+  Zero-call opt-outs: --disable-model, --use-model=false, or --adaptive=false / --adaptive-reasoning=false (note:
+  explicit --adaptive=false / --adaptive-reasoning=false takes precedence over --use-model=true and returns static_only
+  with disabled_by_caller).
+  Budgets: defaults.project_reasoning_budget_usd caps each request while --budget (cost_budget_usd) sets the caller's
+  durable workspace ceiling; when both are configured, both ceilings apply atomically.
 
 Flags:
   -w, --workspace <path>                  Target workspace root path (defaults to current working directory)
@@ -105,13 +115,13 @@ Flags:
       --task-type <type>                  Engineering task type adapting discovery/impact/reasoning depth (BUG_FIX|FEATURE_IMPLEMENTATION|FEATURE_EXTENSION|ARCHITECTURE_REVIEW|PRODUCT_IMPROVEMENT|...)
       --objective <text>                  Short engineering objective used to classify task complexity and focus reasoning
       --reasoning-depth <fast|standard|deep>  Reasoning depth override (when unset, adapts from --task-type/--objective)
-      --use-model[=true|false]            Enable or explicitly disable optional tool-free model enrichment (understand/discover/impact only; rejected on static sync/invalidate/query/improve)
-      --disable-model                     Hard opt-out forcing deterministic $0 static-only execution
-      --adaptive[=true|false]             Enable or disable task-aware adaptive model reasoning with graceful static degradation (understand/discover/impact only)
+      --use-model[=true|false]            Enable or explicitly disable optional tool-free model synthesis (understand/discover/impact only; explicit --use-model=false forces $0 static_only/disabled_by_caller; --adaptive=false / --adaptive-reasoning=false takes precedence over --use-model=true; rejected when true on static sync/invalidate/query/improve)
+      --disable-model                     Hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller; cannot combine with --use-model=true)
+      --adaptive[=true|false]             Override task-aware adaptive model reasoning (alias --adaptive-reasoning; understand/discover/impact only; unset inherits operator defaults.adaptive_project_reasoning, true with $0.25 defaults.project_reasoning_budget_usd on fresh Collaborative/Autonomous init or $0 static-first on legacy/read-only configs; explicit false takes precedence over --use-model=true and returns static_only with disabled_by_caller)
       --max-model-calls <int>             Optional request-wide ceiling on outbound provider send attempts (0 uses depth default, max 16; understand/discover/impact only)
-      --models <alias>                    Explicit reviewer model alias/ID for --use-model (repeatable or comma-separated)
-      --budget <usd>                      Optional non-negative USD cost budget cap for --use-model
-      --detail <full|compact>             Response detail level (default full)
+      --models <alias>                    Explicit reviewer model alias/ID for model reasoning (repeatable or comma-separated)
+      --budget <usd>                      Optional non-negative caller durable workspace USD cost ceiling (cost_budget_usd; distinct from operator per-request defaults.project_reasoning_budget_usd; both apply atomically when configured)
+      --detail <full|compact>             Response detail level: full (default, untruncated) or compact (caps business_workflows display/lists; re-run with full for complete output)
       --json                              Output raw indented JSON of ProjectResponse
   -h, --help                              Show this help message
 `)
@@ -184,15 +194,16 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	objectiveFlag := fs.String("objective", "", "Short engineering objective for adaptive workflow classification")
 	reasoningDepthFlag := fs.String("reasoning-depth", "", "Reasoning depth override (fast|standard|deep)")
 	var useModelFlag optionalBoolFlag
-	fs.Var(&useModelFlag, "use-model", "Enable or explicitly disable tool-free model enrichment (true|false)")
-	disableModel := fs.Bool("disable-model", false, "Hard opt-out forcing deterministic $0 static-only execution")
+	fs.Var(&useModelFlag, "use-model", "Enable or explicitly disable tool-free model synthesis (true|false; --adaptive=false/--adaptive-reasoning=false takes precedence)")
+	disableModel := fs.Bool("disable-model", false, "Hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller)")
 	var adaptiveFlag optionalBoolFlag
-	fs.Var(&adaptiveFlag, "adaptive", "Enable or disable task-aware adaptive model reasoning (true|false)")
+	fs.Var(&adaptiveFlag, "adaptive", "Override task-aware adaptive model reasoning (true|false; alias: --adaptive-reasoning; explicit false beats --use-model=true)")
+	fs.Var(&adaptiveFlag, "adaptive-reasoning", "Alias for --adaptive (override task-aware adaptive model reasoning: true|false; explicit false beats --use-model=true)")
 	maxModelCalls := fs.Int("max-model-calls", 0, "Optional request-wide cap on outbound provider send attempts")
 	var modelsFlag multiStringFlag
-	fs.Var(&modelsFlag, "models", "Explicit model aliases/IDs for --use-model (repeatable or comma-separated)")
-	budget := fs.Float64("budget", 0, "Optional USD cost budget cap")
-	detail := fs.String("detail", "", "Detail mode (full|compact)")
+	fs.Var(&modelsFlag, "models", "Explicit model aliases/IDs for model reasoning (repeatable or comma-separated)")
+	budget := fs.Float64("budget", 0, "Optional caller durable workspace USD cost ceiling (cost_budget_usd; applies atomically with operator per-request defaults.project_reasoning_budget_usd)")
+	detail := fs.String("detail", "", "Detail mode (full|compact; full is untruncated)")
 	asJSON := fs.Bool("json", false, "Output JSON")
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -298,7 +309,8 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		cfgPath = config.DefaultConfigPath()
 	}
 	staticOnly := transport.IsStaticOnlyProjectAction(req.Action)
-	requireModelConfig := req.UseModel && !staticOnly
+	explicitAdaptiveOptOut := req.AdaptiveReasoning != nil && !*req.AdaptiveReasoning
+	requireModelConfig := req.UseModel && !staticOnly && !req.DisableModel && !explicitAdaptiveOptOut
 	cfg, warnings, err := loadProjectConfig(cfgPath, cfgVisited, requireModelConfig)
 	if err != nil {
 		writeRedactedErrf(stderr, "project config error: %v\n", err)
@@ -313,7 +325,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	svc := buildServiceWithStore(cfg, store)
 
 	var onProgress engine.ProgressCallback
-	wantProgress := !*asJSON && !staticOnly && (req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning))
+	wantProgress := !*asJSON && !staticOnly
 	if wantProgress {
 		var stopProgress func()
 		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)

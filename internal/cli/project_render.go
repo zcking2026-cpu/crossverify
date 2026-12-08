@@ -589,6 +589,31 @@ func printProjectModuleSummary(w io.Writer, modules []types.ModuleSummary, compa
 	}
 }
 
+func formatBusinessStateTransition(tr types.BusinessStateTransition, includeEvidence bool) string {
+	entity := fallbackDash(singleLineRedacted(tr.Entity))
+	from := fallbackDash(singleLineRedacted(tr.FromState))
+	to := fallbackDash(singleLineRedacted(tr.ToState))
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s: %s -> %s", entity, from, to)
+	if trig := singleLineRedacted(tr.TriggerSymbol); trig != "" {
+		sb.WriteString(" via ")
+		sb.WriteString(trig)
+	}
+	if guard := singleLineRedacted(tr.GuardSummary); guard != "" {
+		sb.WriteString(" [guard=")
+		sb.WriteString(guard)
+		sb.WriteString("]")
+	}
+	if includeEvidence {
+		if ev := singleLineRedacted(tr.EvidenceRef); ev != "" {
+			sb.WriteString(" (")
+			sb.WriteString(ev)
+			sb.WriteString(")")
+		}
+	}
+	return sb.String()
+}
+
 func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, compact bool) {
 	if bw == nil {
 		return
@@ -600,47 +625,119 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 	writeRedactedf(w, "\nBusiness Workflows: entities=%d | transitions=%d | workflows=%d | gaps=%d | scanned_files=%d%s\n",
 		len(bw.Entities), len(bw.StateTransitions), len(bw.Workflows), len(bw.Gaps), bw.ScannedFileCount, covNote)
 
-	maxEntities, maxWorkflows, maxSteps, maxGaps := 10, 8, 8, 10
-	if compact {
-		maxEntities, maxWorkflows, maxSteps, maxGaps = 5, 4, 6, 5
-	}
+	const (
+		compactMaxEntities    = 5
+		compactMaxTransitions = 5
+		compactMaxWorkflows   = 4
+		compactMaxSteps       = 6
+		compactMaxGaps        = 5
+	)
 
 	if len(bw.Entities) > 0 {
-		limit := min(len(bw.Entities), maxEntities)
-		parts := make([]string, 0, limit)
-		for _, ent := range bw.Entities[:limit] {
-			name := fallbackDash(singleLineRedacted(ent.Name))
-			if states := redactSingleLineList(ent.States); len(states) > 0 {
-				name += " [" + strings.Join(states, "->") + "]"
+		if compact {
+			limit := min(len(bw.Entities), compactMaxEntities)
+			parts := make([]string, 0, limit)
+			for _, ent := range bw.Entities[:limit] {
+				name := fallbackDash(singleLineRedacted(ent.Name))
+				if states := redactSingleLineList(ent.States); len(states) > 0 {
+					name += " [" + strings.Join(states, "->") + "]"
+				}
+				parts = append(parts, name)
 			}
-			parts = append(parts, name)
+			suffix := ""
+			if len(bw.Entities) > limit {
+				suffix = fmt.Sprintf(" (+%d more)", len(bw.Entities)-limit)
+			}
+			writeRedactedf(w, "  Entities: %s%s\n", strings.Join(parts, ", "), suffix)
+		} else {
+			writeRedactedf(w, "  Entities (%d):\n", len(bw.Entities))
+			for _, ent := range bw.Entities {
+				name := fallbackDash(singleLineRedacted(ent.Name))
+				tier := fallbackDash(singleLineRedacted(string(ent.EpistemicTier)))
+				loc := singleLineRedacted(ent.Path)
+				if mod := singleLineRedacted(ent.Module); mod != "" {
+					if loc != "" && loc != mod {
+						loc = mod + " @ " + loc
+					} else if loc == "" {
+						loc = mod
+					}
+				}
+				locPart := ""
+				if loc != "" {
+					locPart = " (" + loc + ")"
+				}
+				statesPart := ""
+				if states := redactSingleLineList(ent.States); len(states) > 0 {
+					statesPart = " [" + strings.Join(states, "->") + "]"
+				}
+				writeRedactedf(w, "    - %s [%s]%s%s\n", name, tier, locPart, statesPart)
+				if fields := redactSingleLineList(ent.Fields); len(fields) > 0 {
+					writeRedactedf(w, "        fields: %s\n", strings.Join(fields, ", "))
+				}
+				if statusFields := redactSingleLineList(ent.StatusFields); len(statusFields) > 0 {
+					writeRedactedf(w, "        status_fields: %s\n", strings.Join(statusFields, ", "))
+				}
+				if ops := redactSingleLineList(ent.LifecycleOps); len(ops) > 0 {
+					writeRedactedf(w, "        lifecycle_ops: %s\n", strings.Join(ops, ", "))
+				}
+				if evs := redactSingleLineList(ent.EvidenceRefs); len(evs) > 0 {
+					writeRedactedf(w, "        evidence: %s\n", strings.Join(evs, ", "))
+				}
+			}
 		}
-		suffix := ""
-		if len(bw.Entities) > limit {
-			suffix = fmt.Sprintf(" (+%d more)", len(bw.Entities)-limit)
+	}
+
+	if len(bw.StateTransitions) > 0 {
+		limit := len(bw.StateTransitions)
+		if compact {
+			limit = min(limit, compactMaxTransitions)
 		}
-		writeRedactedf(w, "  Entities: %s%s\n", strings.Join(parts, ", "), suffix)
+		writeRedactedf(w, "  State Transitions (%d/%d):\n", limit, len(bw.StateTransitions))
+		for _, tr := range bw.StateTransitions[:limit] {
+			writeRedactedf(w, "    - %s\n", formatBusinessStateTransition(tr, !compact))
+		}
 	}
 
 	if len(bw.Workflows) > 0 {
-		limit := min(len(bw.Workflows), maxWorkflows)
+		limit := len(bw.Workflows)
+		if compact {
+			limit = min(limit, compactMaxWorkflows)
+		}
 		writeRedactedf(w, "  Top Workflows (%d/%d):\n", limit, len(bw.Workflows))
 		for _, wf := range bw.Workflows[:limit] {
+			staleTag := ""
+			if wf.Stale {
+				staleTag = " [stale]"
+			}
 			entry := ""
 			if e := singleLineRedacted(wf.Entrypoint); e != "" {
 				entry = " entry=" + e
 			}
-			writeRedactedf(w, "    - %s [%s]%s\n",
+			writeRedactedf(w, "    - %s [%s]%s%s\n",
 				fallbackDash(singleLineRedacted(wf.Name)),
 				fallbackDash(singleLineRedacted(string(wf.EpistemicTier))),
+				staleTag,
 				entry)
+			if !compact {
+				if ents := redactSingleLineList(wf.Entities); len(ents) > 0 {
+					writeRedactedf(w, "        entities: %s\n", strings.Join(ents, ", "))
+				}
+			}
 			if len(wf.Steps) > 0 {
-				stepLimit := min(len(wf.Steps), maxSteps)
+				stepLimit := len(wf.Steps)
+				if compact {
+					stepLimit = min(stepLimit, compactMaxSteps)
+				}
 				steps := make([]string, 0, stepLimit)
 				for _, st := range wf.Steps[:stepLimit] {
 					sym := fallbackDash(singleLineRedacted(st.Symbol))
 					if kind := singleLineRedacted(st.Kind); kind != "" {
 						sym += "(" + kind + ")"
+					}
+					if !compact {
+						if ev := singleLineRedacted(st.EvidenceRef); ev != "" {
+							sym += " [" + ev + "]"
+						}
 					}
 					steps = append(steps, sym)
 				}
@@ -650,11 +747,32 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 				}
 				writeRedactedf(w, "        steps: %s%s\n", strings.Join(steps, " -> "), stepSuffix)
 			}
+			if !compact {
+				if cmp := redactSingleLineList(wf.CrossModulePath); len(cmp) > 0 {
+					writeRedactedf(w, "        cross_module_path: %s\n", strings.Join(cmp, " -> "))
+				}
+				if len(wf.StateTransitions) > 0 {
+					localTrans := make([]string, 0, len(wf.StateTransitions))
+					for _, tr := range wf.StateTransitions {
+						localTrans = append(localTrans, formatBusinessStateTransition(tr, true))
+					}
+					writeRedactedf(w, "        transitions: %s\n", strings.Join(localTrans, "; "))
+				}
+				if ecp := redactSingleLineList(wf.ErrorAndCompensationPaths); len(ecp) > 0 {
+					writeRedactedf(w, "        error_and_compensation_paths: %s\n", strings.Join(ecp, ", "))
+				}
+				if tests := redactSingleLineList(wf.RelevantTests); len(tests) > 0 {
+					writeRedactedf(w, "        relevant_tests: %s\n", strings.Join(tests, ", "))
+				}
+			}
 		}
 	}
 
 	if len(bw.Gaps) > 0 {
-		limit := min(len(bw.Gaps), maxGaps)
+		limit := len(bw.Gaps)
+		if compact {
+			limit = min(limit, compactMaxGaps)
+		}
 		writeRedactedf(w, "  Workflow Gaps (%d/%d):\n", limit, len(bw.Gaps))
 		for _, g := range bw.Gaps[:limit] {
 			writeRedactedf(w, "    - %s [%s|%s|%s] %s\n",
@@ -663,6 +781,11 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 				fallbackDash(singleLineRedacted(string(g.Kind))),
 				fallbackDash(singleLineRedacted(string(g.EpistemicTier))),
 				fallbackDash(singleLineRedacted(g.Title)))
+			if !compact {
+				if evs := redactSingleLineList(g.EvidenceRefs); len(evs) > 0 {
+					writeRedactedf(w, "        evidence: %s\n", strings.Join(evs, ", "))
+				}
+			}
 			if fix := singleLineRedacted(g.RecommendedFix); fix != "" {
 				writeRedactedf(w, "        fix: %s\n", fix)
 			}

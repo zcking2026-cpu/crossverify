@@ -471,10 +471,10 @@ func (s *Sandbox) verifyCanonicalSegmentsNoSymlink(resolved string) error {
 	return nil
 }
 
-// openSafeRegularFile resolves relPath inside s.root, rejects sensitive paths, symlinks,
-// directories, non-regular files, and oversized files, opens the file once, and verifies
-// descriptor identity (os.SameFile) and post-open symlink-free containment to prevent TOCTOU swaps.
-func (s *Sandbox) openSafeRegularFile(relPath string) (f *os.File, relSlash string, info os.FileInfo, err error) {
+// openSafeRegularFileCore resolves relPath inside s.root, rejects sensitive paths, symlinks,
+// directories, and non-regular files, opens the file once, and verifies descriptor identity
+// (os.SameFile) and post-open symlink-free containment to prevent TOCTOU swaps.
+func (s *Sandbox) openSafeRegularFileCore(relPath string) (f *os.File, relSlash string, info os.FileInfo, err error) {
 	if s == nil {
 		return nil, "", nil, errors.New("sandbox is nil")
 	}
@@ -501,9 +501,6 @@ func (s *Sandbox) openSafeRegularFile(relPath string) (f *os.File, relSlash stri
 	if !lstatInfo.Mode().IsRegular() {
 		return nil, "", nil, fmt.Errorf("access denied: %q is not a regular file", relSlash)
 	}
-	if lstatInfo.Size() > MaxReadFileBytes {
-		return nil, "", nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
-	}
 	if err := s.verifyCanonicalSegmentsNoSymlink(resolved); err != nil {
 		return nil, "", nil, err
 	}
@@ -520,10 +517,6 @@ func (s *Sandbox) openSafeRegularFile(relPath string) (f *os.File, relSlash stri
 	if fdInfo.IsDir() || !fdInfo.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, "", nil, fmt.Errorf("access denied: %q is not a regular file", relSlash)
-	}
-	if fdInfo.Size() > MaxReadFileBytes {
-		_ = f.Close()
-		return nil, "", nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 	}
 	if !os.SameFile(lstatInfo, fdInfo) {
 		_ = f.Close()
@@ -543,6 +536,19 @@ func (s *Sandbox) openSafeRegularFile(relPath string) (f *os.File, relSlash stri
 		return nil, "", nil, fmt.Errorf("access denied: %q changed concurrently during open", relSlash)
 	}
 	return f, relSlash, fdInfo, nil
+}
+
+// openSafeRegularFile opens a verified non-sensitive regular file and enforces MaxReadFileBytes.
+func (s *Sandbox) openSafeRegularFile(relPath string) (f *os.File, relSlash string, info os.FileInfo, err error) {
+	f, relSlash, info, err = s.openSafeRegularFileCore(relPath)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if info.Size() > MaxReadFileBytes {
+		_ = f.Close()
+		return nil, "", nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+	}
+	return f, relSlash, info, nil
 }
 
 func (s *Sandbox) HashWorkspaceFile(relPath string) (string, error) {
@@ -579,6 +585,48 @@ func (s *Sandbox) ReadWorkspaceBytes(relPath string) (data []byte, sha256Hex str
 		return nil, "", "", nil, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
 	}
 	return data, types.SHA256Hex(data), relSlash, info, nil
+}
+
+// ReadWorkspaceBytesLimited opens a verified non-sensitive regular workspace file once via
+// openSafeRegularFileCore, checks info.Size() > maxBytes on the opened handle before reading,
+// and bounds reads via io.LimitReader(f, limit+1) so concurrently growing files cannot exceed
+// maxBytes (or MaxReadFileBytes) in memory. When the file exceeds maxBytes (<= MaxReadFileBytes),
+// it returns tooLarge=true with err=nil.
+func (s *Sandbox) ReadWorkspaceBytesLimited(relPath string, maxBytes int64) (data []byte, sha256Hex string, relSlash string, tooLarge bool, err error) {
+	if maxBytes < 0 {
+		return nil, "", "", false, fmt.Errorf("maxBytes (%d) must be non-negative", maxBytes)
+	}
+	f, relSlash, info, err := s.openSafeRegularFileCore(relPath)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	defer f.Close()
+
+	if maxBytes > MaxReadFileBytes {
+		if info.Size() > MaxReadFileBytes {
+			return nil, "", "", false, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+		}
+		data, err = io.ReadAll(io.LimitReader(f, MaxReadFileBytes+1))
+		if err != nil {
+			return nil, "", "", false, err
+		}
+		if int64(len(data)) > MaxReadFileBytes {
+			return nil, "", "", false, fmt.Errorf("file %q exceeds maximum readable size (%d bytes)", relSlash, MaxReadFileBytes)
+		}
+		return data, types.SHA256Hex(data), relSlash, false, nil
+	}
+
+	if info.Size() > maxBytes {
+		return nil, "", relSlash, true, nil
+	}
+	data, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", relSlash, true, nil
+	}
+	return data, types.SHA256Hex(data), relSlash, false, nil
 }
 
 var (

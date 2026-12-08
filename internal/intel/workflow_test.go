@@ -510,16 +510,16 @@ func TestResolveProjectReasoningPolicyTruthTableAndSlotBudgets(t *testing.T) {
 			wantSkip: "disabled_by_caller",
 		},
 		{
-			name: "use_model_true_with_adaptive_false_runs_explicit_fail_closed",
+			name: "use_model_true_with_adaptive_false_returns_static_only",
 			in: ProjectReasoningPolicyInput{
 				UseModel:          true,
 				AdaptiveReasoning: boolPtr(false),
 				HasTaskContext:    true,
 				Plan:              bugPlan,
 			},
-			wantUse:     true,
-			wantMode:    "explicit_model",
-			wantDegrade: false,
+			wantUse:  false,
+			wantMode: "static_only",
+			wantSkip: "disabled_by_caller",
 		},
 		{
 			name: "adaptive_false_with_omitted_use_model_stays_static",

@@ -9,43 +9,54 @@ import (
 	"crossverify/internal/types"
 )
 
+func (st *wfWorkspaceState) resolveCalleeKey(caller *wfFuncFact, raw string) (string, bool) {
+	leaf := raw
+	if dot := strings.LastIndexByte(raw, '.'); dot >= 0 {
+		leaf = raw[dot+1:]
+	}
+	// Try exact module match first, then unique name match.
+	cands := st.funcsByModuleName[caller.Module+"::"+leaf]
+	if len(cands) == 0 {
+		cands = st.funcsByName[leaf]
+	}
+	if len(cands) == 1 && cands[0].Key != caller.Key {
+		return cands[0].Key, true
+	}
+	if len(cands) > 1 {
+		for _, c := range cands {
+			if c.Path == caller.Path && c.Key != caller.Key {
+				return c.Key, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (st *wfWorkspaceState) resolveLocalCallees() {
 	for _, ff := range st.funcsByKey {
-		if len(ff.LocalCallees) == 0 {
-			continue
-		}
-		resolved := make([]string, 0, len(ff.LocalCallees))
-		for _, raw := range ff.LocalCallees {
-			leaf := raw
-			if dot := strings.LastIndexByte(raw, '.'); dot >= 0 {
-				leaf = raw[dot+1:]
-			}
-			// Try exact module match first, then unique name match.
-			cands := st.funcsByModuleName[ff.Module+"::"+leaf]
-			if len(cands) == 0 {
-				cands = st.funcsByName[leaf]
-			}
-			if len(cands) == 1 && cands[0].Key != ff.Key {
-				resolved = append(resolved, cands[0].Key)
-			} else if len(cands) > 1 {
-				// Pick deterministic candidate in same language if unique in file/module.
-				picked := ""
-				for _, c := range cands {
-					if c.Path == ff.Path && c.Key != ff.Key {
-						picked = c.Key
-						break
-					}
-				}
-				if picked != "" {
-					resolved = append(resolved, picked)
+		if len(ff.LocalCallees) > 0 {
+			resolved := make([]string, 0, len(ff.LocalCallees))
+			for _, raw := range ff.LocalCallees {
+				if key, ok := st.resolveCalleeKey(ff, raw); ok {
+					resolved = append(resolved, key)
 				} else {
 					ff.HasUnresolvedCall = true
 				}
-			} else {
-				ff.HasUnresolvedCall = true
 			}
+			ff.LocalCallees = resolved
 		}
-		ff.LocalCallees = resolved
+		if len(ff.LocalCalleeSites) > 0 {
+			resolvedSites := make([]wfCalleeSite, 0, len(ff.LocalCalleeSites))
+			for _, cs := range ff.LocalCalleeSites {
+				if key, ok := st.resolveCalleeKey(ff, cs.RawName); ok {
+					cs.ResolvedKey = key
+					resolvedSites = append(resolvedSites, cs)
+				} else {
+					ff.HasUnresolvedCall = true
+				}
+			}
+			ff.LocalCalleeSites = resolvedSites
+		}
 	}
 }
 
@@ -215,6 +226,156 @@ func (st *wfWorkspaceState) buildBusinessStateTransitions(focusPaths []string) [
 	return out
 }
 
+func normalizeGraphSymbolLeaf(sym string) (recv string, leaf string) {
+	s := strings.TrimSpace(sym)
+	if s == "" {
+		return "", ""
+	}
+	if dot := strings.LastIndexByte(s, '.'); dot >= 0 {
+		leaf = strings.TrimSpace(s[dot+1:])
+		recvPart := strings.TrimSpace(s[:dot])
+		recvPart = strings.TrimPrefix(recvPart, "(")
+		recvPart = strings.TrimSuffix(recvPart, ")")
+		recvPart = strings.TrimPrefix(recvPart, "*")
+		recv = strings.TrimSpace(recvPart)
+		return recv, leaf
+	}
+	return "", s
+}
+
+func (st *wfWorkspaceState) matchFuncByPathAndSymbol(normPath, module, symName string, line int, wantRecv string) *wfFuncFact {
+	recv, leaf := normalizeGraphSymbolLeaf(symName)
+	if wantRecv == "" {
+		wantRecv = recv
+	}
+	if leaf == "" {
+		return nil
+	}
+	if normPath != "" {
+		var pathMatches []*wfFuncFact
+		for _, cand := range st.funcsByName[leaf] {
+			if cand.Path != normPath {
+				continue
+			}
+			if wantRecv != "" && cand.Receiver != "" && !strings.EqualFold(cand.Receiver, wantRecv) {
+				continue
+			}
+			if line > 0 && cand.Line == line {
+				return cand
+			}
+			pathMatches = append(pathMatches, cand)
+		}
+		if len(pathMatches) == 1 {
+			return pathMatches[0]
+		}
+		if len(pathMatches) == 0 {
+			var fallback []*wfFuncFact
+			for _, cand := range st.funcsByName[leaf] {
+				if cand.Path == normPath {
+					if line > 0 && cand.Line == line {
+						return cand
+					}
+					fallback = append(fallback, cand)
+				}
+			}
+			if len(fallback) == 1 {
+				return fallback[0]
+			}
+		}
+	}
+	if module != "" {
+		var modMatches []*wfFuncFact
+		for _, cand := range st.funcsByModuleName[module+"::"+leaf] {
+			if wantRecv != "" && cand.Receiver != "" && !strings.EqualFold(cand.Receiver, wantRecv) {
+				continue
+			}
+			modMatches = append(modMatches, cand)
+		}
+		if len(modMatches) == 1 {
+			return modMatches[0]
+		}
+	}
+	return nil
+}
+
+func (st *wfWorkspaceState) resolveGraphNodeToFuncFact(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph, nodeID string) *wfFuncFact {
+	if nodeID == "" {
+		return nil
+	}
+	if ff, ok := st.funcsByKey[nodeID]; ok {
+		return ff
+	}
+	if g != nil {
+		if n, ok := g.Nodes[nodeID]; ok {
+			if !isSafeGraphNode(sb, n) || n.Kind != types.NodeFunction {
+				return nil
+			}
+			return st.matchFuncByPathAndSymbol(
+				normalizeSlashPath(n.Path),
+				n.Module,
+				n.Name,
+				n.Line,
+				strings.TrimPrefix(strings.TrimSpace(n.Metadata["receiver"]), "*"),
+			)
+		}
+	}
+	if strings.HasPrefix(nodeID, "func:") {
+		rest := strings.TrimPrefix(nodeID, "func:")
+		if colon := strings.IndexByte(rest, ':'); colon > 0 {
+			relPath := normalizeSlashPath(rest[:colon])
+			sym := rest[colon+1:]
+			if relPath != "" && (sb == nil || !sb.IsSensitivePath(relPath)) {
+				return st.matchFuncByPathAndSymbol(relPath, moduleDirForPath(relPath), sym, 0, "")
+			}
+		}
+	}
+	return nil
+}
+
+func isWorkflowGraphEdgeKind(kind types.GraphEdgeKind) bool {
+	switch kind {
+	case types.EdgeCalls,
+		types.EdgeAffects,
+		types.EdgeDependsOn,
+		types.GraphEdgeKind("service_calls"),
+		types.GraphEdgeKind("uses"):
+		return true
+	default:
+		return false
+	}
+}
+
+func isWorkflowServiceEdge(e types.KnowledgeEdge, g *types.ProjectKnowledgeGraph) bool {
+	if e.Kind == types.GraphEdgeKind("service_calls") {
+		return true
+	}
+	if e.Metadata != nil && e.Metadata["cross_language_service"] == "true" {
+		return true
+	}
+	if e.Kind == types.EdgeDependsOn {
+		if e.Metadata != nil && e.Metadata["protocol"] != "" {
+			return true
+		}
+		if g != nil {
+			if target, ok := g.Nodes[e.ToID]; ok && target.Kind == types.NodeAPI {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isWorkflowNonASTEdge(e types.KnowledgeEdge) bool {
+	if e.Metadata == nil {
+		return false
+	}
+	ext := strings.TrimSpace(e.Metadata["extractor"])
+	if ext != "" && !IsAuthoritativeCodeExtractor(ext) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(e.Metadata["authoritative"]), "false")
+}
+
 func (st *wfWorkspaceState) buildBusinessWorkflows(
 	sb *sandbox.Sandbox,
 	g *types.ProjectKnowledgeGraph,
@@ -237,6 +398,28 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 		}
 	}
 
+	// Map each inspected *wfFuncFact back to safe NodeFunction IDs in g.Nodes
+	// so edges keyed on slightly different method receiver forms still connect.
+	graphIDsByFuncKey := map[string][]string{}
+	graphIDSet := map[string]map[string]bool{}
+	for _, n := range g.Nodes {
+		if n.Kind != types.NodeFunction || !isSafeGraphNode(sb, n) {
+			continue
+		}
+		if ff := st.resolveGraphNodeToFuncFact(sb, g, n.ID); ff != nil {
+			if graphIDSet[ff.Key] == nil {
+				graphIDSet[ff.Key] = map[string]bool{}
+			}
+			if !graphIDSet[ff.Key][n.ID] {
+				graphIDSet[ff.Key][n.ID] = true
+				graphIDsByFuncKey[ff.Key] = append(graphIDsByFuncKey[ff.Key], n.ID)
+			}
+		}
+	}
+	for k := range graphIDsByFuncKey {
+		sort.Strings(graphIDsByFuncKey[k])
+	}
+
 	// Build candidate workflow entrypoints.
 	var roots []*wfFuncFact
 	seenRoots := map[string]bool{}
@@ -245,7 +428,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			continue
 		}
 		if apiNode, isAPI := apiByHandler[e.FromID]; isAPI {
-			if ff, ok := st.funcsByKey[e.ToID]; ok && !seenRoots[ff.Key] {
+			if ff := st.resolveGraphNodeToFuncFact(sb, g, e.ToID); ff != nil && !seenRoots[ff.Key] {
 				if ff.RoutePath == "" {
 					ff.RoutePath = apiNode.Name
 				}
@@ -266,15 +449,31 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i].Key < roots[j].Key })
 
-	// Build graph adjacency for EdgeCalls / EdgeAffects / EdgeDependsOn up to 3 hops.
+	// Build graph adjacency for EdgeCalls / EdgeAffects / EdgeDependsOn / EdgeServiceCalls / EdgeUses up to 3 hops.
 	graphOut := map[string][]types.KnowledgeEdge{}
 	for _, e := range g.Edges {
-		if !isSafeGraphEdge(sb, e) {
+		if !isSafeGraphEdge(sb, e) || !isWorkflowGraphEdgeKind(e.Kind) {
 			continue
 		}
-		if e.Kind == types.EdgeCalls || e.Kind == types.EdgeAffects || e.Kind == types.EdgeDependsOn {
-			graphOut[e.FromID] = append(graphOut[e.FromID], e)
+		if fromNode, ok := g.Nodes[e.FromID]; ok && !isSafeGraphNode(sb, fromNode) {
+			continue
 		}
+		if toNode, ok := g.Nodes[e.ToID]; ok && !isSafeGraphNode(sb, toNode) {
+			continue
+		}
+		graphOut[e.FromID] = append(graphOut[e.FromID], e)
+	}
+	for fromID := range graphOut {
+		edges := graphOut[fromID]
+		sort.Slice(edges, func(i, j int) bool {
+			if edges[i].ToID != edges[j].ToID {
+				return edges[i].ToID < edges[j].ToID
+			}
+			if edges[i].Kind != edges[j].Kind {
+				return edges[i].Kind < edges[j].Kind
+			}
+			return edges[i].ID < edges[j].ID
+		})
 	}
 
 	var out []types.BusinessWorkflow
@@ -282,32 +481,155 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 		if !isFocusMatchingPath(root.Path, focusPaths) {
 			continue
 		}
-		closure, _ := st.closureFacts(root)
-		// Also follow up to 3 hops in g.Edges from root.Key.
-		type hopNode struct {
-			id  string
-			hop int
+
+		// Unified bounded (maxWorkflowTraversalHops), deduplicated closure combining
+		// local AST/lexical calls AND safe graph-resolved edges.
+		type wfClosureProv struct {
+			viaService bool
+			viaNonAST  bool
 		}
-		visitedIDs := map[string]bool{root.Key: true}
-		q := []hopNode{{id: root.Key, hop: 0}}
+		type wfReachNode struct {
+			ff         *wfFuncFact
+			graphID    string
+			hop        int
+			viaService bool
+			viaNonAST  bool
+		}
+
+		closure := []*wfFuncFact{root}
+		funcProv := map[string]wfClosureProv{
+			root.Key: {viaService: false, viaNonAST: !root.FromGoAST},
+		}
+		seenFuncKeys := map[string]bool{root.Key: true}
+		seenGraphIDs := map[string]bool{root.Key: true}
+		q := []wfReachNode{{
+			ff:        root,
+			graphID:   root.Key,
+			hop:       0,
+			viaNonAST: !root.FromGoAST,
+		}}
+		for _, altID := range graphIDsByFuncKey[root.Key] {
+			if !seenGraphIDs[altID] {
+				seenGraphIDs[altID] = true
+				q = append(q, wfReachNode{
+					ff:        root,
+					graphID:   altID,
+					hop:       0,
+					viaNonAST: !root.FromGoAST,
+				})
+			}
+		}
+
 		usedHeuristicEdge := !root.FromGoAST
+		usedServiceEdge := false
+		usedNonASTEdge := !root.FromGoAST
 		crossLang := false
+
+		addFuncToClosure := func(nextFF *wfFuncFact, nextHop int, nextService, nextNonAST bool) {
+			if nextNonAST || !nextFF.FromGoAST {
+				nextNonAST = true
+				usedNonASTEdge = true
+			}
+			if nextService {
+				usedServiceEdge = true
+			}
+			if prev, exists := funcProv[nextFF.Key]; exists {
+				prev.viaService = prev.viaService || nextService
+				prev.viaNonAST = prev.viaNonAST || nextNonAST
+				funcProv[nextFF.Key] = prev
+			}
+			if seenFuncKeys[nextFF.Key] {
+				return
+			}
+			seenFuncKeys[nextFF.Key] = true
+			funcProv[nextFF.Key] = wfClosureProv{viaService: nextService, viaNonAST: nextNonAST}
+			closure = append(closure, nextFF)
+			q = append(q, wfReachNode{
+				ff:         nextFF,
+				graphID:    nextFF.Key,
+				hop:        nextHop,
+				viaService: nextService,
+				viaNonAST:  nextNonAST,
+			})
+			for _, altID := range graphIDsByFuncKey[nextFF.Key] {
+				if !seenGraphIDs[altID] {
+					seenGraphIDs[altID] = true
+					q = append(q, wfReachNode{
+						ff:         nextFF,
+						graphID:    altID,
+						hop:        nextHop,
+						viaService: nextService,
+						viaNonAST:  nextNonAST,
+					})
+				}
+			}
+		}
+
 		for len(q) > 0 {
 			cur := q[0]
 			q = q[1:]
 			if cur.hop >= maxWorkflowTraversalHops {
 				continue
 			}
-			for _, e := range graphOut[cur.id] {
+
+			if cur.ff != nil {
+				for _, ck := range cur.ff.LocalCallees {
+					if nextFF, ok := st.funcsByKey[ck]; ok {
+						addFuncToClosure(nextFF, cur.hop+1, cur.viaService, cur.viaNonAST || !nextFF.FromGoAST)
+					}
+				}
+			}
+
+			for _, e := range graphOut[cur.graphID] {
+				edgeIsService := isWorkflowServiceEdge(e, g)
+				edgeIsNonAST := isWorkflowNonASTEdge(e)
 				if !IsAuthoritativeSemanticEdge(e) {
 					usedHeuristicEdge = true
 				}
-				if e.Metadata["cross_language_service"] == "true" {
+				if edgeIsService {
+					usedServiceEdge = true
+				}
+				if edgeIsNonAST {
+					usedNonASTEdge = true
+				}
+				if e.Metadata["cross_language"] == "true" || e.Metadata["cross_language_service"] == "true" {
 					crossLang = true
 				}
-				if !visitedIDs[e.ToID] {
-					visitedIDs[e.ToID] = true
-					q = append(q, hopNode{id: e.ToID, hop: cur.hop + 1})
+
+				nextService := cur.viaService || edgeIsService
+				nextNonAST := cur.viaNonAST || edgeIsNonAST
+
+				if targetFF := st.resolveGraphNodeToFuncFact(sb, g, e.ToID); targetFF != nil {
+					addFuncToClosure(targetFF, cur.hop+1, nextService, nextNonAST)
+					if !seenGraphIDs[e.ToID] {
+						seenGraphIDs[e.ToID] = true
+						q = append(q, wfReachNode{
+							ff:         targetFF,
+							graphID:    e.ToID,
+							hop:        cur.hop + 1,
+							viaService: nextService,
+							viaNonAST:  nextNonAST,
+						})
+					}
+					continue
+				}
+
+				if apiNode, okAPI := g.Nodes[e.ToID]; okAPI && apiNode.Kind == types.NodeAPI && isSafeGraphNode(sb, apiNode) {
+					if !seenGraphIDs[apiNode.ID] {
+						seenGraphIDs[apiNode.ID] = true
+						q = append(q, wfReachNode{
+							ff:         nil,
+							graphID:    apiNode.ID,
+							hop:        cur.hop + 1,
+							viaService: nextService,
+							viaNonAST:  nextNonAST,
+						})
+					}
+					if hSym := strings.TrimSpace(apiNode.Metadata["handler_symbol"]); hSym != "" && cur.hop+2 <= maxWorkflowTraversalHops {
+						if hFF := st.matchFuncByPathAndSymbol(normalizeSlashPath(apiNode.Path), apiNode.Module, hSym, 0, ""); hFF != nil {
+							addFuncToClosure(hFF, cur.hop+2, nextService, nextNonAST)
+						}
+					}
 				}
 			}
 		}
@@ -332,6 +654,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 		}
 
 		for _, ff := range closure {
+			prov := funcProv[ff.Key]
 			if !ff.FromGoAST {
 				allGoAST = false
 			}
@@ -344,7 +667,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 				usedHeuristicEdge = true
 			}
 			stepKind := "business_logic"
-			if ff.Key == root.Key && ff.IsHTTPHandler {
+			if ff.IsHTTPHandler {
 				stepKind = "api_entry"
 			} else if ff.StatusGuardExpr != "" || ff.HasIdempotencyGuard {
 				stepKind = "validation"
@@ -360,9 +683,13 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 					toS = "<dynamic>"
 				}
 				if toS != "" {
-					tier := types.EpistemicInferred
-					if ff.FromGoAST && !st.staleFiles[ff.Path] {
-						tier = types.EpistemicConfirmed
+					trTier := types.EpistemicInferred
+					if ff.FromGoAST && !st.staleFiles[ff.Path] && !prov.viaService && !prov.viaNonAST && !usedServiceEdge && !usedNonASTEdge {
+						if len(closure) == 1 && !usedHeuristicEdge {
+							trTier = types.EpistemicConfirmed
+						} else {
+							trTier = types.EpistemicStronglySupported
+						}
 					}
 					wfTransitions = append(wfTransitions, types.BusinessStateTransition{
 						Entity:        redactText(sm.Entity),
@@ -371,7 +698,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 						TriggerSymbol: redactText(ff.Name),
 						GuardSummary:  redactText(sm.GuardExpr),
 						EvidenceRef:   discFormatCitation(ff.Path, sm.Line),
-						EpistemicTier: tier,
+						EpistemicTier: trTier,
 					})
 				}
 				addStep(ff.Name+".state", ff.Module, "state_write", discFormatCitation(ff.Path, sm.Line))
@@ -395,6 +722,11 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			for _, tf := range testsByTarget[ff.Key] {
 				testsSet[tf] = true
 			}
+			for _, altID := range graphIDsByFuncKey[ff.Key] {
+				for _, tf := range testsByTarget[altID] {
+					testsSet[tf] = true
+				}
+			}
 			for _, tf := range testsByTarget["module:"+ff.Module] {
 				testsSet[tf] = true
 			}
@@ -407,14 +739,12 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 
 		// INV-13 strict epistemic ceiling.
 		tier := types.EpistemicInferred
-		if allGoAST && !anyStale && !crossLang {
+		if allGoAST && !anyStale && !crossLang && !usedServiceEdge && !usedNonASTEdge {
 			if len(crossMods) > 1 || usedHeuristicEdge || len(closure) > 1 {
 				tier = types.EpistemicStronglySupported
 			} else {
 				tier = types.EpistemicConfirmed
 			}
-		} else if !allGoAST || crossLang || anyStale {
-			tier = types.EpistemicInferred
 		}
 
 		entryLabel := root.Name
@@ -750,16 +1080,16 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 		}
 
 		// Detector 5: partial_transaction_failure
-		distinctWrites := countDistinctWriteTargets(writeSites, httpSites)
+		// Require >=2 distinct write/outbound targets executable on ONE feasible execution path.
+		expandedWrites, expandedHTTPs, hasAmbiguousFlow := st.collectExpandedWriteSites(ff)
+		distinctWrites, totalRawSites, feasibleFirstLine, hasUnresolvedOrder := analyzeFeasibleWriteTargets(ff.Key, expandedWrites, expandedHTTPs)
 		if distinctWrites >= 2 && !hasTx && !hasRollback {
-			if st.coverageIncomplete || hasUnresolved {
+			if st.coverageIncomplete || hasUnresolved || hasAmbiguousFlow || hasUnresolvedOrder {
 				st.abstain(string(types.WorkflowGapPartialTransactionFailure))
 			} else {
 				firstLine := ff.Line
-				if len(writeSites) > 0 {
-					firstLine = writeSites[0].Line
-				} else if len(httpSites) > 0 {
-					firstLine = httpSites[0].Line
+				if feasibleFirstLine > 0 {
+					firstLine = feasibleFirstLine
 				}
 				ref := discFormatCitation(ff.Path, firstLine)
 				tier := types.EpistemicStronglySupported
@@ -778,6 +1108,8 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 					RecommendedFix: fmt.Sprintf("Wrap multi-step writes in a transaction (BeginTx/WithTx) or register compensating rollback handlers on failure in %s.", ff.Name),
 				})
 			}
+		} else if totalRawSites >= 2 && !hasTx && !hasRollback && (st.coverageIncomplete || hasUnresolved || hasAmbiguousFlow || hasUnresolvedOrder || writeSitesShareLoopBranchAmbiguity(expandedWrites, expandedHTTPs)) {
+			st.abstain(string(types.WorkflowGapPartialTransactionFailure))
 		}
 
 		// Detector 6: retry_recovery_gap
@@ -855,15 +1187,339 @@ func isCheckoutPaymentOrderEntry(ff *wfFuncFact) bool {
 	return ff.IsHTTPHandler && (ff.HTTPMethod == "POST" || ff.HTTPMethod == "PUT")
 }
 
+func composeBranchPathsWithInv(prefix, suffix []wfBranchFrame, invID int, ownerFuncKey string) []wfBranchFrame {
+	if len(prefix) == 0 && len(suffix) == 0 {
+		return nil
+	}
+	out := make([]wfBranchFrame, 0, len(prefix)+len(suffix))
+	out = append(out, prefix...)
+	for _, f := range suffix {
+		if f.InvocationID == 0 {
+			f.InvocationID = invID
+		}
+		if f.OwnerFuncKey == "" {
+			f.OwnerFuncKey = ownerFuncKey
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func branchPathSignature(bp []wfBranchFrame) string {
+	if len(bp) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, f := range bp {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d:%d:%t:%d", f.GroupID, f.Arm, f.ExitsEarly, f.InvocationID)
+	}
+	return b.String()
+}
+
+func areCallSitesMutuallyExclusive(a, b wfCallSite) bool {
+	excl, _ := classifyCallSiteExclusivity(a, b)
+	return excl
+}
+
+func classifyCallSiteExclusivity(a, b wfCallSite) (exclusive bool, unresolved bool) {
+	// (a) Shared GroupID (within the same invocation) with distinct Arm (e.g. if vs else, or distinct switch cases).
+	for _, fa := range a.BranchPath {
+		for _, fb := range b.BranchPath {
+			if fa.GroupID == fb.GroupID && fa.InvocationID == fb.InvocationID && fa.Arm != fb.Arm {
+				return true, false
+			}
+		}
+	}
+	hasFrame := func(bp []wfBranchFrame, target wfBranchFrame) bool {
+		for _, f := range bp {
+			if f.GroupID == target.GroupID && f.InvocationID == target.InvocationID && f.Arm == target.Arm {
+				return true
+			}
+		}
+		return false
+	}
+	orderInOwner := func(site wfCallSite, ownerFuncKey string, invID int) (order int, sameInvocation bool) {
+		if len(site.OrderStack) > 0 {
+			for _, step := range site.OrderStack {
+				if step.InvocationID == invID && (ownerFuncKey == "" || step.FuncKey == "" || step.FuncKey == ownerFuncKey) {
+					return step.Order, true
+				}
+			}
+			return 0, false
+		}
+		if invID == 0 && (ownerFuncKey == "" || site.FuncKey == "" || site.FuncKey == ownerFuncKey) {
+			return site.Order, true
+		}
+		return 0, false
+	}
+
+	// (b) One site is inside a block that always returns (ExitsEarly) and the other site
+	// is a continuation in the same invocation AFTER that block exits.
+	// Writes that precede the branch or occur in a caller after a callee returns cannot be
+	// prevented by the return; unresolved order triggers conservative abstention.
+	sawUnresolved := false
+	checkEarlyExitAgainst := func(exitBranchPath []wfBranchFrame, other wfCallSite) bool {
+		for _, f := range exitBranchPath {
+			if !f.ExitsEarly || hasFrame(other.BranchPath, f) {
+				continue
+			}
+			otherOrder, sameInv := orderInOwner(other, f.OwnerFuncKey, f.InvocationID)
+			if !sameInv {
+				continue
+			}
+			if f.StartOrder <= 0 || f.EndOrder <= 0 || otherOrder <= 0 {
+				sawUnresolved = true
+				continue
+			}
+			if otherOrder > f.EndOrder {
+				return true
+			}
+			if otherOrder >= f.StartOrder && otherOrder <= f.EndOrder {
+				sawUnresolved = true
+			}
+		}
+		return false
+	}
+	if checkEarlyExitAgainst(a.BranchPath, b) || checkEarlyExitAgainst(b.BranchPath, a) {
+		return true, false
+	}
+	return false, sawUnresolved
+}
+
+func (st *wfWorkspaceState) collectExpandedWriteSites(root *wfFuncFact) (writes []wfCallSite, https []wfCallSite, hasAmbiguousFlow bool) {
+	if root == nil {
+		return nil, nil, false
+	}
+	const maxExpandedVisits = 64
+	visits := 0
+	nextInvID := 0
+	allocInvID := func() int {
+		nextInvID++
+		return nextInvID
+	}
+	onStack := map[string]bool{root.Key: true}
+	var dfs func(cur *wfFuncFact, invID int, prefix []wfBranchFrame, orderPrefix []wfOrderStep, hop int)
+	dfs = func(cur *wfFuncFact, invID int, prefix []wfBranchFrame, orderPrefix []wfOrderStep, hop int) {
+		visits++
+		if visits > maxExpandedVisits {
+			hasAmbiguousFlow = true
+			return
+		}
+		if cur.HasAmbiguousControlFlow {
+			hasAmbiguousFlow = true
+		}
+		for _, w := range cur.WriteCalls {
+			fk := w.FuncKey
+			if fk == "" {
+				fk = cur.Key
+			}
+			ordStack := make([]wfOrderStep, 0, len(orderPrefix)+1)
+			ordStack = append(ordStack, orderPrefix...)
+			ordStack = append(ordStack, wfOrderStep{
+				FuncKey:      cur.Key,
+				InvocationID: invID,
+				Order:        w.Order,
+			})
+			writes = append(writes, wfCallSite{
+				FuncKey:    fk,
+				Name:       w.Name,
+				Line:       w.Line,
+				Order:      w.Order,
+				OrderStack: ordStack,
+				BranchPath: composeBranchPathsWithInv(prefix, w.BranchPath, invID, cur.Key),
+			})
+		}
+		for _, h := range cur.OutboundHTTPCalls {
+			fk := h.FuncKey
+			if fk == "" {
+				fk = cur.Key
+			}
+			ordStack := make([]wfOrderStep, 0, len(orderPrefix)+1)
+			ordStack = append(ordStack, orderPrefix...)
+			ordStack = append(ordStack, wfOrderStep{
+				FuncKey:      cur.Key,
+				InvocationID: invID,
+				Order:        h.Order,
+			})
+			https = append(https, wfCallSite{
+				FuncKey:    fk,
+				Name:       h.Name,
+				Line:       h.Line,
+				Order:      h.Order,
+				OrderStack: ordStack,
+				BranchPath: composeBranchPathsWithInv(prefix, h.BranchPath, invID, cur.Key),
+			})
+		}
+		if hop >= maxWorkflowTraversalHops {
+			if len(cur.LocalCalleeSites) > 0 {
+				hasAmbiguousFlow = true
+			}
+			return
+		}
+		for _, cs := range cur.LocalCalleeSites {
+			if cs.ResolvedKey == "" || onStack[cs.ResolvedKey] {
+				continue
+			}
+			callee, ok := st.funcsByKey[cs.ResolvedKey]
+			if !ok {
+				continue
+			}
+			childInvID := allocInvID()
+			nextOrderPrefix := make([]wfOrderStep, 0, len(orderPrefix)+1)
+			nextOrderPrefix = append(nextOrderPrefix, orderPrefix...)
+			nextOrderPrefix = append(nextOrderPrefix, wfOrderStep{
+				FuncKey:      cur.Key,
+				InvocationID: invID,
+				Order:        cs.Order,
+			})
+			onStack[callee.Key] = true
+			dfs(callee, childInvID, composeBranchPathsWithInv(prefix, cs.BranchPath, invID, cur.Key), nextOrderPrefix, hop+1)
+			delete(onStack, callee.Key)
+		}
+	}
+	dfs(root, allocInvID(), nil, nil, 0)
+	return writes, https, hasAmbiguousFlow
+}
+
+func writeSitesShareLoopBranchAmbiguity(writes, https []wfCallSite) bool {
+	all := make([]wfCallSite, 0, len(writes)+len(https))
+	all = append(all, writes...)
+	all = append(all, https...)
+	for i := 0; i < len(all); i++ {
+		for j := i + 1; j < len(all); j++ {
+			if areCallSitesMutuallyExclusive(all[i], all[j]) {
+				for _, fa := range all[i].BranchPath {
+					if fa.InLoop {
+						return true
+					}
+				}
+				for _, fb := range all[j].BranchPath {
+					if fb.InLoop {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func countDistinctWriteTargets(writes, https []wfCallSite) int {
-	seen := map[string]bool{}
+	maxFeasible, _, _, _ := analyzeFeasibleWriteTargets("", writes, https)
+	return maxFeasible
+}
+
+func analyzeFeasibleWriteTargets(rootKey string, writes, https []wfCallSite) (maxFeasible int, totalDistinctRaw int, firstLine int, hasUnresolvedOrder bool) {
+	dedup := make([]wfCallSite, 0, len(writes)+len(https))
+	seenOccurrence := map[string]bool{}
+	rawTargetSet := map[string]bool{}
+	targetID := func(s wfCallSite) string {
+		return fmt.Sprintf("%s|%s@%d", s.FuncKey, s.Name, s.Line)
+	}
+	addSite := func(s wfCallSite) {
+		tid := targetID(s)
+		rawTargetSet[tid] = true
+		occKey := tid + "#" + branchPathSignature(s.BranchPath)
+		if seenOccurrence[occKey] {
+			return
+		}
+		seenOccurrence[occKey] = true
+		dedup = append(dedup, s)
+	}
 	for _, w := range writes {
-		seen[fmt.Sprintf("%s@%d", w.Name, w.Line)] = true
+		addSite(w)
 	}
 	for _, h := range https {
-		seen[fmt.Sprintf("%s@%d", h.Name, h.Line)] = true
+		addSite(h)
 	}
-	return len(seen)
+
+	totalDistinctRaw = len(rawTargetSet)
+	if totalDistinctRaw < 2 {
+		if len(dedup) > 0 && (rootKey == "" || dedup[0].FuncKey == rootKey) {
+			firstLine = dedup[0].Line
+		}
+		return totalDistinctRaw, totalDistinctRaw, firstLine, false
+	}
+
+	n := len(dedup)
+	compat := func(i, j int) bool {
+		if targetID(dedup[i]) == targetID(dedup[j]) {
+			return false
+		}
+		excl, unres := classifyCallSiteExclusivity(dedup[i], dedup[j])
+		if unres {
+			hasUnresolvedOrder = true
+		}
+		return !excl
+	}
+
+	var best []int
+	if n <= 16 {
+		var cur []int
+		var search func(idx int)
+		search = func(idx int) {
+			if len(cur) > len(best) {
+				best = append([]int(nil), cur...)
+			}
+			if len(cur)+(n-idx) <= len(best) {
+				return
+			}
+			for k := idx; k < n; k++ {
+				ok := true
+				for _, chosen := range cur {
+					if !compat(chosen, k) {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					cur = append(cur, k)
+					search(k + 1)
+					cur = cur[:len(cur)-1]
+				}
+			}
+		}
+		search(0)
+	} else {
+		// Bounded check for large functions: find any compatible pair, then greedily extend.
+		for i := 0; i < n && len(best) < 2; i++ {
+			for j := i + 1; j < n; j++ {
+				if compat(i, j) {
+					best = []int{i, j}
+					for k := j + 1; k < n; k++ {
+						ok := true
+						for _, chosen := range best {
+							if !compat(chosen, k) {
+								ok = false
+								break
+							}
+						}
+						if ok {
+							best = append(best, k)
+						}
+					}
+					break
+				}
+			}
+		}
+		if len(best) == 0 && n > 0 {
+			best = []int{0}
+		}
+	}
+
+	maxFeasible = len(best)
+	for _, idx := range best {
+		s := dedup[idx]
+		if rootKey == "" || s.FuncKey == rootKey {
+			if firstLine == 0 || (s.Line > 0 && s.Line < firstLine) {
+				firstLine = s.Line
+			}
+		}
+	}
+	return maxFeasible, totalDistinctRaw, firstLine, hasUnresolvedOrder
 }
 
 func (st *wfWorkspaceState) hasSynchronizedCaller(target *wfFuncFact) bool {

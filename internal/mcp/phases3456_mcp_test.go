@@ -1228,8 +1228,10 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 	if len(cbw.AbstainedDetectors) != 2 || cbw.AbstainedDetectors[0] != "distributed_tx" || cbw.AbstainedDetectors[1] != "race_detector" {
 		t.Fatalf("compact AbstainedDetectors mismatch: %+v", cbw.AbstainedDetectors)
 	}
-	if len(cbw.Warnings) != 1 || cbw.Warnings[0] != "partial graph coverage" {
-		t.Fatalf("compact Warnings mismatch: %+v", cbw.Warnings)
+	if len(cbw.Warnings) != 2 || cbw.Warnings[0] != "partial graph coverage" ||
+		!strings.Contains(cbw.Warnings[1], `detail="full"`) ||
+		!strings.Contains(cbw.Warnings[1], "truncated") {
+		t.Fatalf("compact Warnings expected original warning + detail=\"full\" truncation notice, got: %+v", cbw.Warnings)
 	}
 
 	// 2. Full response remains completely untruncated and unmutated (even if compact copy is mutated afterwards).
@@ -1257,11 +1259,11 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 	if len(fbw.Gaps) != 12 || fbw.Gaps[0].Title != "Missing idempotency check 00" {
 		t.Fatalf("fullResp Gaps mutated or truncated: len=%d first=%+v", len(fbw.Gaps), fbw.Gaps[0])
 	}
-	if fbw.AbstainedDetectors[0] != "distributed_tx" || fbw.Warnings[0] != "partial graph coverage" {
-		t.Fatalf("fullResp metadata mutated: abstained=%+v warnings=%+v", fbw.AbstainedDetectors, fbw.Warnings)
+	if len(fbw.Warnings) != 1 || fbw.AbstainedDetectors[0] != "distributed_tx" || fbw.Warnings[0] != "partial graph coverage" {
+		t.Fatalf("fullResp metadata mutated or unexpectedly got truncation warning: abstained=%+v warnings=%+v", fbw.AbstainedDetectors, fbw.Warnings)
 	}
 
-	// 3. Full serialization retains all 9 steps while compact serialization caps to 6 steps.
+	// 3. Full serialization retains all 9 steps without truncation warning while compact serialization caps to 6 steps and includes truncation warning.
 	fullJSON, err := marshalAndRedactResult(fullResp)
 	if err != nil {
 		t.Fatalf("marshal fullResp: %v", err)
@@ -1280,7 +1282,63 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 	if len(parsedFull.Understanding.BusinessWorkflows.Workflows[0].Steps) != 9 {
 		t.Fatalf("full JSON truncated steps: got %d, want 9", len(parsedFull.Understanding.BusinessWorkflows.Workflows[0].Steps))
 	}
+	if len(parsedFull.Understanding.BusinessWorkflows.Warnings) != 1 {
+		t.Fatalf("full JSON must not include compact truncation warning: %+v", parsedFull.Understanding.BusinessWorkflows.Warnings)
+	}
 	if len(parsedCompact.Understanding.BusinessWorkflows.Workflows[0].Steps) != 6 {
 		t.Fatalf("compact JSON step cap mismatch: got %d, want 6", len(parsedCompact.Understanding.BusinessWorkflows.Workflows[0].Steps))
+	}
+	if len(parsedCompact.Understanding.BusinessWorkflows.Warnings) != 2 ||
+		!strings.Contains(parsedCompact.Understanding.BusinessWorkflows.Warnings[1], `detail="full"`) {
+		t.Fatalf("compact JSON missing detail=\"full\" truncation warning: %+v", parsedCompact.Understanding.BusinessWorkflows.Warnings)
+	}
+
+	// 4. Untruncated small BusinessWorkflowMap must NOT emit a truncation warning, while truncating only nested steps/local transitions DOES emit it.
+	smallResp := &transport.ProjectResponse{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspaceHash: "ws_bw_small",
+		Understanding: &types.ProjectUnderstanding{
+			WorkspaceHash: "ws_bw_small",
+			BusinessWorkflows: &types.BusinessWorkflowMap{
+				Entities: entities[:2],
+				Workflows: []types.BusinessWorkflow{{
+					ID:    "wf_small",
+					Name:  "SmallWF",
+					Steps: workflows[0].Steps[:3],
+				}},
+				Warnings: []string{"existing note"},
+			},
+		},
+	}
+	compactSmall := compactProjectResponse(smallResp)
+	if len(compactSmall.Understanding.BusinessWorkflows.Warnings) != 1 || compactSmall.Understanding.BusinessWorkflows.Warnings[0] != "existing note" {
+		t.Fatalf("untruncated compact BusinessWorkflowMap must not add truncation warning, got: %+v", compactSmall.Understanding.BusinessWorkflows.Warnings)
+	}
+
+	nestedTruncResp := &transport.ProjectResponse{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspaceHash: "ws_bw_nested",
+		Understanding: &types.ProjectUnderstanding{
+			WorkspaceHash: "ws_bw_nested",
+			BusinessWorkflows: &types.BusinessWorkflowMap{
+				Workflows: []types.BusinessWorkflow{{
+					ID:               "wf_nested",
+					Name:             "NestedOnlyWF",
+					Steps:            workflows[0].Steps[:2],
+					StateTransitions: workflows[0].StateTransitions, // 8 > 6 local cap
+				}},
+			},
+		},
+	}
+	compactNested := compactProjectResponse(nestedTruncResp)
+	if len(compactNested.Understanding.BusinessWorkflows.Workflows[0].StateTransitions) != 6 {
+		t.Fatalf("nested local transitions not capped to 6: %d", len(compactNested.Understanding.BusinessWorkflows.Workflows[0].StateTransitions))
+	}
+	if len(compactNested.Understanding.BusinessWorkflows.Warnings) != 1 ||
+		!strings.Contains(compactNested.Understanding.BusinessWorkflows.Warnings[0], `detail="full"`) {
+		t.Fatalf("nested local transition truncation must emit detail=\"full\" warning, got: %+v", compactNested.Understanding.BusinessWorkflows.Warnings)
+	}
+	if len(nestedTruncResp.Understanding.BusinessWorkflows.Warnings) != 0 {
+		t.Fatalf("nestedTruncResp original Warnings mutated: %+v", nestedTruncResp.Understanding.BusinessWorkflows.Warnings)
 	}
 }

@@ -167,9 +167,55 @@ func TestReadWorkspaceBytesAndHashWorkspaceFile(t *testing.T) {
 			if _, _, _, _, err := sb.ReadWorkspaceBytes(tc); err == nil {
 				t.Fatalf("expected ReadWorkspaceBytes(%q) to reject symlink", tc)
 			}
+			if _, _, _, _, err := sb.ReadWorkspaceBytesLimited(tc, 1024); err == nil {
+				t.Fatalf("expected ReadWorkspaceBytesLimited(%q) to reject symlink", tc)
+			}
 			if _, err := sb.HashWorkspaceFile(tc); err == nil {
 				t.Fatalf("expected HashWorkspaceFile(%q) to reject symlink", tc)
 			}
+		}
+	})
+
+	t.Run("limited_reader_bounds_and_confinement", func(t *testing.T) {
+		exactPath := filepath.Join(ws, "sub", "exact.txt")
+		exactData := bytes.Repeat([]byte("a"), 256)
+		if err := os.WriteFile(exactPath, exactData, 0o600); err != nil {
+			t.Fatalf("write exact.txt: %v", err)
+		}
+		overLimitPath := filepath.Join(ws, "sub", "over256.txt")
+		overLimitData := bytes.Repeat([]byte("b"), 257)
+		if err := os.WriteFile(overLimitPath, overLimitData, 0o600); err != nil {
+			t.Fatalf("write over256.txt: %v", err)
+		}
+
+		// Exact cap succeeds.
+		got, sha, rel, tooLarge, err := sb.ReadWorkspaceBytesLimited("sub/exact.txt", 256)
+		if err != nil || tooLarge || !bytes.Equal(got, exactData) || sha != types.SHA256Hex(exactData) || rel != "sub/exact.txt" {
+			t.Fatalf("exact cap failed: len=%d tooLarge=%t rel=%q err=%v", len(got), tooLarge, rel, err)
+		}
+
+		// Cap+1 returns tooLarge=true, err=nil without returning file content.
+		gotOver, shaOver, relOver, tooLargeOver, err := sb.ReadWorkspaceBytesLimited("sub/over256.txt", 256)
+		if err != nil || !tooLargeOver || gotOver != nil || shaOver != "" || relOver != "sub/over256.txt" {
+			t.Fatalf("expected tooLarge=true, err=nil for over256.txt, got len=%d sha=%q rel=%q tooLarge=%t err=%v",
+				len(gotOver), shaOver, relOver, tooLargeOver, err)
+		}
+
+		// >MaxReadFileBytes file with small maxBytes returns tooLarge=true, err=nil (checked via f.Stat before read).
+		gotHuge, shaHuge, _, tooLargeHuge, err := sb.ReadWorkspaceBytesLimited("oversized.bin", 256)
+		if err != nil || !tooLargeHuge || gotHuge != nil || shaHuge != "" {
+			t.Fatalf("expected tooLarge=true, err=nil for oversized.bin under 256 limit, got len=%d tooLarge=%t err=%v",
+				len(gotHuge), tooLargeHuge, err)
+		}
+
+		// Denied paths & traversal rejected even with ReadWorkspaceBytesLimited.
+		for _, bad := range []string{".env", "custom_private/report.txt", "../outside.txt", "sub", ""} {
+			if _, _, _, _, err := sb.ReadWorkspaceBytesLimited(bad, 1024); err == nil {
+				t.Fatalf("expected ReadWorkspaceBytesLimited(%q) to fail", bad)
+			}
+		}
+		if _, _, _, _, err := sb.ReadWorkspaceBytesLimited("sub/exact.txt", -1); err == nil {
+			t.Fatalf("expected negative maxBytes to fail")
 		}
 	})
 }

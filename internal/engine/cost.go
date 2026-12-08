@@ -22,6 +22,49 @@ var (
 	ErrProviderBillingBoundViolated = errors.New("provider billing bound violated: actual cost exceeded reserved upper bound")
 )
 
+const (
+	BudgetScopeRequest   = "request"
+	BudgetScopeWorkspace = "workspace"
+	BudgetScopeSuite     = "suite"
+)
+
+// ScopedCostBudgetError preserves the originating CostLedger scope on budget denials
+// while preserving errors.Is(err, ErrCostBudgetExceeded) compatibility.
+type ScopedCostBudgetError struct {
+	Scope string
+	Err   error
+}
+
+func (e *ScopedCostBudgetError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Scope != "" && e.Err != nil {
+		return fmt.Sprintf("[%s] %s", e.Scope, e.Err.Error())
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ErrCostBudgetExceeded.Error()
+}
+
+func (e *ScopedCostBudgetError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// CostBudgetScope returns the originating ledger scope ("request", "workspace", "suite", or "")
+// from a budget denial error.
+func CostBudgetScope(err error) string {
+	var scoped *ScopedCostBudgetError
+	if errors.As(err, &scoped) {
+		return scoped.Scope
+	}
+	return ""
+}
+
 const costFloatTolerance = 1e-9
 
 func sanitizeRate(v float64) float64 {
@@ -131,6 +174,7 @@ func effectiveBudgetUSD(opBudget, storedBudget float64) float64 {
 type CostLedger struct {
 	mu                   sync.Mutex
 	store                BudgetStore
+	scope                string
 	opBudgetUSD          float64
 	storedBudgetUSD      float64
 	budgetUSD            float64
@@ -232,6 +276,39 @@ func (l *CostLedger) nextReservationIDLocked() string {
 	}
 }
 
+// SetScope labels the ledger ("request", "workspace", "suite") so budget denials preserve
+// their originating scope via ScopedCostBudgetError while remaining compatible with errors.Is.
+func (l *CostLedger) SetScope(scope string) *CostLedger {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.scope = scope
+	return l
+}
+
+// Scope returns the ledger's configured budget scope label.
+func (l *CostLedger) Scope() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.scope
+}
+
+func (l *CostLedger) wrapBudgetErrLocked(err error) error {
+	if err == nil || l.scope == "" || !errors.Is(err, ErrCostBudgetExceeded) {
+		return err
+	}
+	var existing *ScopedCostBudgetError
+	if errors.As(err, &existing) && existing.Scope != "" {
+		return err
+	}
+	return &ScopedCostBudgetError{Scope: l.scope, Err: err}
+}
+
 func (l *CostLedger) BudgetUSD() float64 {
 	if l == nil {
 		return 0
@@ -276,7 +353,7 @@ func (l *CostLedger) Reserve(auditID, attemptID, reviewerAlias, provider, model,
 	if l.store != nil {
 		persisted, snap, err := l.store.Reserve(l.opBudgetUSD, bound.BoundUnenforced, entry)
 		if err != nil {
-			return "", err
+			return "", l.wrapBudgetErrLocked(err)
 		}
 		l.applySnapshotLocked(snap)
 		if persisted.ReservationID != "" {
@@ -294,8 +371,9 @@ func (l *CostLedger) Reserve(auditID, attemptID, reviewerAlias, provider, model,
 		}
 		projected := l.spentUSD + l.reservedUSD + l.uncertainUSD + bound.MaxCostUSD
 		if projected > l.budgetUSD+1e-12 {
-			return "", fmt.Errorf("%w: projected %.6f USD (spent=%.6f reserved=%.6f uncertain=%.6f new=%.6f) exceeds budget %.6f USD",
+			baseErr := fmt.Errorf("%w: projected %.6f USD (spent=%.6f reserved=%.6f uncertain=%.6f new=%.6f) exceeds budget %.6f USD",
 				ErrCostBudgetExceeded, projected, l.spentUSD, l.reservedUSD, l.uncertainUSD, bound.MaxCostUSD, l.budgetUSD)
+			return "", l.wrapBudgetErrLocked(baseErr)
 		}
 	}
 

@@ -56,7 +56,7 @@ func RunLiveIndependentIntelligenceBenchmark(
 	report.EvaluationMode = EvaluationModeIndependentLiveModelAssisted
 
 	// 2. Construct ONE shared suite-wide CostLedger enforced atomically in engine (F-008).
-	suiteLedger := engine.NewCostLedger(budgetUSD, nil)
+	suiteLedger := engine.NewCostLedger(budgetUSD, nil).SetScope(engine.BudgetScopeSuite)
 	liveCtx := orchestrator.WithSuiteCostLedger(ctx, suiteLedger)
 
 	sessDir, err := os.MkdirTemp("", "cv-live-eval-sessions-*")
@@ -109,6 +109,16 @@ func RunLiveIndependentIntelligenceBenchmark(
 	boundViolated := false
 	succeededModelProjects := 0
 	var firstActionableErr error
+	recordProjectDiagnostic := func(projectID, diag string) {
+		if strings.TrimSpace(diag) == "" {
+			return
+		}
+		if liveRep.ProjectDiagnostics == nil {
+			liveRep.ProjectDiagnostics = make(map[string]string)
+		}
+		liveRep.ProjectDiagnostics[projectID] = diag
+		liveRep.Warnings = append(liveRep.Warnings, fmt.Sprintf("project %s: %s", projectID, diag))
+	}
 
 	for _, name := range projectNames {
 		projDir := filepath.Join(independentDir, name)
@@ -181,6 +191,15 @@ func RunLiveIndependentIntelligenceBenchmark(
 				continue
 			}
 			if errors.Is(derr, engine.ErrCostBudgetExceeded) || errors.Is(derr, engine.ErrBudgetCeilingActivated) {
+				if engine.CostBudgetScope(derr) == engine.BudgetScopeRequest {
+					diag := fmt.Sprintf("per-request project_reasoning_budget_usd exceeded; continuing remaining projects under suite budget (%v)", derr)
+					if firstActionableErr == nil {
+						firstActionableErr = fmt.Errorf("project %s: per-request project_reasoning_budget_usd exceeded: %w", manifest.ProjectID, derr)
+					}
+					recordProjectDiagnostic(manifest.ProjectID, diag)
+					liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
+					continue
+				}
 				budgetExhausted = true
 				liveRep.StopReason = "suite_budget_exhausted"
 				liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
@@ -189,6 +208,7 @@ func RunLiveIndependentIntelligenceBenchmark(
 			if firstActionableErr == nil {
 				firstActionableErr = fmt.Errorf("project %s: %w", manifest.ProjectID, derr)
 			}
+			recordProjectDiagnostic(manifest.ProjectID, derr.Error())
 			liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
 			continue
 		}
@@ -255,23 +275,27 @@ func RunLiveIndependentIntelligenceBenchmark(
 			projRes.DegradedReason = discResp.ModelReasoning.DegradedReason
 			if discResp.ModelReasoning.Degraded {
 				liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
+				reason := strings.TrimSpace(discResp.ModelReasoning.DegradedReason)
+				if reason == "" {
+					reason = "model reasoning degraded to static-only"
+				}
+				recordProjectDiagnostic(manifest.ProjectID, reason)
 				if firstActionableErr == nil {
-					reason := strings.TrimSpace(discResp.ModelReasoning.DegradedReason)
-					if reason == "" {
-						reason = "model reasoning degraded to static-only"
-					}
 					firstActionableErr = fmt.Errorf("project %s model reasoning degraded: %s", manifest.ProjectID, reason)
 				}
 			} else if len(discResp.ModelReasoning.IndependentAnalyses) > 0 {
 				succeededModelProjects++
 			} else {
 				liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
+				reason := fmt.Sprintf("produced no accepted model analyses (mode=%q)", discResp.ModelReasoning.Mode)
+				recordProjectDiagnostic(manifest.ProjectID, reason)
 				if firstActionableErr == nil {
-					firstActionableErr = fmt.Errorf("project %s produced no accepted model analyses (mode=%q)", manifest.ProjectID, discResp.ModelReasoning.Mode)
+					firstActionableErr = fmt.Errorf("project %s %s", manifest.ProjectID, reason)
 				}
 			}
 		} else {
 			liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
+			recordProjectDiagnostic(manifest.ProjectID, "returned no model reasoning summary")
 			if firstActionableErr == nil {
 				firstActionableErr = fmt.Errorf("project %s returned no model reasoning summary", manifest.ProjectID)
 			}

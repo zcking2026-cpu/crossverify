@@ -18,9 +18,38 @@ const (
 	maxWorkflowGaps          = 25
 )
 
+type wfBranchFrame struct {
+	GroupID      int
+	Arm          int
+	ExitsEarly   bool
+	InLoop       bool
+	OwnerFuncKey string
+	InvocationID int
+	StartOrder   int
+	EndOrder     int
+}
+
+type wfOrderStep struct {
+	FuncKey      string
+	InvocationID int
+	Order        int
+}
+
 type wfCallSite struct {
-	Name string
-	Line int
+	FuncKey    string
+	Name       string
+	Line       int
+	Order      int
+	OrderStack []wfOrderStep
+	BranchPath []wfBranchFrame
+}
+
+type wfCalleeSite struct {
+	RawName     string
+	ResolvedKey string
+	Line        int
+	Order       int
+	BranchPath  []wfBranchFrame
 }
 
 type wfDiscardedError struct {
@@ -76,12 +105,14 @@ type wfFuncFact struct {
 	OutboundHTTPCalls   []wfCallSite
 	RMWRaceMutations    []wfRMWSite
 	UncheckedAfterState []wfCallSite
-	RawCalls            []string
-	LocalCallees        []string
-	HasUnresolvedCall   bool
-	HasInterfaceCall    bool
-	FromGoAST           bool
-	Stale               bool
+	RawCalls                []string
+	LocalCallees            []string
+	LocalCalleeSites        []wfCalleeSite
+	HasUnresolvedCall       bool
+	HasInterfaceCall        bool
+	HasAmbiguousControlFlow bool
+	FromGoAST               bool
+	Stale                   bool
 }
 
 type wfEnumFact struct {
@@ -121,6 +152,12 @@ type wfWorkspaceState struct {
 	interfaceTypes     map[string]bool
 	abstained          map[string]bool
 	warnings           []string
+	nextBranchGroupID  int
+}
+
+func (st *wfWorkspaceState) allocBranchGroupID() int {
+	st.nextBranchGroupID++
+	return st.nextBranchGroupID
 }
 
 type wfTransitionFact struct {
@@ -239,14 +276,12 @@ func AnalyzeBusinessWorkflows(
 		st.warnings = appendUniqueWarning(st.warnings, "workspace file walk truncated at 250-file budget")
 	}
 
-	entryByPath := make(map[string]sandbox.WorkspaceFileEntry, len(entries))
 	walkCodeSet := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		norm := normalizeSlashPath(e.RelPath)
 		if norm == "" || norm == "." || sb.IsSensitivePath(norm) {
 			continue
 		}
-		entryByPath[norm] = e
 		if isWorkflowCodeFile(norm) {
 			walkCodeSet[norm] = true
 		}
@@ -340,18 +375,13 @@ func AnalyzeBusinessWorkflows(
 	}
 	payloads := make([]scannedPayload, 0, len(scanList))
 	for _, rel := range scanList {
-		if entry, ok := entryByPath[rel]; ok && entry.Size > maxWorkflowFileBytes {
-			st.coverageIncomplete = true
-			st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("skipped oversized file %s (>256KiB)", rel))
-			continue
-		}
-		data, sha, relSlash, info, rerr := sb.ReadWorkspaceBytes(rel)
+		data, sha, relSlash, tooLarge, rerr := sb.ReadWorkspaceBytesLimited(rel, maxWorkflowFileBytes)
 		if rerr != nil {
 			st.coverageIncomplete = true
 			st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("unreadable file %s skipped", rel))
 			continue
 		}
-		if (info != nil && info.Size() > maxWorkflowFileBytes) || int64(len(data)) > maxWorkflowFileBytes {
+		if tooLarge {
 			st.coverageIncomplete = true
 			st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("skipped oversized file %s (>256KiB)", rel))
 			continue
@@ -596,6 +626,9 @@ func isConstructorFuncName(name string) bool {
 
 func isReadOnlyGetterName(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(low, "checkout") {
+		return false
+	}
 	for _, pref := range []string{
 		"get", "load", "find", "fetch", "list", "read", "check", "is", "has",
 		"can", "validate", "format", "parse", "compute", "calculate", "lookup",
@@ -606,6 +639,26 @@ func isReadOnlyGetterName(name string) bool {
 		}
 	}
 	return false
+}
+
+func clearGetterFlagIfMutating(ff *wfFuncFact) {
+	if ff == nil || !ff.IsGetter {
+		return
+	}
+	hasMutatingHTTP := false
+	for _, oc := range ff.OutboundHTTPCalls {
+		lowOC := strings.ToLower(oc.Name)
+		if !strings.HasPrefix(lowOC, "http.get") &&
+			!strings.HasPrefix(lowOC, "requests.get") &&
+			!strings.HasPrefix(lowOC, "httpx.get") &&
+			!strings.HasPrefix(lowOC, "axios.get") {
+			hasMutatingHTTP = true
+			break
+		}
+	}
+	if len(ff.StatusMutations) > 0 || len(ff.WriteCalls) > 0 || hasMutatingHTTP {
+		ff.IsGetter = false
+	}
 }
 
 func isBusinessWorkflowFuncName(name string) bool {

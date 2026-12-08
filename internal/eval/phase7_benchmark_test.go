@@ -3,6 +3,8 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"testing"
 
 	"crossverify/internal/config"
+	"crossverify/internal/engine"
 	"crossverify/internal/types"
 )
 
@@ -839,7 +842,8 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 		t.Fatalf("empty cohort must emit 0.0 (never vacuous 1.0), got %+v", zeroRep.ExternalRepos)
 	}
 
-	// 5. JSON serialization explicitly emits all new fields including regression_paired_applicable: false.
+	// 5. JSON serialization explicitly emits all new fields including regression_paired_applicable: false
+	// and false cohort applicability booleans when denominators are zero (F-002).
 	rawJSON, err := json.Marshal(report)
 	if err != nil {
 		t.Fatalf("json.Marshal(report): %v", err)
@@ -856,5 +860,339 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 		if !strings.Contains(jsonText, wantKey) {
 			t.Fatalf("expected report JSON to contain %s", wantKey)
 		}
+	}
+
+	assertRawCohortBool := func(doc map[string]any, cohortKey, fieldKey string, want bool) {
+		t.Helper()
+		cohortRaw, ok := doc[cohortKey]
+		if !ok {
+			t.Fatalf("expected JSON top-level key %q", cohortKey)
+		}
+		cohortMap, ok := cohortRaw.(map[string]any)
+		if !ok {
+			t.Fatalf("expected %q to unmarshal as JSON object, got %T", cohortKey, cohortRaw)
+		}
+		val, exists := cohortMap[fieldKey]
+		if !exists {
+			t.Fatalf("expected cohort %q JSON to explicitly contain key %q (even when false)", cohortKey, fieldKey)
+		}
+		gotBool, ok := val.(bool)
+		if !ok {
+			t.Fatalf("expected cohort %q.%s to be JSON bool, got %T (%v)", cohortKey, fieldKey, val, val)
+		}
+		if gotBool != want {
+			t.Fatalf("expected cohort %q.%s = %t in raw JSON, got %t", cohortKey, fieldKey, want, gotBool)
+		}
+	}
+
+	var decodedReport map[string]any
+	if err := json.Unmarshal(rawJSON, &decodedReport); err != nil {
+		t.Fatalf("json.Unmarshal(rawJSON): %v", err)
+	}
+	assertRawCohortBool(decodedReport, "external_repos", "functional_applicable", false)
+	assertRawCohortBool(decodedReport, "external_repos", "omission_applicable", true)
+	assertRawCohortBool(decodedReport, "external_repos", "arch_precision_applicable", true)
+	assertRawCohortBool(decodedReport, "external_repos", "regression_applicable", true)
+	assertRawCohortBool(decodedReport, "live_internal_repos", "omission_applicable", false)
+	assertRawCohortBool(decodedReport, "curated_fixtures", "omission_applicable", true)
+	assertRawCohortBool(decodedReport, "curated_fixtures", "arch_precision_applicable", true)
+	assertRawCohortBool(decodedReport, "curated_fixtures", "regression_applicable", true)
+
+	zeroRawJSON, err := json.Marshal(zeroRep)
+	if err != nil {
+		t.Fatalf("json.Marshal(zeroRep): %v", err)
+	}
+	var decodedZero map[string]any
+	if err := json.Unmarshal(zeroRawJSON, &decodedZero); err != nil {
+		t.Fatalf("json.Unmarshal(zeroRawJSON): %v", err)
+	}
+	for _, cohortKey := range []string{"curated_fixtures", "external_repos", "live_internal_repos"} {
+		for _, fieldKey := range []string{
+			"omission_applicable",
+			"functional_applicable",
+			"arch_precision_applicable",
+			"regression_applicable",
+		} {
+			assertRawCohortBool(decodedZero, cohortKey, fieldKey, false)
+		}
+	}
+}
+
+func TestPhase7LiveBenchmarkRequestCapDenialContinuesUnderSuiteBudgetF005(t *testing.T) {
+	tmpRoot := t.TempDir()
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+
+	// Project 1: larger workspace (30 Go packages + 25 documented requirements) whose discovery
+	// wire prompt upper bound exceeds the per-request ProjectReasoningBudgetUSD ($0.075), while
+	// fitting comfortably inside the suite budget ($1.00).
+	p1ID := "p1_large_request"
+	p1Root := filepath.Join(indDir, p1ID)
+	if err := os.MkdirAll(p1Root, 0o755); err != nil {
+		t.Fatalf("mkdir p1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(p1Root, "go.mod"), []byte("module example.com/"+p1ID+"\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write p1 go.mod: %v", err)
+	}
+	var readme strings.Builder
+	readme.WriteString("# Large Service Specification\n\n## Requirements\n")
+	for i := 1; i <= 25; i++ {
+		readme.WriteString(fmt.Sprintf("- Requirement %02d: Service module mod%02d MUST validate tenant authorization, idempotency keys, and bounded retry deadlines before persisting audit records.\n", i, i))
+	}
+	if err := os.WriteFile(filepath.Join(p1Root, "README.md"), []byte(readme.String()), 0o600); err != nil {
+		t.Fatalf("write p1 README.md: %v", err)
+	}
+	for i := 1; i <= 30; i++ {
+		modDir := filepath.Join(p1Root, "pkg", fmt.Sprintf("module_%02d_service_component", i))
+		if err := os.MkdirAll(modDir, 0o755); err != nil {
+			t.Fatalf("mkdir mod %d: %v", i, err)
+		}
+		src := fmt.Sprintf("package module%02d\n\nfunc Execute%02d(id string) error { return nil }\n", i, i)
+		if err := os.WriteFile(filepath.Join(modDir, fmt.Sprintf("handler_%02d.go", i)), []byte(src), 0o600); err != nil {
+			t.Fatalf("write handler_%02d.go: %v", i, err)
+		}
+	}
+
+	// Project 2: minimal single-file Go project whose worst-case bound fits BOTH the per-request cap
+	// ($0.075) and the remaining suite budget ($1.00).
+	p2ID := "p2_small_request"
+	p2PkgDir := filepath.Join(indDir, p2ID, "pkg")
+	if err := os.MkdirAll(p2PkgDir, 0o755); err != nil {
+		t.Fatalf("mkdir p2: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(indDir, p2ID, "go.mod"), []byte("module example.com/"+p2ID+"\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write p2 go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(p2PkgDir, "svc.go"), []byte("package pkg\n\nfunc Run(x int) error { return nil }\n"), 0o600); err != nil {
+		t.Fatalf("write p2 svc.go: %v", err)
+	}
+
+	for _, id := range []string{p1ID, p2ID} {
+		m := IndependentProjectManifest{
+			ProjectID:   id,
+			Language:    "go",
+			Description: "F-005 request-cap vs suite-budget test slice " + id,
+			Targets: []IndependentTargetSpec{
+				{
+					ID:                  "GAP-" + id,
+					Kind:                "functional_gap",
+					File:                "pkg/svc.go",
+					AllowedPerspectives: []string{"reliability", "functional_completeness"},
+					Keywords:            []string{"timeout", "validation"},
+				},
+			},
+		}
+		if id == p1ID {
+			m.Targets[0].File = "pkg/module_01_service_component/handler_01.go"
+		}
+		b, _ := json.MarshalIndent(m, "", "  ")
+		if err := os.WriteFile(filepath.Join(orcDir, id+".json"), b, 0o600); err != nil {
+			t.Fatalf("write oracle %s: %v", id, err)
+		}
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		payload := map[string]any{
+			"opportunities": []map[string]any{
+				{
+					"id":                        "model-timeout-gap",
+					"title":                     "Add context timeout validation in pkg/svc.go",
+					"perspective":               "functional_completeness",
+					"epistemic_tier":            "INFERRED",
+					"what_is_missing":           "Run lacks request timeout validation",
+					"why_it_matters":            "Unbounded operations can stall callers",
+					"affected_workflow":         "pkg.Run execution",
+					"evidence_refs":             []string{"pkg/svc.go"},
+					"consequence_if_unresolved": "Calls may hang indefinitely",
+					"recommended_solution":      "Accept context.Context with deadline validation",
+					"estimated_cost":            "Low",
+					"expected_benefit":          "Predictable latency bounds",
+					"user_value":                4,
+					"engineering_impact":        4,
+					"implementation_cost":       1,
+					"technical_risk":            1,
+					"confidence":                0.8,
+				},
+			},
+			"evolution_risks": []any{},
+		}
+		contentBytes, _ := json.Marshal(payload)
+		resp := map[string]any{
+			"id": "chatcmpl-f005",
+			"choices": []map[string]any{
+				{
+					"index": 0,
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": string(contentBytes),
+					},
+					"finish_reason": "stop",
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     800,
+				"completion_tokens": 200,
+				"total_tokens":      1000,
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Defaults.ProjectReasoningBudgetUSD = 0.10
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mock": {
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: srv.URL,
+			APIKey:  "sk-mock-f005",
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:    "mock-f005",
+			Family:   "openai",
+			Provider: "mock",
+			Model:    "gpt-mock",
+			Pricing: &types.ModelPricing{
+				InputPer1M:      10.0, // $0.01 per 1,000 wire bytes so p1 (~$0.19) > $0.10 and p2 (~$0.06) < $0.10
+				OutputPer1M:     0.5,
+				FixedPerCallUSD: 0.01,
+			},
+		},
+	}
+
+	suiteBudgetCap := 1.00
+	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, suiteBudgetCap)
+	if err != nil {
+		t.Fatalf("expected live benchmark to continue past per-request denial on p1 and succeed on p2, got err=%v", err)
+	}
+	ma := rep.ModelAssisted
+	if ma == nil || !ma.Executed {
+		t.Fatalf("expected ModelAssisted Executed=true, got %+v", ma)
+	}
+	if ma.StopReason != "completed" {
+		t.Fatalf("expected StopReason=completed (NOT suite_budget_exhausted), got %q (skipped=%v degraded=%v warnings=%v)",
+			ma.StopReason, ma.SkippedProjectIDs, ma.DegradedProjectIDs, ma.Warnings)
+	}
+	if ma.BoundViolated || ma.BoundViolationReason == "suite_budget_exhausted" || ma.BoundViolationReason != "" {
+		t.Fatalf("unexpected BoundViolated=%t BoundViolationReason=%q", ma.BoundViolated, ma.BoundViolationReason)
+	}
+	if len(ma.SkippedProjectIDs) != 0 {
+		t.Fatalf("expected zero SkippedProjectIDs (suite budget had ample headroom), got %v", ma.SkippedProjectIDs)
+	}
+	if len(ma.DegradedProjectIDs) != 1 || ma.DegradedProjectIDs[0] != p1ID {
+		t.Fatalf("expected [%s] in DegradedProjectIDs, got %v", p1ID, ma.DegradedProjectIDs)
+	}
+	diag := ma.ProjectDiagnostics[p1ID]
+	if !strings.Contains(diag, "per-request project_reasoning_budget_usd exceeded") || strings.Contains(diag, "suite_budget_exhausted") {
+		t.Fatalf("expected actionable request-cap diagnostic for %s without suite_budget_exhausted, got %q", p1ID, diag)
+	}
+	if len(ma.Warnings) == 0 || !strings.Contains(strings.Join(ma.Warnings, "\n"), p1ID) {
+		t.Fatalf("expected per-project warning recorded for %s, got %v", p1ID, ma.Warnings)
+	}
+	if len(ma.PairedProjectIDs) != 1 || ma.PairedProjectIDs[0] != p2ID {
+		t.Fatalf("expected [%s] paired after p1 request-cap denial, got paired=%v", p2ID, ma.PairedProjectIDs)
+	}
+	if ma.DeltaSummary == nil || ma.DeltaSummary.PairedProjectCount != 1 {
+		t.Fatalf("expected DeltaSummary over 1 paired project (%s), got %+v", p2ID, ma.DeltaSummary)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 HTTP call (0 for p1 pre-send block, 1 for p2), got %d", calls.Load())
+	}
+	if ma.TotalCostUSD <= 0 || ma.TotalCostUSD > suiteBudgetCap {
+		t.Fatalf("expected positive TotalCostUSD <= %.2f from p2 execution, got %.6f", suiteBudgetCap, ma.TotalCostUSD)
+	}
+}
+
+func TestPhase7LiveBenchmarkAllRequestCapDeniedFailsClosedWithDiagnosticF005(t *testing.T) {
+	tmpRoot := t.TempDir()
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+	for _, id := range []string{"p1_req_cap", "p2_req_cap"} {
+		pDir := filepath.Join(indDir, id, "pkg")
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", id, err)
+		}
+		if err := os.WriteFile(filepath.Join(indDir, id, "go.mod"), []byte("module example.com/"+id+"\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\nfunc Run(x int) error { return nil }\n"), 0o600); err != nil {
+			t.Fatalf("write svc.go: %v", err)
+		}
+		m := IndependentProjectManifest{
+			ProjectID:   id,
+			Language:    "go",
+			Description: "All request-cap denied slice " + id,
+		}
+		b, _ := json.MarshalIndent(m, "", "  ")
+		if err := os.WriteFile(filepath.Join(orcDir, id+".json"), b, 0o600); err != nil {
+			t.Fatalf("write oracle %s: %v", id, err)
+		}
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unexpected HTTP send", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Defaults.ProjectReasoningBudgetUSD = 0.005
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mock": {
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: srv.URL,
+			APIKey:  "sk-mock-all-req-cap",
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:    "mock-req-cap",
+			Family:   "openai",
+			Provider: "mock",
+			Model:    "gpt-mock",
+			Pricing: &types.ModelPricing{
+				InputPer1M:      0.5,
+				OutputPer1M:     0.5,
+				FixedPerCallUSD: 0.04,
+			},
+		},
+	}
+
+	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 5.00)
+	if err == nil {
+		t.Fatalf("expected fail-closed error when every project is denied by per-request cap, got nil (report=%+v)", rep)
+	}
+	if rep != nil {
+		t.Fatalf("expected nil report on fail-closed benchmark, got %+v", rep)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 outbound HTTP calls when per-request cap denies pre-send, got %d", calls.Load())
+	}
+	if !errors.Is(err, engine.ErrCostBudgetExceeded) {
+		t.Fatalf("expected wrapped engine.ErrCostBudgetExceeded, got: %v", err)
+	}
+	if gotScope := engine.CostBudgetScope(err); gotScope != engine.BudgetScopeRequest {
+		t.Fatalf("expected request budget scope %q, got %q (err=%v)", engine.BudgetScopeRequest, gotScope, err)
+	}
+	if !strings.Contains(err.Error(), "zero projects completed model reasoning") {
+		t.Fatalf("expected zero-projects fail-closed context, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "per-request project_reasoning_budget_usd exceeded") {
+		t.Fatalf("expected actionable request-cap diagnostic, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "suite_budget_exhausted") {
+		t.Fatalf("must NOT falsely claim suite_budget_exhausted when suite spent $0, got: %v", err)
 	}
 }

@@ -589,12 +589,13 @@ func (s *Server) handleToolCall(ctx context.Context, w io.Writer, req rpcRequest
 }
 
 const (
-	mcpCompactMaxWorkflowEntities         = 10
-	mcpCompactMaxWorkflowTransitions      = 15
-	mcpCompactMaxWorkflows                = 8
-	mcpCompactMaxWorkflowSteps            = 6
-	mcpCompactMaxWorkflowLocalTransitions = 6
-	mcpCompactMaxWorkflowGaps             = 10
+	mcpCompactMaxWorkflowEntities              = 10
+	mcpCompactMaxWorkflowTransitions           = 15
+	mcpCompactMaxWorkflows                     = 8
+	mcpCompactMaxWorkflowSteps                 = 6
+	mcpCompactMaxWorkflowLocalTransitions      = 6
+	mcpCompactMaxWorkflowGaps                  = 10
+	mcpCompactBusinessWorkflowTruncationNotice = `compact mode truncated business_workflows output; re-run with detail="full" for complete entities, transitions, workflows, and gaps`
 )
 
 func compactBusinessWorkflowMap(src *types.BusinessWorkflowMap) *types.BusinessWorkflowMap {
@@ -602,25 +603,44 @@ func compactBusinessWorkflowMap(src *types.BusinessWorkflowMap) *types.BusinessW
 		return nil
 	}
 	bw := types.CloneBusinessWorkflowMap(src)
+	truncated := false
 	if len(bw.Entities) > mcpCompactMaxWorkflowEntities {
 		bw.Entities = bw.Entities[:mcpCompactMaxWorkflowEntities:mcpCompactMaxWorkflowEntities]
+		truncated = true
 	}
 	if len(bw.StateTransitions) > mcpCompactMaxWorkflowTransitions {
 		bw.StateTransitions = bw.StateTransitions[:mcpCompactMaxWorkflowTransitions:mcpCompactMaxWorkflowTransitions]
+		truncated = true
 	}
 	if len(bw.Workflows) > mcpCompactMaxWorkflows {
 		bw.Workflows = bw.Workflows[:mcpCompactMaxWorkflows:mcpCompactMaxWorkflows]
+		truncated = true
 	}
 	for i := range bw.Workflows {
 		if len(bw.Workflows[i].Steps) > mcpCompactMaxWorkflowSteps {
 			bw.Workflows[i].Steps = bw.Workflows[i].Steps[:mcpCompactMaxWorkflowSteps:mcpCompactMaxWorkflowSteps]
+			truncated = true
 		}
 		if len(bw.Workflows[i].StateTransitions) > mcpCompactMaxWorkflowLocalTransitions {
 			bw.Workflows[i].StateTransitions = bw.Workflows[i].StateTransitions[:mcpCompactMaxWorkflowLocalTransitions:mcpCompactMaxWorkflowLocalTransitions]
+			truncated = true
 		}
 	}
 	if len(bw.Gaps) > mcpCompactMaxWorkflowGaps {
 		bw.Gaps = bw.Gaps[:mcpCompactMaxWorkflowGaps:mcpCompactMaxWorkflowGaps]
+		truncated = true
+	}
+	if truncated {
+		alreadyWarned := false
+		for _, w := range bw.Warnings {
+			if w == mcpCompactBusinessWorkflowTruncationNotice {
+				alreadyWarned = true
+				break
+			}
+		}
+		if !alreadyWarned {
+			bw.Warnings = append(bw.Warnings, mcpCompactBusinessWorkflowTruncationNotice)
+		}
 	}
 	return bw
 }
@@ -948,7 +968,7 @@ func toolDefinitions() []map[string]any {
 					"finding_ids":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Canonical or unambiguous finding IDs addressed by this task."},
 					"depends_on_task_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional upstream task_ids that must be satisfied before this task (acyclic DAG)."},
 					"affected_files":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative file paths expected to be modified and monitored for drift."},
-					"accepted_solution_keys":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional accepted solution or recommendation keys tracked by this improvement task."},
+					"accepted_solution_keys":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional creation-only (action='create') accepted solution or recommendation keys tracked by this improvement task; requires a linked decision_id (validated against that decision's accepted_recommendations or auto-inferred when singular) and is ignored on action='update'."},
 					"verification_mode":        map[string]any{"type": "string", "enum": []string{"server_command_and_review", "independent_review_only"}, "description": "Server-verification mode governing whether trusted commands are executed alongside independent re-review."},
 					"verify_command_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Trusted project verify_command IDs executed in isolated materialized workspace during action='verify' or task execution."},
 					"status":                   map[string]any{"type": "string", "enum": []string{"OPEN", "IN_PROGRESS", "IMPLEMENTED", "RE_REVIEW_PENDING", "VERIFIED", "REGRESSED", "DEFERRED"}, "description": "Target improvement task status for action='update' (VERIFIED and REGRESSED are server-owned via action='verify')."},
@@ -981,7 +1001,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_project",
-			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery with 7-factor opportunity ranking, 9-dimension System Impact Analysis, Continuous Improvement Scan, and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact, improve). Defaults to deterministic static analysis ($0) with optional adaptive task-aware tool-free model synthesis (use_model=true or adaptive_reasoning=true on understand/discover/impact); action='improve' is strictly read-only/static ($0) with in-memory auto-sync (never writes persistent graph state and rejects use_model/adaptive_reasoning/max_model_calls). Strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
+			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery with 7-factor opportunity ranking, 9-dimension System Impact Analysis, Continuous Improvement Scan, and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact, improve). Model reasoning on understand/discover/impact follows the operator-controlled default: fresh Collaborative/Autonomous `crossverify init` enables defaults.adaptive_project_reasoning=true with a $0.25 per-request budget (defaults.project_reasoning_budget_usd), while legacy configs omitting it and read-only mode remain $0 static-first. Callers can explicitly force zero-call $0 static-only execution via disable_model=true, use_model=false, or adaptive_reasoning=false (adaptive_reasoning=false takes precedence over use_model=true and returns static_only with disabled_by_caller). When configured, both the operator per-request ceiling (defaults.project_reasoning_budget_usd) and caller durable workspace ceiling (cost_budget_usd) apply atomically. Actions sync/invalidate/query/improve are strictly static ($0); action='improve' is strictly read-only/static ($0) with in-memory auto-sync (never writes persistent graph state and rejects use_model/adaptive_reasoning/max_model_calls). Strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1003,15 +1023,15 @@ func toolDefinitions() []map[string]any {
 					"auto_sync":               map[string]any{"type": "boolean", "description": "When true (default), automatically sync an absent or policy-drifted knowledge graph before understand/discover/impact (persisted) or improve (strictly in-memory only, never writes persistent graph state)."},
 					"task_type":               map[string]any{"type": "string", "enum": []string{"BUG_FIX", "FEATURE_IMPLEMENTATION", "FEATURE_EXTENSION", "REQUIREMENT_ANALYSIS", "ARCHITECTURE_REVIEW", "REFACTORING", "PERFORMANCE_OPTIMIZATION", "CODE_MAINTENANCE", "TEST_IMPROVEMENT", "DOCUMENTATION", "TECHNICAL_RESEARCH", "PRODUCT_IMPROVEMENT"}, "description": "Optional engineering task type adapting understanding/discovery scope, impact depth, and model reasoning depth to task complexity."},
 					"objective":               map[string]any{"type": "string", "description": "Optional short engineering objective used to classify task complexity and focus understand/discover/impact reasoning."},
-					"use_model":               map[string]any{"type": "boolean", "description": "Optional explicit tool-free model synthesis opt-in for understand/discover/impact (default false; explicit false overrides adaptive escalation; rejected on static-only sync/invalidate/query/improve)."},
-					"disable_model":           map[string]any{"type": "boolean", "description": "Optional hard opt-out forcing deterministic $0 static-only execution even if adaptive_reasoning or operator defaults are enabled."},
-					"adaptive_reasoning":      map[string]any{"type": "boolean", "description": "Optional task-aware adaptive reasoning opt-in (understand/discover/impact only; rejected on static-only sync/invalidate/query/improve): scales static vs single-model vs cross-family multi-model + rebuttal by task_type/objective and gracefully degrades to static-only if providers are unavailable."},
+					"use_model":               map[string]any{"type": "boolean", "description": "Optional explicit tool-free model synthesis opt-in/opt-out for understand/discover/impact (rejected when true on static-only sync/invalidate/query/improve). Omitting use_model inherits the operator default (adaptive enabled on fresh Collaborative/Autonomous init; $0 static-first on legacy/read-only configs). Passing explicit use_model=false forces $0 static_only (disabled_by_caller); explicit adaptive_reasoning=false takes precedence over use_model=true and also returns static_only with disabled_by_caller."},
+					"disable_model":           map[string]any{"type": "boolean", "description": "Optional hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller) even when adaptive_reasoning or operator defaults.adaptive_project_reasoning=true are enabled (cannot be combined with use_model=true)."},
+					"adaptive_reasoning":      map[string]any{"type": "boolean", "description": "Optional tri-state task-aware adaptive reasoning override for understand/discover/impact (rejected when true on static-only sync/invalidate/query/improve). When omitted, inherits operator defaults.adaptive_project_reasoning (true with $0.25 per-request defaults.project_reasoning_budget_usd on fresh Collaborative/Autonomous `crossverify init`; false/$0 static-first on legacy configs omitting it and read-only mode). When true, scales static vs single-model vs cross-family multi-model + rebuttal by task_type/objective and gracefully degrades to static-only if providers are unavailable. When false, explicitly opts out of all model calls (taking precedence even over use_model=true) and returns static_only with disabled_by_caller."},
 					"max_model_calls":         map[string]any{"type": "integer", "minimum": 0, "maximum": 16, "description": "Optional request-wide ceiling on outbound provider send attempts across concurrent workers, retries, failover, repair turns, and rebuttals (0 uses depth default; rejected when >0 on static-only sync/invalidate/query/improve)."},
-					"models":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit configured model aliases or provider/model IDs when use_model=true."},
-					"caller_family":           map[string]any{"type": "string", "description": "Optional caller model family for cross-family model selection when use_model=true."},
+					"models":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional explicit configured model aliases or provider/model IDs when model reasoning is enabled."},
+					"caller_family":           map[string]any{"type": "string", "description": "Optional caller model family for cross-family model selection when model reasoning is enabled."},
 					"reasoning_depth":         map[string]any{"type": "string", "enum": []string{"fast", "standard", "deep"}, "description": "Optional reasoning depth override (when unset, adapts from task_type/objective; deep enables independent multi-model analysis and bounded evidence-based rebuttal when multiple cross-family models are configured)."},
-					"cost_budget_usd":         map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative USD cost budget cap when use_model=true."},
-					"detail":                  map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default) or 'compact'."},
+					"cost_budget_usd":         map[string]any{"type": "number", "minimum": 0, "description": "Optional non-negative caller durable workspace USD cost ceiling tracked across model-enabled understand/discover/impact runs. Distinct from the operator's per-request ceiling (defaults.project_reasoning_budget_usd, $0.25 on fresh Collaborative/Autonomous init); when both are configured, both ceilings apply atomically."},
+					"detail":                  map[string]any{"type": "string", "enum": []string{"compact", "full"}, "description": "Optional response verbosity: 'full' (default, untruncated) or 'compact'. Compact mode bounds business_workflows lists (<=10 entities, <=15 global transitions, <=8 workflows, <=6 steps and <=6 local transitions per workflow, <=10 gaps) and appends a truncation warning pointing to detail='full' whenever business_workflows data is truncated."},
 				},
 				"required": []string{"action", "workspace_path"},
 			},

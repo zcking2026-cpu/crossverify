@@ -886,7 +886,7 @@ type ProjectReasoningPolicy struct {
 }
 
 // ResolveProjectReasoningPolicy is the single shared precedence resolver for project model reasoning:
-//  1. Hard opt-out (disable_model, explicit use_model=false, or adaptive_reasoning=false without use_model=true) -> $0 static_only.
+//  1. Hard opt-out (disable_model, explicit use_model=false, or explicit adaptive_reasoning=false) -> $0 static_only.
 //  2. Explicit use_model=true -> explicit_model (fail-closed on policy/egress/budget).
 //  3. Explicit adaptive_reasoning=true (or operator config defaults.adaptive_project_reasoning=true when unset)
 //     -> task-adaptive escalation with graceful degradation to static_only_degraded when providers are unavailable.
@@ -897,8 +897,8 @@ func ResolveProjectReasoningPolicy(in ProjectReasoningPolicyInput) ProjectReason
 		MaxModelCalls: in.MaxModelCalls,
 	}
 
-	// 1. Hard opt-out unconditionally wins (contradictory disable_model + use_model is rejected by request validation).
-	if in.DisableModel || in.UseModelExplicitFalse || (in.AdaptiveReasoning != nil && !*in.AdaptiveReasoning && !in.UseModel) {
+	// 1. Hard opt-out unconditionally wins (explicit adaptive_reasoning=false, use_model=false, or disable_model=true).
+	if in.DisableModel || in.UseModelExplicitFalse || (in.AdaptiveReasoning != nil && !*in.AdaptiveReasoning) {
 		out.SkipReason = "disabled_by_caller"
 		return out
 	}

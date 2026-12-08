@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -617,6 +620,7 @@ func TestPhase72CLIProjectNestedFieldsRenderingAndRedaction(t *testing.T) {
 					"owners=",
 					"responsibility:",
 					"Business Workflows: entities=1 | transitions=1 | workflows=1 | gaps=1 | scanned_files=19 | coverage_incomplete=true",
+					"State Transitions (1/1):",
 					"Top Workflows (1/1):",
 					"Workflow Gaps (1/1):",
 					"fix:",
@@ -625,6 +629,39 @@ func TestPhase72CLIProjectNestedFieldsRenderingAndRedaction(t *testing.T) {
 				} {
 					if !strings.Contains(out, want) {
 						t.Fatalf("%s text output missing %q:\n%s", tc.name, want, out)
+					}
+				}
+				if tc.detail == "full" {
+					for _, wantFull := range []string{
+						"Entities (1):",
+						"fields:",
+						"status_fields:",
+						"lifecycle_ops:",
+						"internal/orders/model.go:10",
+						"PENDING -> PAID-",
+						"via PayOrder-",
+						"[guard=",
+						"internal/orders/service.go:20",
+						"entities:",
+						"(external_call) [internal/billing/pay.go:42",
+						"cross_module_path: internal/api -> internal/orders-",
+						"error_and_compensation_paths: Refund-",
+						"relevant_tests: internal/orders/service_test.go#",
+						"internal/orders/service.go:30",
+					} {
+						if !strings.Contains(out, wantFull) {
+							t.Fatalf("%s full text output missing %q:\n%s", tc.name, wantFull, out)
+						}
+					}
+				} else {
+					for _, forbiddenCompact := range []string{
+						"cross_module_path:",
+						"error_and_compensation_paths:",
+						"relevant_tests:",
+					} {
+						if strings.Contains(out, forbiddenCompact) {
+							t.Fatalf("%s compact text output unexpectedly rendered verbose field %q:\n%s", tc.name, forbiddenCompact, out)
+						}
 					}
 				}
 			}
@@ -726,5 +763,332 @@ func TestPhase72CLIProjectNestedFieldsRenderingAndRedaction(t *testing.T) {
 	if !strings.Contains(origImprove.Improvement.SuppressedRecommendations[0].RejectionReason, bearerSentinel) ||
 		!strings.Contains(origImprove.Improvement.KnowledgeQuality.DefectHotspotModules[0], ghpSentinel) {
 		t.Fatal("printProjectResult mutated caller ImprovementReport")
+	}
+}
+
+func TestPhase7CLIProjectAdaptiveOptOutPrecheckProgressAndHelp(t *testing.T) {
+	isolateCLIGCOperatorEnv(t)
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f001demo\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	sessDir := t.TempDir()
+
+	// 1. Batch 1 F-001 CLI precheck alignment: explicit --adaptive-reasoning=false (and --adaptive=false)
+	//    combined with --use-model MUST NOT fail early requiring model config even when default config.yaml
+	//    does not exist, and MUST return $0 static_only with disabled_by_caller.
+	missingCfg := filepath.Join(t.TempDir(), "does_not_exist_config.yaml")
+	t.Setenv("CROSSVERIFY_CONFIG", missingCfg)
+
+	for _, tc := range []struct {
+		name string
+		flag string
+	}{
+		{name: "adaptive_reasoning_alias_false_with_use_model", flag: "--adaptive-reasoning=false"},
+		{name: "adaptive_false_with_use_model", flag: "--adaptive=false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := runProject(context.Background(), []string{
+				"discover",
+				"-w", ws,
+				"--sessions-dir", sessDir,
+				tc.flag,
+				"--use-model",
+				"--json",
+			}, &out, &errBuf)
+			if code != 0 {
+				t.Fatalf("%s expected exit 0 without config file, got %d stdout=%s stderr=%s", tc.name, code, out.String(), errBuf.String())
+			}
+			var resp transport.ProjectResponse
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatalf("%s invalid JSON: %v\nraw=%s", tc.name, err, out.String())
+			}
+			if resp.ModelReasoning != nil {
+				t.Fatalf("%s expected ModelReasoning=nil (static_only), got %+v", tc.name, resp.ModelReasoning)
+			}
+			if len(resp.ReasoningTrace) < 2 || resp.ReasoningTrace[1].Reason != "disabled_by_caller" {
+				t.Fatalf("%s expected disabled_by_caller trace, got %+v", tc.name, resp.ReasoningTrace)
+			}
+		})
+	}
+
+	// 2. Batch 1 F-003 CLI help text accuracy.
+	t.Run("project_help_accuracy", func(t *testing.T) {
+		var helpOut, helpErr bytes.Buffer
+		code := runProject(context.Background(), []string{"--help"}, &helpOut, &helpErr)
+		if code != 0 || helpErr.Len() != 0 {
+			t.Fatalf("project --help failed: code=%d err=%q", code, helpErr.String())
+		}
+		helpText := helpOut.String()
+		for _, want := range []string{
+			"defaults.adaptive_project_reasoning: true",
+			"$0.25",
+			"defaults.project_reasoning_budget_usd",
+			"read-only",
+			"$0 static-first",
+			"--disable-model",
+			"--use-model=false",
+			"--adaptive=false",
+			"--adaptive-reasoning=false",
+			"takes precedence over --use-model=true",
+			"disabled_by_caller",
+			"durable workspace",
+			"cost_budget_usd",
+			"apply atomically",
+			"business_workflows",
+		} {
+			if !strings.Contains(helpText, want) {
+				t.Fatalf("project --help missing %q:\n%s", want, helpText)
+			}
+		}
+	})
+
+	// 3. Batch 1 F-004 CLI progress callback for config-driven adaptive reasoning (NO explicit --use-model or --adaptive flag).
+	t.Run("config_driven_adaptive_progress_on_non_json", func(t *testing.T) {
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"finish_reason": "stop",
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"opportunities":[{"id":"m1","perspective":"reliability","title":"Add config validation","what_is_missing":"Validation","why_it_matters":"Prevents bad state","affected_workflow":"startup","consequence_if_unresolved":"Crash on startup","recommended_solution":"Validate inputs","estimated_cost":"low","expected_benefit":"Safer startup","evidence_refs":["main.go:1"],"epistemic_tier":"INFERRED","user_value":4,"engineering_impact":4,"implementation_cost":2,"technical_risk":1,"confidence":0.85}]}`,
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80},
+			})
+		}))
+		defer mock.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "adaptive_config.yaml")
+		cfgYAML := fmt.Sprintf(`defaults:
+  adaptive_project_reasoning: true
+  project_reasoning_budget_usd: 0.25
+providers:
+  mock-openai:
+    type: openai_compat
+    base_url: "%s"
+    api_key: test-key
+    api_format: openai_chat
+    request_timeout_seconds: 5
+    fallback_pricing_per_1m:
+      input_per_1m: 1.0
+      output_per_1m: 2.0
+models:
+  - alias: gpt-rev
+    provider: mock-openai
+    engine: multi-provider
+    model: gpt-reviewer
+    family: openai
+    api_format: openai_chat
+`, mock.URL)
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write adaptive_config.yaml: %v", err)
+		}
+
+		// Non-JSON mode reports progress to stderr even without explicit --use-model or --adaptive flags.
+		var out, errBuf bytes.Buffer
+		code := runProject(context.Background(), []string{
+			"discover",
+			"-w", ws,
+			"--sessions-dir", sessDir,
+			"--config", cfgPath,
+			"--task-type", "FEATURE_IMPLEMENTATION",
+			"--objective", "Check startup resilience",
+		}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("config-driven adaptive discover (text) failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "[round ") {
+			t.Fatalf("expected CLI progress output on stderr for config-driven adaptive reasoning, got stderr=%q stdout=%s", errBuf.String(), out.String())
+		}
+
+		// JSON mode must NOT emit progress lines to stderr.
+		out.Reset()
+		errBuf.Reset()
+		code = runProject(context.Background(), []string{
+			"discover",
+			"-w", ws,
+			"--sessions-dir", sessDir,
+			"--config", cfgPath,
+			"--task-type", "ARCHITECTURE_REVIEW",
+			"--objective", "Inspect JSON mode progress silence",
+			"--json",
+		}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("config-driven adaptive discover (json) failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if strings.Contains(errBuf.String(), "[round ") {
+			t.Fatalf("expected no CLI progress lines in --json mode, got stderr=%q", errBuf.String())
+		}
+	})
+}
+
+func TestPhase72CLIProjectBusinessWorkflowsFullVsCompactCaps(t *testing.T) {
+	entities := make([]types.BusinessEntitySummary, 12)
+	for i := range entities {
+		entities[i] = types.BusinessEntitySummary{
+			ID:            fmt.Sprintf("ent_%02d", i),
+			Name:          fmt.Sprintf("OrderEntity%02d", i),
+			Module:        "internal/orders",
+			Path:          fmt.Sprintf("internal/orders/entity_%02d.go", i),
+			Fields:        []string{fmt.Sprintf("Field%02d", i)},
+			StatusFields:  []string{"Status"},
+			States:        []string{"DRAFT", "SETTLED"},
+			LifecycleOps:  []string{fmt.Sprintf("Settle%02d", i)},
+			EvidenceRefs:  []string{fmt.Sprintf("internal/orders/entity_%02d.go:10", i)},
+			EpistemicTier: types.EpistemicStronglySupported,
+		}
+	}
+	transitions := make([]types.BusinessStateTransition, 12)
+	for i := range transitions {
+		transitions[i] = types.BusinessStateTransition{
+			Entity:        fmt.Sprintf("OrderEntity%02d", i),
+			FromState:     fmt.Sprintf("S%02d", i),
+			ToState:       fmt.Sprintf("S%02d", i+1),
+			TriggerSymbol: fmt.Sprintf("Advance%02d", i),
+			GuardSummary:  fmt.Sprintf("guard_%02d", i),
+			EvidenceRef:   fmt.Sprintf("internal/orders/trans.go:%d", i+1),
+			EpistemicTier: types.EpistemicStronglySupported,
+		}
+	}
+	workflows := make([]types.BusinessWorkflow, 10)
+	for i := range workflows {
+		steps := make([]types.BusinessWorkflowStep, 9)
+		for s := range steps {
+			steps[s] = types.BusinessWorkflowStep{
+				Symbol:      fmt.Sprintf("WF%02dStep%02d", i, s),
+				Module:      "internal/orders",
+				Kind:        "business_logic",
+				EvidenceRef: fmt.Sprintf("internal/orders/wf_%02d.go:%d", i, s+1),
+			}
+		}
+		workflows[i] = types.BusinessWorkflow{
+			ID:              fmt.Sprintf("wf_%02d", i),
+			Name:            fmt.Sprintf("CheckoutWorkflow%02d", i),
+			Entrypoint:      fmt.Sprintf("POST /orders/%02d", i),
+			Entities:        []string{fmt.Sprintf("OrderEntity%02d", i)},
+			Steps:           steps,
+			CrossModulePath: []string{"internal/api", fmt.Sprintf("internal/svc_%02d", i)},
+			StateTransitions: []types.BusinessStateTransition{{
+				Entity:        "Order",
+				FromState:     "OPEN",
+				ToState:       "CLOSED",
+				TriggerSymbol: fmt.Sprintf("CloseWF%02d", i),
+				EvidenceRef:   fmt.Sprintf("internal/orders/close_%02d.go:7", i),
+				EpistemicTier: types.EpistemicInferred,
+			}},
+			ErrorAndCompensationPaths: []string{fmt.Sprintf("Compensate%02d", i)},
+			RelevantTests:             []string{fmt.Sprintf("internal/orders/wf_%02d_test.go", i)},
+			EpistemicTier:             types.EpistemicStronglySupported,
+		}
+	}
+	gaps := make([]types.BusinessWorkflowGap, 12)
+	for i := range gaps {
+		gaps[i] = types.BusinessWorkflowGap{
+			ID:             fmt.Sprintf("gap_%02d", i),
+			Kind:           types.WorkflowGapMissingIdempotency,
+			WorkflowID:     "wf_00",
+			Entity:         "OrderEntity00",
+			Title:          fmt.Sprintf("Missing idempotency guard %02d", i),
+			Severity:       "high",
+			EpistemicTier:  types.EpistemicInferred,
+			EvidenceRefs:   []string{fmt.Sprintf("internal/orders/gap_%02d.go:15", i)},
+			RecommendedFix: fmt.Sprintf("Require idempotency key %02d", i),
+		}
+	}
+
+	resp := &transport.ProjectResponse{
+		Action:        transport.ProjectActionUnderstand,
+		WorkspaceHash: "ws_bw_caps",
+		Understanding: &types.ProjectUnderstanding{
+			WorkspaceHash: "ws_bw_caps",
+			BusinessWorkflows: &types.BusinessWorkflowMap{
+				Entities:         entities,
+				StateTransitions: transitions,
+				Workflows:        workflows,
+				Gaps:             gaps,
+				ScannedFileCount: 42,
+			},
+		},
+	}
+
+	// 1. Full text mode renders ALL items and ALL extracted fields without truncation.
+	var fullBuf bytes.Buffer
+	printProjectResult(&fullBuf, resp, "full", false)
+	fullOut := fullBuf.String()
+	for _, want := range []string{
+		"Entities (12):",
+		"OrderEntity11",
+		"Field11",
+		"internal/orders/entity_11.go:10",
+		"State Transitions (12/12):",
+		"OrderEntity11: S11 -> S12 via Advance11 [guard=guard_11] (internal/orders/trans.go:12)",
+		"Top Workflows (10/10):",
+		"CheckoutWorkflow09",
+		"WF09Step08(business_logic) [internal/orders/wf_09.go:9]",
+		"cross_module_path: internal/api -> internal/svc_09",
+		"transitions: Order: OPEN -> CLOSED via CloseWF09 (internal/orders/close_09.go:7)",
+		"error_and_compensation_paths: Compensate09",
+		"relevant_tests: internal/orders/wf_09_test.go",
+		"Workflow Gaps (12/12):",
+		"gap_11",
+		"internal/orders/gap_11.go:15",
+		"Require idempotency key 11",
+	} {
+		if !strings.Contains(fullOut, want) {
+			t.Fatalf("full text output missing %q:\n%s", want, fullOut)
+		}
+	}
+	if strings.Contains(fullOut, " more)") {
+		t.Fatalf("full text output must not truncate items with '(+N more)':\n%s", fullOut)
+	}
+
+	// 2. Compact text mode applies concise caps cleanly.
+	var compactBuf bytes.Buffer
+	printProjectResult(&compactBuf, resp, "compact", false)
+	compactOut := compactBuf.String()
+	for _, want := range []string{
+		"Entities: OrderEntity00",
+		"(+7 more)",
+		"State Transitions (5/12):",
+		"Advance04",
+		"Top Workflows (4/10):",
+		"CheckoutWorkflow03",
+		"(+3 more)",
+		"Workflow Gaps (5/12):",
+		"gap_04",
+	} {
+		if !strings.Contains(compactOut, want) {
+			t.Fatalf("compact text output missing %q:\n%s", want, compactOut)
+		}
+	}
+	for _, forbidden := range []string{
+		"OrderEntity05",
+		"Advance05",
+		"CheckoutWorkflow04",
+		"WF00Step06",
+		"gap_05",
+		"cross_module_path:",
+		"error_and_compensation_paths:",
+		"relevant_tests:",
+	} {
+		if strings.Contains(compactOut, forbidden) {
+			t.Fatalf("compact text output unexpectedly included capped/verbose item %q:\n%s", forbidden, compactOut)
+		}
+	}
+
+	// 3. Non-mutation check.
+	if len(resp.Understanding.BusinessWorkflows.Entities) != 12 ||
+		len(resp.Understanding.BusinessWorkflows.StateTransitions) != 12 ||
+		len(resp.Understanding.BusinessWorkflows.Workflows) != 10 ||
+		len(resp.Understanding.BusinessWorkflows.Workflows[0].Steps) != 9 ||
+		len(resp.Understanding.BusinessWorkflows.Gaps) != 12 {
+		t.Fatal("printProjectResult mutated caller BusinessWorkflowMap")
 	}
 }

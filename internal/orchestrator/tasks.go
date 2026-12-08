@@ -24,6 +24,7 @@ import (
 
 	"crossverify/internal/collab"
 	"crossverify/internal/config"
+	"crossverify/internal/intel"
 	"crossverify/internal/pathutil"
 	"crossverify/internal/persistence"
 	"crossverify/internal/sandbox"
@@ -721,11 +722,17 @@ func (tc *tasksCoordinator) createTask(
 							}
 						}
 						if canonicalMatch == "" {
+							var foldMatches []string
 							for _, recKey := range acceptedRecs {
 								if strings.EqualFold(recKey, k) {
-									canonicalMatch = recKey
-									break
+									foldMatches = append(foldMatches, recKey)
 								}
+							}
+							if len(foldMatches) > 1 {
+								return fmt.Errorf("ambiguous case-insensitive accepted_solution_keys match for %q in decision %q accepted_recommendations: %v", k, decID, foldMatches)
+							}
+							if len(foldMatches) == 1 {
+								canonicalMatch = foldMatches[0]
 							}
 						}
 						if canonicalMatch == "" {
@@ -1588,6 +1595,39 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		}
 		curTask.VerificationProofs = append(curTask.VerificationProofs, proofs...)
 		curTask.VerificationProofs = append(curTask.VerificationProofs, commitProof)
+		if sandbox.IsV2WorkspaceFingerprint(commitSnap.fullSnapshotSHA) && commitSnap.fullSnapshotSHA != commitImplSHA {
+			curTask.VerificationProofs = append(curTask.VerificationProofs, types.TaskVerificationProof{
+				Kind:           "workspace_live_recheck",
+				SnapshotSHA:    commitSnap.fullSnapshotSHA,
+				TaskRevision:   curTask.Revision,
+				ServerObserved: true,
+				Summary:        fmt.Sprintf("live workspace snapshot %s matches verified commit state", truncateHex(commitSnap.fullSnapshotSHA)),
+				RecordedAt:     commitNow,
+			})
+		}
+		if codeInvSHA, complete, cerr := intel.ComputeCodeInventorySHA256(sb, transport.DefaultProjectMaxFiles); cerr == nil && complete && strings.TrimSpace(codeInvSHA) != "" {
+			codeInvSHA = strings.TrimSpace(codeInvSHA)
+			curTask.VerificationProofs = append(curTask.VerificationProofs, types.TaskVerificationProof{
+				Kind:           "code_inventory_recheck",
+				SnapshotSHA:    codeInvSHA,
+				TaskRevision:   curTask.Revision,
+				ServerObserved: true,
+				Summary:        fmt.Sprintf("live code inventory %s verified at commit gate", truncateHex(codeInvSHA)),
+				RecordedAt:     commitNow,
+			})
+		}
+		if linkedDec := findDecisionByID(st.Decisions, curTask.DecisionID); linkedDec != nil && len(linkedDec.ContractBaseline) > 0 {
+			if citedDigest, ok := computeCitedEvidenceDigest(sb, linkedDec.ContractBaseline); ok && citedDigest != "" {
+				curTask.VerificationProofs = append(curTask.VerificationProofs, types.TaskVerificationProof{
+					Kind:           "cited_evidence_recheck",
+					SnapshotSHA:    citedDigest,
+					TaskRevision:   curTask.Revision,
+					ServerObserved: true,
+					Summary:        fmt.Sprintf("live cited contract/evidence digest %s verified at commit gate", truncateHex(citedDigest)),
+					RecordedAt:     commitNow,
+				})
+			}
+		}
 		curTask.History = append(curTask.History, types.TaskTransition{
 			FromStatus:   prevStatus,
 			ToStatus:     types.TaskVerified,
@@ -2540,6 +2580,19 @@ func mergeCommandIDs(primary, extra []string) []string {
 	merged := append([]string{}, primary...)
 	merged = append(merged, extra...)
 	return normalizeCommandIDList(merged)
+}
+
+func findDecisionByID(decisions []types.DecisionRecord, decisionID string) *types.DecisionRecord {
+	targetID := strings.TrimSpace(decisionID)
+	if targetID == "" {
+		return nil
+	}
+	for i := range decisions {
+		if decisions[i].ID == targetID {
+			return &decisions[i]
+		}
+	}
+	return nil
 }
 
 func decisionAuthorForTask(decisions []types.DecisionRecord, decisionID string) string {

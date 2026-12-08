@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"crossverify/internal/config"
@@ -158,6 +159,18 @@ func runEvalLive(ctx context.Context, cfgPath, benchmarksDir string, budgetUSD f
 			ma.StopReason, ma.BoundViolated, ma.RegressionPairedApplicable, ma.TotalCostUSD, ma.UncertainCostUSD, ma.TotalLatencyMs)
 		if ma.BoundViolated && strings.TrimSpace(ma.BoundViolationReason) != "" {
 			writeRedactedf(stdout, "  BoundViolation: %s\n", ma.BoundViolationReason)
+		}
+		if len(ma.ProjectDiagnostics) > 0 {
+			diagKeys := make([]string, 0, len(ma.ProjectDiagnostics))
+			for k := range ma.ProjectDiagnostics {
+				diagKeys = append(diagKeys, k)
+			}
+			sort.Strings(diagKeys)
+			for _, k := range diagKeys {
+				if msg := strings.TrimSpace(ma.ProjectDiagnostics[k]); msg != "" {
+					writeRedactedf(stdout, "  ProjectDiagnostic[%s]: %s\n", k, msg)
+				}
+			}
 		}
 		if ma.DeltaSummary != nil {
 			d := ma.DeltaSummary
