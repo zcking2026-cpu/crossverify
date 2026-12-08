@@ -209,8 +209,8 @@ func Charge(inv *Invoice) error { return nil }
 	for _, gap := range u.KnownGaps {
 		if strings.Contains(gap.Statement, "pkg/billing") && strings.Contains(gap.Statement, "no test") {
 			foundUntestedBilling = true
-			if gap.EpistemicTier != types.EpistemicConfirmed {
-				t.Errorf("untested module gap on clean Go AST graph should be CONFIRMED, got %s", gap.EpistemicTier)
+			if gap.EpistemicTier != types.EpistemicStronglySupported {
+				t.Errorf("absence-derived untested module gap on clean Go AST graph must cap at STRONGLY_SUPPORTED (never CONFIRMED), got %s", gap.EpistemicTier)
 			}
 		}
 		if strings.Contains(gap.Statement, "Quantum ledger") {

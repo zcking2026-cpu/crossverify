@@ -54,13 +54,25 @@ func normalizeConfirmationCategory(raw string) string {
 		return consequentialReasonMajorArchitecture
 	case "external_publish_or_deploy", consequentialReasonExternalDeploy:
 		return consequentialReasonExternalDeploy
-	case consequentialReasonScopeExpansion:
+	case "outside_workspace", consequentialReasonScopeExpansion:
 		return consequentialReasonScopeExpansion
 	case consequentialReasonRestrictedActions, "restricted_paths":
 		return consequentialReasonRestrictedActions
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
+}
+
+func isOutsideWorkspacePath(rawPath string) bool {
+	slashed := strings.ReplaceAll(strings.TrimSpace(rawPath), "\\", "/")
+	if slashed == "" {
+		return false
+	}
+	if strings.HasPrefix(slashed, "/") || (len(slashed) >= 2 && slashed[1] == ':') {
+		return true
+	}
+	cleaned := path.Clean(slashed)
+	return cleaned == ".." || strings.HasPrefix(cleaned, "../")
 }
 
 func isMigrationOrSchemaPath(relSlash string) bool {
@@ -75,12 +87,31 @@ func isMigrationOrSchemaPath(relSlash string) bool {
 
 func isCoreArchitecturePath(relSlash string) bool {
 	low := strings.ToLower(normalizeRelSlash(relSlash))
-	return low == "go.mod" ||
-		strings.HasSuffix(low, "/go.mod") ||
-		low == "internal/types" ||
-		strings.HasPrefix(low, "internal/types/") ||
-		low == "internal/transport" ||
-		strings.HasPrefix(low, "internal/transport/")
+	if low == "" || low == "." {
+		return false
+	}
+	base := path.Base(low)
+	switch base {
+	case "go.mod", "go.sum", "package.json", "pnpm-lock.yaml", "cargo.toml", "pyproject.toml", "requirements.txt":
+		return true
+	}
+	for _, dir := range []string{
+		"schema",
+		"migrations",
+		"proto",
+		"internal/types",
+		"internal/transport",
+		"src/types",
+	} {
+		if low == dir || strings.HasPrefix(low, dir+"/") || strings.Contains(low, "/"+dir+"/") {
+			return true
+		}
+	}
+	return low == "api/schema" ||
+		strings.HasPrefix(low, "api/schema/") ||
+		strings.HasPrefix(low, "api/schema.") ||
+		strings.Contains(low, "/api/schema/") ||
+		strings.HasSuffix(low, "/api/schema")
 }
 
 func topLevelModuleKey(relSlash string) string {
@@ -226,6 +257,13 @@ func detectConsequentialOperationsWithRestricted(
 			allowed[norm] = true
 		}
 		for _, p := range targetPaths {
+			if isOutsideWorkspacePath(p) {
+				reasons = append(reasons, consequentialReasonScopeExpansion)
+				break
+			}
+			if len(allowed) == 0 {
+				continue
+			}
 			key := normalizeRelSlash(p)
 			if runtime.GOOS == "windows" {
 				key = strings.ToLower(key)
@@ -258,8 +296,42 @@ func canReuseTaskAttemptID(ae *types.TaskExecutionAttempt) bool {
 		return false
 	}
 	switch ae.Status {
-	case types.TaskExecPlanned, types.TaskExecPaused, types.TaskExecAwaitingConfirmation:
+	case types.TaskExecPlanned,
+		types.TaskExecStaged,
+		types.TaskExecTested,
+		types.TaskExecPaused,
+		types.TaskExecAwaitingConfirmation:
 		return true
+	default:
+		return false
+	}
+}
+
+// isActiveStagedExecution is the single shared staged-ownership predicate used by both routing
+// and lifecycle transactions for pause/resume/cancel. It returns true ONLY when exec represents
+// active/in-progress staged work or unresolved promotion/quarantine state; retained terminal
+// records (FAILED, CANCELLED, PROMOTED, ROLLED_BACK, INTERRUPTED, reconciled ROLLBACK_CONFLICT)
+// return false so they remain preserved for diagnostics without blocking metadata-only actions.
+func isActiveStagedExecution(exec *types.TaskExecutionAttempt) bool {
+	if exec == nil {
+		return false
+	}
+	if exec.PromotionIntent != nil &&
+		(exec.PromotionIntent.Status == types.PromotionIntentPromoting ||
+			exec.PromotionIntent.Status == types.PromotionIntentInterrupted) {
+		return true
+	}
+	switch exec.Status {
+	case types.TaskExecPlanned,
+		types.TaskExecStaged,
+		types.TaskExecTested,
+		types.TaskExecAwaitingConfirmation,
+		types.TaskExecPaused,
+		types.TaskExecPromoting,
+		types.TaskExecPromotionInterrupted:
+		return true
+	case types.TaskExecRollbackConflict:
+		return exec.CompletedAt == nil
 	default:
 		return false
 	}
@@ -330,6 +402,102 @@ func checkTasksReplayOp(st *persistence.CollabState, opKey, idempFP, rawKey stri
 	return &cp, true, nil
 }
 
+func resolveTaskMaxDiagnosisIterations(reqMax int, task types.ImprovementTask) int {
+	if reqMax > 0 {
+		return reqMax
+	}
+	if task.ActiveExecution != nil && task.ActiveExecution.MaxDiagnosisIterations > 0 {
+		return task.ActiveExecution.MaxDiagnosisIterations
+	}
+	for i := len(task.ExecutionHistory) - 1; i >= 0; i-- {
+		if task.ExecutionHistory[i].MaxDiagnosisIterations > 0 {
+			return task.ExecutionHistory[i].MaxDiagnosisIterations
+		}
+	}
+	return 0
+}
+
+func currentTaskDiagnosisIterations(task types.ImprovementTask) int {
+	maxSeen := 0
+	failedCount := 0
+	if task.ActiveExecution != nil && task.ActiveExecution.DiagnosisIterations > maxSeen {
+		maxSeen = task.ActiveExecution.DiagnosisIterations
+	}
+	for _, h := range task.ExecutionHistory {
+		if h.DiagnosisIterations > maxSeen {
+			maxSeen = h.DiagnosisIterations
+		}
+		if h.Status == types.TaskExecFailed {
+			failedCount++
+		}
+	}
+	if task.ActiveExecution != nil && task.ActiveExecution.Status == types.TaskExecFailed && failedCount == 0 {
+		failedCount = 1
+	}
+	if failedCount > maxSeen {
+		return failedCount
+	}
+	return maxSeen
+}
+
+func truncateDiagnosisOutputTail(raw string, maxBytes int) string {
+	clean := strings.TrimSpace(redactSecretString(raw))
+	if clean == "" || maxBytes <= 0 {
+		return ""
+	}
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	lines := strings.Split(clean, "\n")
+	var nonEmpty []string
+	for _, line := range lines {
+		if t := strings.TrimSpace(line); t != "" {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return ""
+	}
+	joined := strings.Join(nonEmpty, " | ")
+	if len(joined) > maxBytes {
+		joined = "..." + joined[len(joined)-(maxBytes-3):]
+	}
+	return joined
+}
+
+func buildTaskFailureDiagnosisSummary(
+	taskID, attemptID string,
+	diagIter, maxDiag int,
+	cmdResults []types.ExecutedCommandResult,
+	cause error,
+) string {
+	var parts []string
+	iterLabel := fmt.Sprintf("diagnosis iteration %d", diagIter)
+	if maxDiag > 0 {
+		iterLabel = fmt.Sprintf("diagnosis iteration %d/%d", diagIter, maxDiag)
+	}
+	parts = append(parts, fmt.Sprintf("Task %s attempt %s failed (%s)", taskID, fallbackTaskDetail(attemptID, "-"), iterLabel))
+
+	var cmdNotes []string
+	for _, cr := range cmdResults {
+		if cr.Status == "executed" && cr.ExitCode == 0 {
+			continue
+		}
+		note := fmt.Sprintf("cmd=%s status=%s exit=%d", fallbackTaskDetail(cr.CommandID, "-"), fallbackTaskDetail(cr.Status, "-"), cr.ExitCode)
+		if r := strings.TrimSpace(redactSecretString(cr.Reason)); r != "" {
+			note += fmt.Sprintf(" reason=%s", r)
+		}
+		if tail := truncateDiagnosisOutputTail(cr.Output, 240); tail != "" {
+			note += fmt.Sprintf(" output=%q", tail)
+		}
+		cmdNotes = append(cmdNotes, note)
+	}
+	if len(cmdNotes) > 0 {
+		parts = append(parts, strings.Join(cmdNotes, "; "))
+	} else if cause != nil && strings.TrimSpace(cause.Error()) != "" {
+		parts = append(parts, redactSecretString(cause.Error()))
+	}
+	return redactSecretString(strings.Join(parts, ": "))
+}
+
 func buildExecTasksResponse(
 	auditID string,
 	cs *persistence.CollabState,
@@ -350,6 +518,9 @@ func buildExecTasksResponse(
 	if activeExec != nil {
 		cp := types.CloneTaskExecutionAttempt(*activeExec)
 		resp.ActiveExecution = &cp
+		if len(cp.CommandResults) > 0 && len(resp.CommandResults) == 0 {
+			resp.CommandResults = redactCommandResults(cp.CommandResults)
+		}
 	}
 	resp.ConfirmationRequired = confirmationRequired
 	if len(recoveryEntries) > 0 {
@@ -427,6 +598,9 @@ func (tc *tasksCoordinator) planTask(
 	}
 	if req.ExpectedRevision == 0 {
 		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task plan", collab.ErrTaskRevisionMismatch)
+	}
+	if req.MaxDiagnosisIterations < 0 {
+		return nil, errors.New("max_diagnosis_iterations must be >= 0")
 	}
 
 	effectiveMode, err := resolveEffectiveTaskAutonomyMode(tc.cfg, sess, req.AutonomyMode)
@@ -519,6 +693,11 @@ func (tc *tasksCoordinator) planTask(
 		}
 
 		consequentialReasons := detectConsequentialOperationsWithRestricted(normEdits, targetPaths, preTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor, tc.cfg.Autonomy.RestrictedPaths)
+		maxDiag := resolveTaskMaxDiagnosisIterations(req.MaxDiagnosisIterations, preTask)
+		prevDiag := currentTaskDiagnosisIterations(preTask)
+		if maxDiag > 0 && prevDiag >= maxDiag {
+			return nil, fmt.Errorf("diagnosis iteration budget exhausted for task %s (%d/%d iterations used)", preTask.ID, prevDiag, maxDiag)
+		}
 		attemptID, err := newExecutionAttemptID()
 		if err != nil {
 			return nil, err
@@ -581,6 +760,11 @@ func (tc *tasksCoordinator) planTask(
 			}
 
 			now := time.Now().UTC()
+			effMaxDiag := resolveTaskMaxDiagnosisIterations(req.MaxDiagnosisIterations, *t)
+			effPrevDiag := currentTaskDiagnosisIterations(*t)
+			if effMaxDiag > 0 && effPrevDiag >= effMaxDiag {
+				return fmt.Errorf("diagnosis iteration budget exhausted for task %s (%d/%d iterations used)", t.ID, effPrevDiag, effMaxDiag)
+			}
 			t.Revision++
 			t.UpdatedAt = now
 			confRequired := len(consequentialReasons) > 0
@@ -595,7 +779,8 @@ func (tc *tasksCoordinator) planTask(
 				TargetFiles:            slices.Clone(targetPaths),
 				Edits:                  types.CloneFileEditOps(normEdits),
 				VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
-				MaxDiagnosisIterations: req.MaxDiagnosisIterations,
+				DiagnosisIterations:    effPrevDiag,
+				MaxDiagnosisIterations: effMaxDiag,
 				ConsequentialReasons:   slices.Clone(consequentialReasons),
 				ConfirmationRequired:   confRequired,
 				StartedAt:              now,
@@ -674,12 +859,141 @@ func (tc *tasksCoordinator) resumeTask(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(req.TaskID) == "" {
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
 		return nil, errors.New("task_id is required for action=resume")
 	}
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
+		preCS, err := tc.loadAndLazyIngest(auditID, sess)
+		if err != nil {
+			return nil, err
+		}
+		if replayedTask, ok, rerr := checkTasksReplayOp(preCS, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+			return nil, rerr
+		} else if ok {
+			var activeOut *types.TaskExecutionAttempt
+			var confReq bool
+			if replayedTask.ActiveExecution != nil {
+				cp := types.CloneTaskExecutionAttempt(*replayedTask.ActiveExecution)
+				activeOut = &cp
+				confReq = cp.Status == types.TaskExecAwaitingConfirmation && cp.ConfirmationRequired
+			}
+			return buildExecTasksResponse(auditID, preCS, replayedTask, detailMode, true, nil, nil, activeOut, confReq, nil), nil
+		}
+		idx := findTaskIdxByID(preCS.Tasks, taskID)
+		if idx < 0 {
+			return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		if !isActiveStagedExecution(preCS.Tasks[idx].ActiveExecution) {
+			return tc.resumeMetadataOnlyTask(auditID, sess, req, detailMode, opKey, idempFP)
+		}
 		return tc.executeTaskAttempt(ctx, auditID, sess, req, detailMode, opKey, idempFP, true)
 	})
+}
+
+func (tc *tasksCoordinator) resumeMetadataOnlyTask(
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode, opKey, idempFP string,
+) (*transport.TasksResponse, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	if req.ExpectedRevision == 0 {
+		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task resume", collab.ErrTaskRevisionMismatch)
+	}
+	if reqAtt := strings.TrimSpace(req.AttemptID); reqAtt != "" {
+		return nil, fmt.Errorf("task %s has no active execution attempt %q to resume", taskID, reqAtt)
+	}
+	if len(req.Edits) > 0 {
+		return nil, errors.New("cannot supply staged edits to metadata-only resume when no active execution exists; use action=execute or plan")
+	}
+	if err := ensureTaskLeaseSafeForMetadataChange(tc.effectiveExecLeaseStore(), sess, auditID, taskID, "resume"); err != nil {
+		return nil, err
+	}
+	var (
+		updatedTask *types.ImprovementTask
+		replayed    bool
+	)
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
+		if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+			return rerr
+		} else if ok {
+			updatedTask = replayT
+			replayed = true
+			return nil
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+		}
+		ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
+		idx := findTaskIdxByID(st.Tasks, taskID)
+		if idx < 0 {
+			return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		t := &st.Tasks[idx]
+		if isActiveStagedExecution(t.ActiveExecution) {
+			return fmt.Errorf("%w: task %s gained an active execution attempt concurrently", collab.ErrTaskRevisionMismatch, t.ID)
+		}
+		if req.ExpectedRevision == 0 || t.Revision != req.ExpectedRevision {
+			return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
+		}
+		if t.Status == types.TaskVerified || t.Status == types.TaskRegressed {
+			return fmt.Errorf("cannot resume task %s in server-owned status %s; re-open explicitly via update(status=OPEN|IN_PROGRESS) first", t.ID, t.Status)
+		}
+		if t.HostLifecycleStatus != "paused" {
+			return fmt.Errorf("task %s has no active execution attempt and host_lifecycle_status is %q (expected \"paused\")", t.ID, t.HostLifecycleStatus)
+		}
+
+		now := time.Now().UTC()
+		reason := redactSecretString(strings.TrimSpace(req.Reason))
+		t.HostLifecycleStatus = "active"
+		t.HostLifecycleReason = reason
+		t.Revision++
+		t.UpdatedAt = now
+		histReason := "host lifecycle resumed"
+		if reason != "" {
+			histReason += ": " + reason
+		}
+		t.History = append(t.History, types.TaskTransition{
+			FromStatus:   t.Status,
+			ToStatus:     t.Status,
+			TaskRevision: t.Revision,
+			Actor:        "primary",
+			Reason:       histReason,
+			RecordedAt:   now,
+		})
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         t.ID,
+				Status:             "applied",
+				RecordedAt:         now,
+			}
+		}
+
+		cpTask := types.CloneImprovementTask(*t)
+		updatedTask = &cpTask
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var warnings []string
+	if updatedTask != nil && updatedCS != nil {
+		if unmet := computeUnmetDependencies(updatedCS.Tasks, *updatedTask); len(unmet) > 0 {
+			warnings = append(warnings, fmt.Sprintf("task %s resumed while dependencies remain unverified (%s)", updatedTask.ID, strings.Join(unmet, ", ")))
+		}
+	}
+	return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, warnings), nil
 }
 
 func (tc *tasksCoordinator) pauseTask(
@@ -701,6 +1015,28 @@ func (tc *tasksCoordinator) pauseTask(
 	}
 
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
+		preCS, err := tc.loadAndLazyIngest(auditID, sess)
+		if err != nil {
+			return nil, err
+		}
+		if replayedTask, ok, rerr := checkTasksReplayOp(preCS, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+			return nil, rerr
+		} else if ok {
+			var pausedAttempt *types.TaskExecutionAttempt
+			if replayedTask.ActiveExecution != nil {
+				cp := types.CloneTaskExecutionAttempt(*replayedTask.ActiveExecution)
+				pausedAttempt = &cp
+			}
+			return buildExecTasksResponse(auditID, preCS, replayedTask, detailMode, true, nil, nil, pausedAttempt, false, nil), nil
+		}
+		idx := findTaskIdxByID(preCS.Tasks, taskID)
+		if idx < 0 {
+			return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		if !isActiveStagedExecution(preCS.Tasks[idx].ActiveExecution) {
+			return tc.pauseMetadataOnlyTask(auditID, sess, req, detailMode, opKey, idempFP)
+		}
+
 		wsHash, werr := resolveTaskWorkspaceHashStrict(sess, "pause")
 		if werr != nil {
 			return nil, werr
@@ -738,7 +1074,7 @@ func (tc *tasksCoordinator) pauseTask(
 			if t.Revision != req.ExpectedRevision {
 				return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
 			}
-			if t.ActiveExecution == nil {
+			if !isActiveStagedExecution(t.ActiveExecution) {
 				return fmt.Errorf("task %s has no active execution attempt to pause", t.ID)
 			}
 			ae := t.ActiveExecution
@@ -793,6 +1129,103 @@ func (tc *tasksCoordinator) pauseTask(
 	})
 }
 
+func (tc *tasksCoordinator) pauseMetadataOnlyTask(
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode, opKey, idempFP string,
+) (*transport.TasksResponse, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	if req.ExpectedRevision == 0 {
+		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task pause", collab.ErrTaskRevisionMismatch)
+	}
+	if reqAtt := strings.TrimSpace(req.AttemptID); reqAtt != "" {
+		return nil, fmt.Errorf("task %s has no active execution attempt %q to pause", taskID, reqAtt)
+	}
+	if err := ensureTaskLeaseSafeForMetadataChange(tc.effectiveExecLeaseStore(), sess, auditID, taskID, "pause"); err != nil {
+		return nil, err
+	}
+	var (
+		updatedTask *types.ImprovementTask
+		replayed    bool
+	)
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
+		if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+			return rerr
+		} else if ok {
+			updatedTask = replayT
+			replayed = true
+			return nil
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+		}
+		ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
+		idx := findTaskIdxByID(st.Tasks, taskID)
+		if idx < 0 {
+			return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		t := &st.Tasks[idx]
+		if isActiveStagedExecution(t.ActiveExecution) {
+			return fmt.Errorf("%w: task %s gained an active execution attempt concurrently", collab.ErrTaskRevisionMismatch, t.ID)
+		}
+		if req.ExpectedRevision == 0 || t.Revision != req.ExpectedRevision {
+			return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
+		}
+		if t.Status == types.TaskVerified || t.Status == types.TaskRegressed {
+			return fmt.Errorf("cannot pause task %s in server-owned status %s", t.ID, t.Status)
+		}
+		if t.Status == types.TaskDeferred || t.HostLifecycleStatus == "cancelled" {
+			return fmt.Errorf("cannot pause cancelled/deferred task %s", t.ID)
+		}
+		if t.HostLifecycleStatus == "paused" {
+			return fmt.Errorf("task %s host lifecycle is already paused", t.ID)
+		}
+
+		now := time.Now().UTC()
+		reason := redactSecretString(strings.TrimSpace(req.Reason))
+		if reason == "" {
+			reason = "paused by host coding agent"
+		}
+		t.HostLifecycleStatus = "paused"
+		t.HostLifecycleReason = reason
+		t.Revision++
+		t.UpdatedAt = now
+		t.History = append(t.History, types.TaskTransition{
+			FromStatus:   t.Status,
+			ToStatus:     t.Status,
+			TaskRevision: t.Revision,
+			Actor:        "primary",
+			Reason:       "host lifecycle paused: " + reason,
+			RecordedAt:   now,
+		})
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         t.ID,
+				Status:             "applied",
+				RecordedAt:         now,
+			}
+		}
+
+		cpTask := types.CloneImprovementTask(*t)
+		updatedTask = &cpTask
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, nil), nil
+}
+
 func (tc *tasksCoordinator) cancelTask(
 	ctx context.Context,
 	auditID string,
@@ -812,6 +1245,28 @@ func (tc *tasksCoordinator) cancelTask(
 	}
 
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
+		preCS, err := tc.loadAndLazyIngest(auditID, sess)
+		if err != nil {
+			return nil, err
+		}
+		if replayedTask, ok, rerr := checkTasksReplayOp(preCS, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+			return nil, rerr
+		} else if ok {
+			var cancelledAttempt *types.TaskExecutionAttempt
+			if replayedTask.ActiveExecution != nil {
+				cp := types.CloneTaskExecutionAttempt(*replayedTask.ActiveExecution)
+				cancelledAttempt = &cp
+			}
+			return buildExecTasksResponse(auditID, preCS, replayedTask, detailMode, true, nil, nil, cancelledAttempt, false, nil), nil
+		}
+		idx := findTaskIdxByID(preCS.Tasks, taskID)
+		if idx < 0 {
+			return nil, fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		if !isActiveStagedExecution(preCS.Tasks[idx].ActiveExecution) {
+			return tc.cancelMetadataOnlyTask(auditID, sess, req, detailMode, opKey, idempFP)
+		}
+
 		wsHash, werr := resolveTaskWorkspaceHashStrict(sess, "cancel")
 		if werr != nil {
 			return nil, werr
@@ -850,7 +1305,7 @@ func (tc *tasksCoordinator) cancelTask(
 			if t.Revision != req.ExpectedRevision {
 				return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
 			}
-			if t.ActiveExecution == nil {
+			if !isActiveStagedExecution(t.ActiveExecution) {
 				return fmt.Errorf("task %s has no active execution attempt to cancel", t.ID)
 			}
 			ae := t.ActiveExecution
@@ -922,4 +1377,110 @@ func (tc *tasksCoordinator) cancelTask(
 
 		return buildExecTasksResponse(auditID, updatedCS, updatedTask, detailMode, replayed, nil, nil, cancelledAttempt, false, nil), nil
 	})
+}
+
+func (tc *tasksCoordinator) cancelMetadataOnlyTask(
+	auditID string,
+	sess *persistence.Session,
+	req transport.TasksRequest,
+	detailMode, opKey, idempFP string,
+) (*transport.TasksResponse, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	if req.ExpectedRevision == 0 {
+		return nil, fmt.Errorf("%w: expected_revision (> 0) is required for optimistic CAS task cancel", collab.ErrTaskRevisionMismatch)
+	}
+	if reqAtt := strings.TrimSpace(req.AttemptID); reqAtt != "" {
+		return nil, fmt.Errorf("task %s has no active execution attempt %q to cancel", taskID, reqAtt)
+	}
+	if err := ensureTaskLeaseSafeForMetadataChange(tc.effectiveExecLeaseStore(), sess, auditID, taskID, "cancel"); err != nil {
+		return nil, err
+	}
+	var (
+		updatedTask *types.ImprovementTask
+		replayed    bool
+	)
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
+		if replayT, ok, rerr := checkTasksReplayOp(st, opKey, idempFP, req.IdempotencyKey); rerr != nil {
+			return rerr
+		} else if ok {
+			updatedTask = replayT
+			replayed = true
+			return nil
+		}
+		if st.ActiveAttempt != nil {
+			return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+		}
+		ensureCollabInitializedWithSession(st, sess, time.Now().UTC())
+		idx := findTaskIdxByID(st.Tasks, taskID)
+		if idx < 0 {
+			return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+		}
+		t := &st.Tasks[idx]
+		if isActiveStagedExecution(t.ActiveExecution) {
+			return fmt.Errorf("%w: task %s gained an active execution attempt concurrently", collab.ErrTaskRevisionMismatch, t.ID)
+		}
+		if req.ExpectedRevision == 0 || t.Revision != req.ExpectedRevision {
+			return fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, t.ID, t.Revision, req.ExpectedRevision)
+		}
+		if t.ActiveExecution != nil && t.ActiveExecution.Status == types.TaskExecPromoted &&
+			(t.Status == types.TaskImplemented || t.Status == types.TaskReReviewPending) {
+			return fmt.Errorf("cannot cancel task %s after execution attempt %s was already PROMOTED; use action=rollback instead", t.ID, t.ActiveExecution.AttemptID)
+		}
+		if t.Status == types.TaskVerified || t.Status == types.TaskRegressed {
+			return fmt.Errorf("cannot cancel task %s in server-owned status %s", t.ID, t.Status)
+		}
+		if t.HostLifecycleStatus == "cancelled" {
+			return fmt.Errorf("task %s is already cancelled", t.ID)
+		}
+
+		now := time.Now().UTC()
+		reason := redactSecretString(strings.TrimSpace(req.Reason))
+		if reason == "" {
+			reason = "cancelled by host coding agent"
+		}
+		prevStatus := t.Status
+		t.HostLifecycleStatus = "cancelled"
+		t.HostLifecycleReason = reason
+		t.Status = types.TaskDeferred
+		t.Revision++
+		t.UpdatedAt = now
+		t.History = append(t.History, types.TaskTransition{
+			FromStatus:   prevStatus,
+			ToStatus:     types.TaskDeferred,
+			TaskRevision: t.Revision,
+			Actor:        "primary",
+			Reason:       "host lifecycle cancelled: " + reason,
+			RecordedAt:   now,
+		})
+		if countOpenTasks(st.Tasks) == 0 {
+			if cerr := validateCollabTransitionPath(st.CollaborationState, types.CollabUnresolved); cerr == nil {
+				st.CollaborationState = types.CollabUnresolved
+				st.UnresolvedReason = fmt.Sprintf("task %s cancelled/deferred: %s", t.ID, reason)
+			}
+		}
+
+		if opKey != "" {
+			if st.AppliedOpIDs == nil {
+				st.AppliedOpIDs = map[string]types.OpReceipt{}
+			}
+			st.AppliedOpIDs[opKey] = types.OpReceipt{
+				Key:                opKey,
+				RequestFingerprint: idempFP,
+				ResourceID:         t.ID,
+				Status:             "applied",
+				RecordedAt:         now,
+			}
+		}
+
+		cpTask := types.CloneImprovementTask(*t)
+		updatedTask = &cpTask
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, nil), nil
 }

@@ -5,24 +5,315 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path"
 	"strings"
 )
 
 // -----------------------------------------------------------------------------
-// Go AST Extraction
+// Go AST Extraction (2-Pass Package-Aware Analysis + F-002 Error Precision)
 // -----------------------------------------------------------------------------
 
-func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, fileStale bool) {
-	fset := token.NewFileSet()
-	src := string(data)
-	astFile, err := parser.ParseFile(fset, relPath, src, parser.ParseComments)
-	if err != nil {
-		st.coverageIncomplete = true
-		return
-	}
-	modDir := moduleDirForPath(relPath)
+type wfGoSourcePayload struct {
+	path  string
+	data  []byte
+	stale bool
+}
 
-	// 1. Structs, interfaces, type aliases, and const enum groups.
+type wfParsedGoFile struct {
+	path         string
+	src          string
+	lines        []string
+	fset         *token.FileSet
+	astFile      *ast.File
+	modDir       string
+	pkgName      string
+	pkgKey       string
+	stale        bool
+	imports      map[string]goFileImport
+	hasDotImport bool
+}
+
+var goStdlibErrorFuncs = map[string][]string{
+	"os.WriteFile":               {"error"},
+	"os.Remove":                  {"error"},
+	"os.RemoveAll":               {"error"},
+	"os.Rename":                  {"error"},
+	"os.Mkdir":                   {"error"},
+	"os.MkdirAll":                {"error"},
+	"os.Chmod":                   {"error"},
+	"os.Chown":                   {"error"},
+	"os.Truncate":                {"error"},
+	"os.Symlink":                 {"error"},
+	"os.Link":                    {"error"},
+	"os.Setenv":                  {"error"},
+	"os.Unsetenv":                {"error"},
+	"io/ioutil.WriteFile":        {"error"},
+	"fmt.Fprintf":                {"int", "error"},
+	"fmt.Fprintln":               {"int", "error"},
+	"fmt.Fprint":                 {"int", "error"},
+	"io.Copy":                    {"int64", "error"},
+	"io.CopyN":                   {"int64", "error"},
+	"io.CopyBuffer":              {"int64", "error"},
+	"io.WriteString":             {"int", "error"},
+	"encoding/json.Unmarshal":    {"error"},
+	"net/http.Post":              {"*http.Response", "error"},
+	"net/http.PostForm":          {"*http.Response", "error"},
+	"net/http.Get":               {"*http.Response", "error"},
+	"net/http.Head":              {"*http.Response", "error"},
+	"net/http.ListenAndServe":    {"error"},
+	"net/http.ListenAndServeTLS": {"error"},
+}
+
+var goStdlibMethodSigs = map[string][]string{
+	"database/sql.DB.Exec":          {"sql.Result", "error"},
+	"database/sql.DB.ExecContext":   {"sql.Result", "error"},
+	"database/sql.DB.Close":         {"error"},
+	"database/sql.DB.Ping":          {"error"},
+	"database/sql.DB.PingContext":   {"error"},
+	"database/sql.Tx.Commit":        {"error"},
+	"database/sql.Tx.Rollback":      {"error"},
+	"database/sql.Tx.Exec":          {"sql.Result", "error"},
+	"database/sql.Tx.ExecContext":   {"sql.Result", "error"},
+	"database/sql.Stmt.Exec":        {"sql.Result", "error"},
+	"database/sql.Stmt.ExecContext": {"sql.Result", "error"},
+	"database/sql.Rows.Close":       {"error"},
+	"os.File.Write":                 {"int", "error"},
+	"os.File.WriteString":           {"int", "error"},
+	"os.File.Sync":                  {"error"},
+	"os.File.Close":                 {"error"},
+	"net/http.Client.Do":            {"*http.Response", "error"},
+	"net/http.Client.Post":          {"*http.Response", "error"},
+	"net/http.Client.PostForm":      {"*http.Response", "error"},
+	"net/http.Client.Get":           {"*http.Response", "error"},
+	"net/http.Client.Head":          {"*http.Response", "error"},
+	"bufio.Writer.Flush":            {"error"},
+	"encoding/json.Encoder.Encode":  {"error"},
+	"encoding/json.Decoder.Decode":  {"error"},
+}
+
+var goStdlibReturnTypes = map[string][]string{
+	"database/sql.Open":              {"*sql.DB", "error"},
+	"database/sql.DB.Begin":          {"*sql.Tx", "error"},
+	"database/sql.DB.BeginTx":        {"*sql.Tx", "error"},
+	"database/sql.DB.Prepare":        {"*sql.Stmt", "error"},
+	"database/sql.DB.PrepareContext": {"*sql.Stmt", "error"},
+	"database/sql.DB.Query":          {"*sql.Rows", "error"},
+	"database/sql.DB.QueryContext":   {"*sql.Rows", "error"},
+	"os.Open":                        {"*os.File", "error"},
+	"os.Create":                      {"*os.File", "error"},
+	"os.OpenFile":                    {"*os.File", "error"},
+	"bufio.NewWriter":                {"*bufio.Writer"},
+	"encoding/json.NewEncoder":       {"*json.Encoder"},
+	"encoding/json.NewDecoder":       {"*json.Decoder"},
+	"reflect.ValueOf":                {"reflect.Value"},
+	"reflect.New":                    {"reflect.Value"},
+	"reflect.Indirect":               {"reflect.Value"},
+	"reflect.TypeOf":                 {"reflect.Type"},
+	"crypto/sha256.New":              {"hash.Hash"},
+	"crypto/sha512.New":              {"hash.Hash"},
+	"crypto/sha1.New":                {"hash.Hash"},
+	"crypto/md5.New":                 {"hash.Hash"},
+	"crypto/hmac.New":                {"hash.Hash"},
+	"hash/fnv.New32":                 {"hash.Hash32"},
+	"hash/fnv.New32a":                {"hash.Hash32"},
+	"hash/fnv.New64":                 {"hash.Hash64"},
+	"hash/fnv.New64a":                {"hash.Hash64"},
+	"bytes.NewBuffer":                {"*bytes.Buffer"},
+	"bytes.NewBufferString":          {"*bytes.Buffer"},
+}
+
+func goIsInfallibleWriterType(typeName string) bool {
+	t := strings.TrimPrefix(strings.TrimSpace(typeName), "*")
+	switch t {
+	case "hash.Hash", "hash.Hash32", "hash.Hash64", "bytes.Buffer", "strings.Builder":
+		return true
+	}
+	return false
+}
+
+func goIsBestEffortCleanupCall(full, leaf string) bool {
+	switch strings.ToLower(strings.TrimSpace(leaf)) {
+	case "close", "rollback", "remove", "removeall", "unsetenv", "flush", "cancel", "release", "abort", "cleanup", "dispose":
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(full))
+	return strings.HasSuffix(low, ".close") ||
+		strings.HasSuffix(low, ".rollback") ||
+		strings.HasSuffix(low, ".remove") ||
+		strings.HasSuffix(low, ".removeall") ||
+		strings.HasSuffix(low, ".flush")
+}
+
+func goIsErrNotNilCond(cond ast.Expr) bool {
+	bin, ok := goUnwrapParens(cond).(*ast.BinaryExpr)
+	if !ok || bin.Op != token.NEQ {
+		return false
+	}
+	isNil := func(e ast.Expr) bool {
+		id, okI := goUnwrapParens(e).(*ast.Ident)
+		return okI && id.Name == "nil"
+	}
+	isErrIdent := func(e ast.Expr) bool {
+		id, okI := goUnwrapParens(e).(*ast.Ident)
+		if !okI {
+			return false
+		}
+		low := strings.ToLower(id.Name)
+		return low == "err" || strings.HasSuffix(low, "err") || strings.HasPrefix(low, "err_")
+	}
+	return (isErrIdent(bin.X) && isNil(bin.Y)) || (isErrIdent(bin.Y) && isNil(bin.X))
+}
+
+var goConcreteStdlibTypes = map[string]bool{
+	"sql.DB":        true,
+	"sql.Tx":        true,
+	"sql.Stmt":      true,
+	"sql.Rows":      true,
+	"os.File":       true,
+	"http.Client":   true,
+	"http.Request":  true,
+	"bufio.Writer":  true,
+	"json.Encoder":  true,
+	"json.Decoder":  true,
+	"reflect.Value": true,
+	"reflect.Type":  true,
+}
+
+func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, fileStale bool) {
+	st.extractAllGoWorkflowFacts([]wfGoSourcePayload{{
+		path:  relPath,
+		data:  data,
+		stale: fileStale,
+	}})
+}
+
+func (st *wfWorkspaceState) extractAllGoWorkflowFacts(payloads []wfGoSourcePayload) {
+	parsedFiles := make([]*wfParsedGoFile, 0, len(payloads))
+	for _, p := range payloads {
+		fset := token.NewFileSet()
+		src := string(p.data)
+		astFile, err := parser.ParseFile(fset, p.path, src, parser.ParseComments)
+		if err != nil {
+			st.recordParseFailure("go")
+			st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("Go AST parse failed for %s", p.path))
+			continue
+		}
+		modDir := moduleDirForPath(p.path)
+		pkgName := ""
+		if astFile.Name != nil {
+			pkgName = astFile.Name.Name
+		}
+		pkgKey := modDir + "::" + pkgName
+		imports, hasDot := parseGoFileImports(astFile)
+		parsedFiles = append(parsedFiles, &wfParsedGoFile{
+			path:         p.path,
+			src:          src,
+			lines:        strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n"),
+			fset:         fset,
+			astFile:      astFile,
+			modDir:       modDir,
+			pkgName:      pkgName,
+			pkgKey:       pkgKey,
+			stale:        p.stale,
+			imports:      imports,
+			hasDotImport: hasDot,
+		})
+	}
+
+	// Pass 1: Index all same-package interfaces, structs, fields, enums, funcs, methods, and http.Client Timeout configs.
+	for _, pg := range parsedFiles {
+		st.collectGoPackageDeclarations(pg)
+	}
+	for _, pg := range parsedFiles {
+		st.collectGoHTTPTimeoutMetadata(pg)
+	}
+
+	// Pass 2: Inspect every Go function/method body with complete same-package context.
+	for _, pg := range parsedFiles {
+		st.inspectGoFileFunctions(pg)
+	}
+}
+
+func parseGoFileImports(astFile *ast.File) (map[string]goFileImport, bool) {
+	imports := map[string]goFileImport{}
+	hasDot := false
+	if astFile == nil {
+		return imports, false
+	}
+	for _, imp := range astFile.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		impPath := strings.Trim(imp.Path.Value, `"'`+"`")
+		if impPath == "" {
+			continue
+		}
+		localName := path.Base(impPath)
+		explicitAlias := false
+		if imp.Name != nil {
+			switch imp.Name.Name {
+			case ".":
+				hasDot = true
+				continue
+			case "_":
+				continue
+			default:
+				localName = imp.Name.Name
+				explicitAlias = true
+			}
+		}
+		if _, collision := imports[localName]; collision {
+			explicitAlias = true
+		}
+		imports[localName] = goFileImport{
+			importPath:    impPath,
+			explicitAlias: explicitAlias,
+		}
+	}
+	return imports, hasDot
+}
+
+func extractGoFuncSig(ft *ast.FuncType) goFuncSig {
+	var sig goFuncSig
+	if ft == nil {
+		return sig
+	}
+	if ft.Params != nil {
+		for _, f := range ft.Params.List {
+			ts := exprTypeString(f.Type)
+			if len(f.Names) == 0 {
+				sig.params = append(sig.params, ts)
+			} else {
+				for range f.Names {
+					sig.params = append(sig.params, ts)
+				}
+			}
+		}
+	}
+	if ft.Results != nil {
+		for _, f := range ft.Results.List {
+			ts := exprTypeString(f.Type)
+			if len(f.Names) == 0 {
+				sig.results = append(sig.results, ts)
+			} else {
+				for range f.Names {
+					sig.results = append(sig.results, ts)
+				}
+			}
+		}
+	}
+	return sig
+}
+
+func (st *wfWorkspaceState) collectGoPackageDeclarations(pg *wfParsedGoFile) {
+	pkg := st.ensureGoPackage(pg.pkgKey, pg.modDir, pg.pkgName)
+	if st.pkgInterfaces == nil {
+		st.pkgInterfaces = map[string]map[string]bool{}
+	}
+	if st.pkgInterfaces[pg.pkgKey] == nil {
+		st.pkgInterfaces[pg.pkgKey] = map[string]bool{}
+	}
+
 	enumByType := map[string]*wfEnumFact{}
 	ensureEnumForType := func(typeName string, line int) *wfEnumFact {
 		clean := strings.TrimPrefix(strings.TrimSpace(typeName), "*")
@@ -36,8 +327,9 @@ func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, 
 		if strings.Contains(low, "status") || strings.Contains(low, "state") {
 			ef := &wfEnumFact{
 				Name:         clean,
-				Module:       modDir,
-				Path:         relPath,
+				Module:       pg.modDir,
+				PkgKey:       pg.pkgKey,
+				Path:         pg.path,
 				Line:         line,
 				Lang:         "go",
 				StateAliases: map[string]string{},
@@ -48,127 +340,200 @@ func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, 
 		}
 		return nil
 	}
-	for _, decl := range astFile.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok {
-			continue
-		}
-		switch gen.Tok {
-		case token.TYPE:
-			for _, spec := range gen.Specs {
-				ts, ok := spec.(*ast.TypeSpec)
-				if !ok || ts.Name == nil {
-					continue
-				}
-				typeName := ts.Name.Name
-				line := fset.Position(ts.Pos()).Line
-				switch t := ts.Type.(type) {
-				case *ast.InterfaceType:
-					st.interfaceTypes[typeName] = true
-				case *ast.StructType:
-					if t.Fields == nil {
+
+	for _, decl := range pg.astFile.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			switch d.Tok {
+			case token.TYPE:
+				for _, spec := range d.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok || ts.Name == nil {
 						continue
 					}
-					var fields []string
-					var statusFields []string
-					fieldTypes := map[string]string{}
-					for _, f := range t.Fields.List {
-						ft := exprTypeString(f.Type)
-						for _, fn := range f.Names {
-							if fn == nil || fn.Name == "" {
+					typeName := ts.Name.Name
+					pkg.definedTypes[typeName] = true
+					pkg.declaredIdents[typeName] = true
+					line := pg.fset.Position(ts.Pos()).Line
+					switch t := ts.Type.(type) {
+					case *ast.InterfaceType:
+						st.interfaceTypes[typeName] = true
+						st.pkgInterfaces[pg.pkgKey][typeName] = true
+						ifaceInfo := goInterfaceInfo{methods: map[string]goFuncSig{}}
+						if t.Methods != nil {
+							for _, m := range t.Methods.List {
+								if len(m.Names) == 0 {
+									ifaceInfo.hasEmbedded = true
+									continue
+								}
+								if ft, okFT := m.Type.(*ast.FuncType); okFT {
+									sig := extractGoFuncSig(ft)
+									for _, mn := range m.Names {
+										if mn != nil && mn.Name != "" {
+											ifaceInfo.methods[mn.Name] = sig
+										}
+									}
+								}
+							}
+						}
+						pkg.interfaces[typeName] = ifaceInfo
+
+					case *ast.StructType:
+						if t.Fields == nil {
+							continue
+						}
+						var fields []string
+						var statusFields []string
+						fieldTypes := map[string]string{}
+						var embedded []string
+						for _, f := range t.Fields.List {
+							ft := exprTypeString(f.Type)
+							if len(f.Names) == 0 {
+								if cleanEmb := strings.TrimPrefix(ft, "*"); cleanEmb != "" {
+									embedded = append(embedded, cleanEmb)
+								}
 								continue
 							}
-							fields = append(fields, fn.Name)
-							fieldTypes[fn.Name] = ft
-							if isStatusFieldName(fn.Name) {
-								statusFields = append(statusFields, fn.Name)
+							for _, fn := range f.Names {
+								if fn == nil || fn.Name == "" {
+									continue
+								}
+								fields = append(fields, fn.Name)
+								fieldTypes[fn.Name] = ft
+								if isStatusFieldName(fn.Name) {
+									statusFields = append(statusFields, fn.Name)
+								}
+							}
+						}
+						pkg.structs[typeName] = goStructInfo{fields: fieldTypes, embedded: embedded}
+						if isBusinessEntityTypeName(typeName, fields, statusFields) {
+							st.entities = append(st.entities, &wfEntityFact{
+								Name:         typeName,
+								Module:       pg.modDir,
+								PkgKey:       pg.pkgKey,
+								Path:         pg.path,
+								Line:         line,
+								Lang:         "go",
+								Fields:       fields,
+								StatusFields: statusFields,
+								FieldTypes:   fieldTypes,
+								FromGoAST:    true,
+							})
+						}
+					case *ast.Ident:
+						ensureEnumForType(typeName, line)
+					}
+				}
+
+			case token.VAR:
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					specType := ""
+					if vs.Type != nil {
+						specType = strings.TrimPrefix(exprTypeString(vs.Type), "*")
+					}
+					for idx, id := range vs.Names {
+						if id == nil || id.Name == "" || id.Name == "_" {
+							continue
+						}
+						pkg.declaredIdents[id.Name] = true
+						vt := specType
+						if vt == "" && idx < len(vs.Values) {
+							vt = goCompositeLitTypeName(vs.Values[idx])
+						}
+						if vt != "" {
+							pkg.pkgVars[id.Name] = vt
+						}
+						if idx < len(vs.Values) && goIsHTTPClientLitWithTimeout(vs.Values[idx], pg.imports) {
+							pkg.pkgVarHasHTTPTimeout[id.Name] = true
+						}
+					}
+				}
+
+			case token.CONST:
+				var lastType string
+				untypedGroup := &wfEnumFact{
+					Name:         "Status",
+					Module:       pg.modDir,
+					PkgKey:       pg.pkgKey,
+					Path:         pg.path,
+					Line:         pg.fset.Position(d.Pos()).Line,
+					Lang:         "go",
+					StateAliases: map[string]string{},
+					FromGoAST:    true,
+				}
+				lifecycleHits := 0
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					if vs.Type != nil {
+						lastType = exprTypeString(vs.Type)
+					}
+					for idx, id := range vs.Names {
+						if id == nil || id.Name == "_" || id.Name == "" {
+							continue
+						}
+						pkg.declaredIdents[id.Name] = true
+						valLit := ""
+						if idx < len(vs.Values) {
+							if bl, okB := vs.Values[idx].(*ast.BasicLit); okB && bl.Kind == token.STRING {
+								valLit = strings.Trim(bl.Value, `"'`+"`")
+							}
+						}
+						if lastType != "" {
+							if ef := ensureEnumForType(lastType, pg.fset.Position(vs.Pos()).Line); ef != nil {
+								ef.States = append(ef.States, id.Name)
+								ef.StateAliases[strings.ToLower(id.Name)] = id.Name
+								if canon := canonicalStateToken(id.Name); canon != "" {
+									ef.StateAliases[canon] = id.Name
+								}
+								if valLit != "" {
+									ef.StateAliases[strings.ToLower(valLit)] = id.Name
+								}
+								continue
+							}
+						}
+						lowName := strings.ToLower(id.Name)
+						isStateName := strings.HasPrefix(lowName, "status") || strings.HasPrefix(lowName, "state") ||
+							strings.Contains(lowName, "status") || strings.Contains(lowName, "state")
+						if isStateName || isLifecycleConstToken(lowName) || isLifecycleConstToken(strings.ToLower(valLit)) {
+							if isStateName {
+								lifecycleHits += 2
+							} else {
+								lifecycleHits++
+							}
+							untypedGroup.States = append(untypedGroup.States, id.Name)
+							untypedGroup.StateAliases[lowName] = id.Name
+							if canon := canonicalStateToken(id.Name); canon != "" {
+								untypedGroup.StateAliases[canon] = id.Name
+							}
+							if valLit != "" {
+								untypedGroup.StateAliases[strings.ToLower(valLit)] = id.Name
 							}
 						}
 					}
-					if isBusinessEntityTypeName(typeName, fields, statusFields) {
-						st.entities = append(st.entities, &wfEntityFact{
-							Name:         typeName,
-							Module:       modDir,
-							Path:         relPath,
-							Line:         line,
-							Lang:         "go",
-							Fields:       fields,
-							StatusFields: statusFields,
-							FieldTypes:   fieldTypes,
-							FromGoAST:    true,
-						})
-					}
-				case *ast.Ident:
-					ensureEnumForType(typeName, line)
+				}
+				if len(untypedGroup.States) >= 3 && lifecycleHits >= 3 {
+					st.enums = append(st.enums, untypedGroup)
 				}
 			}
 
-		case token.CONST:
-			// Group const declarations by explicit type or shared status/state/lifecycle tokens.
-			var lastType string
-			untypedGroup := &wfEnumFact{
-				Name:         "Status",
-				Module:       modDir,
-				Path:         relPath,
-				Line:         fset.Position(gen.Pos()).Line,
-				Lang:         "go",
-				StateAliases: map[string]string{},
-				FromGoAST:    true,
+		case *ast.FuncDecl:
+			if d.Name == nil {
+				continue
 			}
-			lifecycleHits := 0
-			for _, spec := range gen.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				if vs.Type != nil {
-					lastType = exprTypeString(vs.Type)
-				}
-				for idx, id := range vs.Names {
-					if id == nil || id.Name == "_" || id.Name == "" {
-						continue
-					}
-					valLit := ""
-					if idx < len(vs.Values) {
-						if bl, okB := vs.Values[idx].(*ast.BasicLit); okB && bl.Kind == token.STRING {
-							valLit = strings.Trim(bl.Value, `"'`+"`")
-						}
-					}
-					if lastType != "" {
-						if ef := ensureEnumForType(lastType, fset.Position(vs.Pos()).Line); ef != nil {
-							ef.States = append(ef.States, id.Name)
-							ef.StateAliases[strings.ToLower(id.Name)] = id.Name
-							if canon := canonicalStateToken(id.Name); canon != "" {
-								ef.StateAliases[canon] = id.Name
-							}
-							if valLit != "" {
-								ef.StateAliases[strings.ToLower(valLit)] = id.Name
-							}
-							continue
-						}
-					}
-					lowName := strings.ToLower(id.Name)
-					isStateName := strings.HasPrefix(lowName, "status") || strings.HasPrefix(lowName, "state") ||
-						strings.Contains(lowName, "status") || strings.Contains(lowName, "state")
-					if isStateName || isLifecycleConstToken(lowName) || isLifecycleConstToken(strings.ToLower(valLit)) {
-						if isStateName {
-							lifecycleHits += 2
-						} else {
-							lifecycleHits++
-						}
-						untypedGroup.States = append(untypedGroup.States, id.Name)
-						untypedGroup.StateAliases[lowName] = id.Name
-						if canon := canonicalStateToken(id.Name); canon != "" {
-							untypedGroup.StateAliases[canon] = id.Name
-						}
-						if valLit != "" {
-							untypedGroup.StateAliases[strings.ToLower(valLit)] = id.Name
-						}
-					}
-				}
-			}
-			if len(untypedGroup.States) >= 3 && lifecycleHits >= 3 {
-				st.enums = append(st.enums, untypedGroup)
+			sig := extractGoFuncSig(d.Type)
+			recvType := goReceiverTypeName(d)
+			if recvType != "" {
+				pkg.methods[recvType+"."+d.Name.Name] = sig
+			} else {
+				pkg.declaredIdents[d.Name.Name] = true
+				pkg.funcs[d.Name.Name] = sig
 			}
 		}
 	}
@@ -177,10 +542,110 @@ func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, 
 			st.enums = append(st.enums, ef)
 		}
 	}
+}
 
-	// 2. Inspect functions & methods.
-	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
-	for _, decl := range astFile.Decls {
+func (st *wfWorkspaceState) collectGoHTTPTimeoutMetadata(pg *wfParsedGoFile) {
+	pkg := st.ensureGoPackage(pg.pkgKey, pg.modDir, pg.pkgName)
+	ast.Inspect(pg.astFile, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			stType := strings.TrimPrefix(exprTypeString(node.Type), "*")
+			if stInfo, ok := pkg.structs[stType]; ok {
+				for _, elt := range node.Elts {
+					kv, okKV := elt.(*ast.KeyValueExpr)
+					if !okKV {
+						continue
+					}
+					kID, okK := kv.Key.(*ast.Ident)
+					if !okK || kID.Name == "" {
+						continue
+					}
+					if ft, hasField := stInfo.fields[kID.Name]; hasField && isGoHTTPClientTypeName(ft, pg.imports) {
+						if goIsHTTPClientLitWithTimeout(kv.Value, pg.imports) {
+							pkg.structFieldHasHTTPTimeout[stType+"."+kID.Name] = true
+						}
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if len(node.Lhs) == 1 && len(node.Rhs) == 1 {
+				if sel, okS := goUnwrapParens(node.Lhs[0]).(*ast.SelectorExpr); okS && sel.Sel != nil {
+					if sel.Sel.Name == "Timeout" {
+						if inner, okIn := goUnwrapParens(sel.X).(*ast.SelectorExpr); okIn && inner.Sel != nil {
+							for stName, stInfo := range pkg.structs {
+								if ft, okF := stInfo.fields[inner.Sel.Name]; okF && isGoHTTPClientTypeName(ft, pg.imports) {
+									pkg.structFieldHasHTTPTimeout[stName+"."+inner.Sel.Name] = true
+								}
+							}
+						}
+					} else if goIsHTTPClientLitWithTimeout(node.Rhs[0], pg.imports) {
+						for stName, stInfo := range pkg.structs {
+							if ft, okF := stInfo.fields[sel.Sel.Name]; okF && isGoHTTPClientTypeName(ft, pg.imports) {
+								pkg.structFieldHasHTTPTimeout[stName+"."+sel.Sel.Name] = true
+							}
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+}
+
+func isGoHTTPClientTypeName(typeStr string, imports map[string]goFileImport) bool {
+	clean := strings.TrimPrefix(strings.TrimSpace(typeStr), "*")
+	dot := strings.LastIndexByte(clean, '.')
+	if dot <= 0 {
+		return false
+	}
+	pkgAlias := clean[:dot]
+	typeName := clean[dot+1:]
+	if typeName != "Client" {
+		return false
+	}
+	if imp, ok := imports[pkgAlias]; ok && imp.importPath == "net/http" {
+		return true
+	}
+	return clean == "http.Client"
+}
+
+func goIsHTTPClientLitWithTimeout(expr ast.Expr, imports map[string]goFileImport) bool {
+	expr = goUnwrapParens(expr)
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		expr = goUnwrapParens(u.X)
+	}
+	cl, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	if !isGoHTTPClientTypeName(exprTypeString(cl.Type), imports) {
+		return false
+	}
+	for _, elt := range cl.Elts {
+		if kv, okKV := elt.(*ast.KeyValueExpr); okKV {
+			if id, okID := kv.Key.(*ast.Ident); okID && id.Name == "Timeout" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func goIsHTTPClientCompositeLit(expr ast.Expr, imports map[string]goFileImport) bool {
+	expr = goUnwrapParens(expr)
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		expr = goUnwrapParens(u.X)
+	}
+	cl, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	return isGoHTTPClientTypeName(exprTypeString(cl.Type), imports)
+}
+
+func (st *wfWorkspaceState) inspectGoFileFunctions(pg *wfParsedGoFile) {
+	pkg := st.ensureGoPackage(pg.pkgKey, pg.modDir, pg.pkgName)
+	for _, decl := range pg.astFile.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil || fn.Name == nil {
 			continue
@@ -191,16 +656,18 @@ func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, 
 		if recvType != "" {
 			symName = fmt.Sprintf("(*%s).%s", recvType, fnName)
 		}
-		startLine := fset.Position(fn.Pos()).Line
-		endLine := fset.Position(fn.End()).Line
-		fnBodyText := extractLineRange(lines, startLine, endLine)
+		startLine := pg.fset.Position(fn.Pos()).Line
+		endLine := pg.fset.Position(fn.End()).Line
+		fnBodyText := extractLineRange(pg.lines, startLine, endLine)
+		sig := extractGoFuncSig(fn.Type)
 
 		ff := &wfFuncFact{
-			Key:                 "func:" + relPath + ":" + symName,
+			Key:                 "func:" + pg.path + ":" + symName,
 			Name:                fnName,
 			Receiver:            recvType,
-			Module:              modDir,
-			Path:                relPath,
+			Module:              pg.modDir,
+			PkgKey:              pg.pkgKey,
+			Path:                pg.path,
 			Line:                startLine,
 			EndLine:             endLine,
 			Lang:                "go",
@@ -208,6 +675,8 @@ func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, 
 			IsConstructor:       isConstructorFuncName(fnName),
 			IsGetter:            isReadOnlyGetterName(fnName),
 			IsHTTPHandler:       isHTTPHandlerSignature(fn),
+			ParamTypes:          sig.params,
+			ReturnTypes:         sig.results,
 			ReturnsError:        goFuncReturnsError(fn),
 			HasTxBoundary:       isTxKeywordText(fnBodyText),
 			HasRollbackOrComp:   isRollbackOrCompKeywordText(fnBodyText),
@@ -216,7 +685,7 @@ func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, 
 			HasTimeout:          isTimeoutKeywordText(fnBodyText),
 			HasRetryOrRecovery:  isRetryRecoveryKeywordText(fnBodyText),
 			FromGoAST:           true,
-			Stale:               fileStale,
+			Stale:               pg.stale,
 		}
 
 		// Record parameter types & names to detect injected interfaces/callbacks.
@@ -234,15 +703,15 @@ func (st *wfWorkspaceState) extractGoWorkflowFacts(relPath string, data []byte, 
 			}
 		}
 
-		// Inspect AST body in statement order for guards, mutations, calls, discards, RMW.
-		st.inspectGoFuncBody(fset, fn, ff, paramNames, paramTypes, src)
+		// Inspect AST body in statement order for guards, mutations, calls, discards, RMW, boundaries.
+		st.inspectGoFuncBody(pg, pkg, fn, ff, paramNames, paramTypes)
 
 		// Only override getter flag if function executes actual mutations or storage/POST writes.
 		clearGetterFlagIfMutating(ff)
 
 		st.funcsByKey[ff.Key] = ff
 		st.funcsByName[fnName] = append(st.funcsByName[fnName], ff)
-		modKey := modDir + "::" + fnName
+		modKey := pg.modDir + "::" + fnName
 		st.funcsByModuleName[modKey] = append(st.funcsByModuleName[modKey], ff)
 	}
 }
@@ -251,14 +720,40 @@ func goReceiverTypeName(fn *ast.FuncDecl) string {
 	if fn == nil || fn.Recv == nil || len(fn.Recv.List) == 0 {
 		return ""
 	}
-	t := fn.Recv.List[0].Type
+	t := goUnwrapParens(fn.Recv.List[0].Type)
 	if star, ok := t.(*ast.StarExpr); ok {
-		t = star.X
+		t = goUnwrapParens(star.X)
 	}
 	if id, ok := t.(*ast.Ident); ok {
 		return id.Name
 	}
 	return ""
+}
+
+func goReceiverTypeParamNames(recv *ast.FieldList) []string {
+	if recv == nil {
+		return nil
+	}
+	var names []string
+	for _, f := range recv.List {
+		t := goUnwrapParens(f.Type)
+		if star, ok := t.(*ast.StarExpr); ok {
+			t = goUnwrapParens(star.X)
+		}
+		switch idx := t.(type) {
+		case *ast.IndexExpr:
+			if id, ok := goUnwrapParens(idx.Index).(*ast.Ident); ok && id.Name != "" && id.Name != "_" {
+				names = append(names, id.Name)
+			}
+		case *ast.IndexListExpr:
+			for _, arg := range idx.Indices {
+				if id, ok := goUnwrapParens(arg).(*ast.Ident); ok && id.Name != "" && id.Name != "_" {
+					names = append(names, id.Name)
+				}
+			}
+		}
+	}
+	return names
 }
 
 func goFuncReturnsError(fn *ast.FuncDecl) bool {
@@ -290,7 +785,7 @@ func goCallFullName(call *ast.CallExpr) (full string, leaf string) {
 	if call == nil {
 		return "", ""
 	}
-	switch fn := call.Fun.(type) {
+	switch fn := goUnwrapParens(call.Fun).(type) {
 	case *ast.Ident:
 		return fn.Name, fn.Name
 	case *ast.SelectorExpr:
@@ -305,20 +800,487 @@ func goCallFullName(call *ast.CallExpr) (full string, leaf string) {
 	}
 }
 
+type goResolvedCallSig struct {
+	known          bool
+	unambiguous    bool
+	resultTypes    []string
+	plausibleWrite bool
+}
+
+var goReflectDynamicMethods = map[string]bool{
+	"ValueOf": true, "MethodByName": true, "FieldByName": true, "FieldByIndex": true, "Field": true,
+	"Set": true, "SetString": true, "SetInt": true, "SetUint": true, "SetBool": true,
+	"SetFloat": true, "SetBytes": true, "SetPointer": true, "SetMapIndex": true, "SetZero": true,
+	"Call": true, "CallSlice": true, "New": true, "Indirect": true, "Elem": true, "MakeFunc": true,
+}
+
 func (st *wfWorkspaceState) inspectGoFuncBody(
-	fset *token.FileSet,
+	pg *wfParsedGoFile,
+	pkg *goPackageInfo,
 	fn *ast.FuncDecl,
 	ff *wfFuncFact,
 	paramNames map[string]bool,
 	paramTypes map[string]string,
-	src string,
 ) {
-	// Track variable types inferred from assignments (`order := ...` or params).
-	varTypes := map[string]string{}
+	fset := pg.fset
+	src := pg.src
+
+	// Track variable types, proven io.Discard aliases, and active local declarations/types in lexical scope.
+	lex := newGoLexicalState()
+	rootScope := newGoBlockScope()
+	// Register function and generic receiver type parameter names BEFORE binding params/walking body
+	// so type parameters colliding with package types (e.g. `func Run[Store ...](s Store)`) never
+	// resolve to package-level method signatures as CONFIRMED.
+	if fn.Type != nil && fn.Type.TypeParams != nil {
+		for _, f := range fn.Type.TypeParams.List {
+			for _, tp := range f.Names {
+				if tp != nil && tp.Name != "" && tp.Name != "_" {
+					rootScope.declareType(tp.Name, lex)
+				}
+			}
+		}
+	}
+	for _, rtp := range goReceiverTypeParamNames(fn.Recv) {
+		rootScope.declareType(rtp, lex)
+	}
+	varTypes := lex.varTypes
+	activeVars := lex.activeVars
+	varHasHTTPTimeout := lex.varHasHTTPTimeout
 	for pn, pt := range paramTypes {
+		activeVars[pn] = true
 		if pt != "" {
 			varTypes[pn] = pt
+			if lex.localTypes[pt] {
+				lex.varTypeShadowed[pn] = true
+			}
 		}
+	}
+	if fn.Recv != nil {
+		for _, f := range fn.Recv.List {
+			rt := strings.TrimPrefix(exprTypeString(f.Type), "*")
+			for _, rn := range f.Names {
+				if rn != nil && rn.Name != "" && rn.Name != "_" {
+					activeVars[rn.Name] = true
+					if rt != "" {
+						varTypes[rn.Name] = rt
+						if lex.localTypes[rt] {
+							lex.varTypeShadowed[rn.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if fn.Type != nil && fn.Type.Results != nil {
+		for _, f := range fn.Type.Results.List {
+			rt := strings.TrimPrefix(exprTypeString(f.Type), "*")
+			for _, rn := range f.Names {
+				if rn != nil && rn.Name != "" && rn.Name != "_" {
+					activeVars[rn.Name] = true
+					if rt != "" {
+						varTypes[rn.Name] = rt
+						if lex.localTypes[rt] {
+							lex.varTypeShadowed[rn.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	isLocalDeclared := func(name string) bool {
+		return lex.activeVars[name]
+	}
+	isLocalOrPkgIdent := func(name string) bool {
+		return lex.activeVars[name] || lex.localTypes[name] || pkg.declaredIdents[name]
+	}
+	isExprProvenIODiscard := func(expr ast.Expr) bool {
+		expr = goUnwrapParens(expr)
+		if expr == nil {
+			return false
+		}
+		switch e := expr.(type) {
+		case *ast.Ident:
+			return lex.activeVars[e.Name] && lex.varIsDiscard[e.Name]
+		case *ast.SelectorExpr:
+			if e.Sel == nil || e.Sel.Name != "Discard" {
+				return false
+			}
+			if xID, okXI := goUnwrapParens(e.X).(*ast.Ident); okXI && !isLocalOrPkgIdent(xID.Name) {
+				if impA, okIA := pg.imports[xID.Name]; okIA && impA.importPath == "io" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	isExprLocalTypeShadowed := func(expr ast.Expr) bool {
+		expr = goUnwrapParens(expr)
+		if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			expr = goUnwrapParens(u.X)
+		}
+		if s, ok := expr.(*ast.StarExpr); ok {
+			expr = goUnwrapParens(s.X)
+		}
+		switch v := expr.(type) {
+		case *ast.Ident:
+			if lex.activeVars[v.Name] {
+				if lex.varTypeShadowed[v.Name] {
+					return true
+				}
+				t := strings.TrimPrefix(strings.TrimSpace(lex.varTypes[v.Name]), "*")
+				return t != "" && lex.localTypes[t]
+			}
+		case *ast.CompositeLit:
+			tn := strings.TrimPrefix(exprTypeString(v.Type), "*")
+			return tn != "" && lex.localTypes[tn]
+		}
+		return false
+	}
+	isInterfaceType := func(cleanType string) bool {
+		if cleanType == "" || lex.localTypes[cleanType] {
+			return false
+		}
+		if goConcreteStdlibTypes[cleanType] {
+			return false
+		}
+		if _, ok := pkg.interfaces[cleanType]; ok {
+			return true
+		}
+		if _, isStruct := pkg.structs[cleanType]; isStruct {
+			return false
+		}
+		if strings.HasPrefix(cleanType, "interface{") || cleanType == "any" {
+			return true
+		}
+		if st.pkgInterfaces != nil && st.pkgInterfaces[pg.pkgKey][cleanType] {
+			return true
+		}
+		return st.interfaceTypes[cleanType]
+	}
+
+	var resolveExprType func(expr ast.Expr) (cleanType string, shadowedOrAmbig bool)
+	var resolveCallResultsRec func(call *ast.CallExpr) []string
+
+	resolveStructFieldType := func(structName, fieldName string) (string, bool) {
+		seen := map[string]bool{}
+		q := []string{structName}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			if seen[cur] {
+				continue
+			}
+			seen[cur] = true
+			stInfo, ok := pkg.structs[cur]
+			if !ok {
+				continue
+			}
+			if ft, okF := stInfo.fields[fieldName]; okF {
+				return ft, true
+			}
+			for _, emb := range stInfo.embedded {
+				if !seen[emb] {
+					q = append(q, emb)
+				}
+			}
+		}
+		return "", false
+	}
+
+	resolveExprType = func(expr ast.Expr) (string, bool) {
+		expr = goUnwrapParens(expr)
+		if expr == nil {
+			return "", true
+		}
+		if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			expr = goUnwrapParens(u.X)
+		}
+		if s, ok := expr.(*ast.StarExpr); ok {
+			expr = goUnwrapParens(s.X)
+		}
+		switch v := expr.(type) {
+		case *ast.Ident:
+			if lex.activeVars[v.Name] {
+				t := strings.TrimPrefix(strings.TrimSpace(lex.varTypes[v.Name]), "*")
+				_, shadowsImp := pg.imports[v.Name]
+				return t, shadowsImp || t == "" || lex.localTypes[t] || lex.varTypeShadowed[v.Name]
+			}
+			if pt, ok := pkg.pkgVars[v.Name]; ok {
+				return strings.TrimPrefix(pt, "*"), false
+			}
+			return "", true
+		case *ast.SelectorExpr:
+			if v.Sel == nil {
+				return "", true
+			}
+			if id, okID := goUnwrapParens(v.X).(*ast.Ident); okID && !isLocalOrPkgIdent(id.Name) {
+				if imp, okImp := pg.imports[id.Name]; okImp {
+					if imp.importPath == "net/http" && v.Sel.Name == "DefaultClient" {
+						return "http.Client", imp.explicitAlias
+					}
+					if imp.importPath == "io" && v.Sel.Name == "Discard" {
+						return "io.Writer", false
+					}
+				}
+			}
+			baseType, baseAmbig := resolveExprType(v.X)
+			if baseType != "" && !strings.Contains(baseType, ".") && !lex.localTypes[baseType] && !isExprLocalTypeShadowed(v.X) {
+				if ft, okF := resolveStructFieldType(baseType, v.Sel.Name); okF {
+					cleanFT := strings.TrimPrefix(ft, "*")
+					return cleanFT, baseAmbig || lex.localTypes[cleanFT]
+				}
+			}
+			return "", true
+		case *ast.CompositeLit:
+			tn := strings.TrimPrefix(exprTypeString(v.Type), "*")
+			return tn, tn == "" || lex.localTypes[tn]
+		case *ast.CallExpr:
+			if resolveCallResultsRec != nil {
+				results := resolveCallResultsRec(v)
+				if len(results) == 1 {
+					cleanR := strings.TrimPrefix(results[0], "*")
+					return cleanR, lex.localTypes[cleanR]
+				}
+			}
+			return "", true
+		default:
+			return "", true
+		}
+	}
+	resolveCallResultsRec = func(call *ast.CallExpr) []string {
+		if call == nil {
+			return nil
+		}
+		switch fun := goUnwrapParens(call.Fun).(type) {
+		case *ast.Ident:
+			if isLocalDeclared(fun.Name) || lex.localTypes[fun.Name] || pg.hasDotImport {
+				return nil
+			}
+			if sig, ok := pkg.funcs[fun.Name]; ok {
+				return sig.results
+			}
+		case *ast.SelectorExpr:
+			if fun.Sel == nil {
+				return nil
+			}
+			method := fun.Sel.Name
+			if id, okID := goUnwrapParens(fun.X).(*ast.Ident); okID && !isLocalOrPkgIdent(id.Name) {
+				if imp, okImp := pg.imports[id.Name]; okImp && !imp.explicitAlias {
+					if res, okStd := goStdlibReturnTypes[imp.importPath+"."+method]; okStd {
+						return res
+					}
+				}
+			}
+			recvType, ambig := resolveExprType(fun.X)
+			if !ambig && recvType != "" {
+				if dot := strings.LastIndexByte(recvType, '.'); dot > 0 {
+					pkgAlias := recvType[:dot]
+					tName := recvType[dot+1:]
+					if imp, okImp := pg.imports[pkgAlias]; okImp && !imp.explicitAlias {
+						if res, okStd := goStdlibReturnTypes[imp.importPath+"."+tName+"."+method]; okStd {
+							return res
+						}
+					}
+				} else if !lex.localTypes[recvType] {
+					if sig, okM := pkg.methods[recvType+"."+method]; okM {
+						return sig.results
+					}
+					if iface, okI := pkg.interfaces[recvType]; okI {
+						if sig, okIM := iface.methods[method]; okIM {
+							return sig.results
+						}
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	isGoInfallibleWriterCall := func(call *ast.CallExpr) bool {
+		if call == nil {
+			return false
+		}
+		sel, okS := goUnwrapParens(call.Fun).(*ast.SelectorExpr)
+		if !okS || sel.Sel == nil {
+			return false
+		}
+		if len(call.Args) > 0 {
+			if pkgID, okP := goUnwrapParens(sel.X).(*ast.Ident); okP && !isLocalOrPkgIdent(pkgID.Name) {
+				if imp, okImp := pg.imports[pkgID.Name]; okImp {
+					stdKey := imp.importPath + "." + sel.Sel.Name
+					if stdKey == "fmt.Fprintf" || stdKey == "fmt.Fprintln" || stdKey == "fmt.Fprint" || stdKey == "io.WriteString" {
+						arg0 := goUnwrapParens(call.Args[0])
+						if ue, okU := arg0.(*ast.UnaryExpr); okU && ue.Op == token.AND {
+							arg0 = goUnwrapParens(ue.X)
+						}
+						if rt, amb := resolveExprType(arg0); !amb && goIsInfallibleWriterType(rt) {
+							return true
+						}
+						if isExprProvenIODiscard(arg0) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		if sel.Sel.Name == "Write" || sel.Sel.Name == "WriteString" {
+			recv := goUnwrapParens(sel.X)
+			if isExprProvenIODiscard(recv) {
+				return true
+			}
+			if rt, amb := resolveExprType(recv); !amb && goIsInfallibleWriterType(rt) {
+				return true
+			}
+		}
+		return false
+	}
+
+	resolveCallSigForDiscard := func(call *ast.CallExpr) goResolvedCallSig {
+		if call == nil {
+			return goResolvedCallSig{}
+		}
+		full, leaf := goCallFullName(call)
+		plausible := isWriteSideEffectName(full, leaf) || isOutboundHTTPClientCall(full, leaf)
+		shadowedErrorType := pkg.definedTypes["error"] || lex.localTypes["error"]
+
+		switch fun := goUnwrapParens(call.Fun).(type) {
+		case *ast.Ident:
+			fnName := fun.Name
+			if fnName == "delete" || fnName == "close" || fnName == "copy" || fnName == "print" || fnName == "println" || fnName == "append" || fnName == "len" || fnName == "cap" {
+				return goResolvedCallSig{}
+			}
+			if lex.localTypes[fnName] {
+				return goResolvedCallSig{}
+			}
+			if isLocalDeclared(fnName) {
+				// Local variable or callback parameter shadows package functions.
+				ft := strings.TrimSpace(varTypes[fnName])
+				if strings.HasPrefix(ft, "func(") && !strings.Contains(ft, "error") {
+					// Explicit non-error callback type like func(string) int -> definitely non-error.
+					return goResolvedCallSig{known: true, unambiguous: false, resultTypes: []string{"non_error"}}
+				}
+				return goResolvedCallSig{known: false, unambiguous: false, plausibleWrite: plausible || strings.Contains(ft, "error")}
+			}
+			if sig, ok := pkg.funcs[fnName]; ok {
+				return goResolvedCallSig{
+					known:          true,
+					unambiguous:    !pg.hasDotImport && !shadowedErrorType,
+					resultTypes:    sig.results,
+					plausibleWrite: plausible,
+				}
+			}
+			return goResolvedCallSig{known: false, unambiguous: false, plausibleWrite: plausible}
+
+		case *ast.SelectorExpr:
+			if fun.Sel == nil {
+				return goResolvedCallSig{}
+			}
+			method := fun.Sel.Name
+			if id, okID := goUnwrapParens(fun.X).(*ast.Ident); okID && !isLocalOrPkgIdent(id.Name) {
+				if imp, okImp := pg.imports[id.Name]; okImp {
+					key := imp.importPath + "." + method
+					if res, okStd := goStdlibErrorFuncs[key]; okStd {
+						return goResolvedCallSig{
+							known:          true,
+							unambiguous:    !imp.explicitAlias && !shadowedErrorType && !pg.hasDotImport,
+							resultTypes:    res,
+							plausibleWrite: true,
+						}
+					}
+					if imp.importPath == "fmt" || imp.importPath == "strings" || imp.importPath == "bytes" || imp.importPath == "strconv" {
+						return goResolvedCallSig{}
+					}
+					return goResolvedCallSig{known: false, unambiguous: false, plausibleWrite: plausible}
+				}
+			}
+
+			recvType, ambig := resolveExprType(fun.X)
+			if recvType != "" {
+				if dot := strings.LastIndexByte(recvType, '.'); dot > 0 {
+					pkgAlias := recvType[:dot]
+					tName := recvType[dot+1:]
+					if imp, okImp := pg.imports[pkgAlias]; okImp {
+						key := imp.importPath + "." + tName + "." + method
+						if res, okStd := goStdlibMethodSigs[key]; okStd {
+							return goResolvedCallSig{
+								known:          true,
+								unambiguous:    !ambig && !imp.explicitAlias && !shadowedErrorType && !pg.hasDotImport,
+								resultTypes:    res,
+								plausibleWrite: true,
+							}
+						}
+					}
+					return goResolvedCallSig{known: false, unambiguous: false, plausibleWrite: plausible}
+				}
+				if lex.localTypes[recvType] || isExprLocalTypeShadowed(fun.X) {
+					return goResolvedCallSig{known: false, unambiguous: false, plausibleWrite: plausible}
+				}
+				if sig, okM := pkg.methods[recvType+"."+method]; okM {
+					return goResolvedCallSig{
+						known:          true,
+						unambiguous:    !ambig && pkg.definedTypes[recvType] && !shadowedErrorType && !pg.hasDotImport,
+						resultTypes:    sig.results,
+						plausibleWrite: plausible,
+					}
+				}
+				if iface, okI := pkg.interfaces[recvType]; okI {
+					if sig, okIM := iface.methods[method]; okIM {
+						return goResolvedCallSig{
+							known:          true,
+							unambiguous:    !ambig && pkg.definedTypes[recvType] && !shadowedErrorType && !pg.hasDotImport,
+							resultTypes:    sig.results,
+							plausibleWrite: plausible,
+						}
+					}
+				}
+			}
+			return goResolvedCallSig{known: false, unambiguous: false, plausibleWrite: plausible}
+
+		default:
+			return goResolvedCallSig{known: false, unambiguous: false, plausibleWrite: plausible}
+		}
+	}
+
+	isGoReflectDynamicCall := func(call *ast.CallExpr) bool {
+		if call == nil {
+			return false
+		}
+		sel, ok := goUnwrapParens(call.Fun).(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil {
+			return false
+		}
+		method := sel.Sel.Name
+		if !goReflectDynamicMethods[method] {
+			return false
+		}
+		// Walk down selector/call chain to see if root is stdlib `reflect` or a `reflect.Value`/`reflect.Type` var.
+		cur := goUnwrapParens(sel.X)
+		for cur != nil {
+			switch x := cur.(type) {
+			case *ast.Ident:
+				if !isLocalOrPkgIdent(x.Name) {
+					if imp, ok := pg.imports[x.Name]; ok && imp.importPath == "reflect" {
+						return true
+					}
+				}
+				if t := varTypes[x.Name]; t == "reflect.Value" || t == "reflect.Type" {
+					return true
+				}
+				return false
+			case *ast.CallExpr:
+				if cSel, okCS := goUnwrapParens(x.Fun).(*ast.SelectorExpr); okCS {
+					cur = goUnwrapParens(cSel.X)
+					continue
+				}
+				return false
+			case *ast.SelectorExpr:
+				cur = goUnwrapParens(x.X)
+			default:
+				return false
+			}
+		}
+		return false
 	}
 
 	hasAnyErrorCheck := false
@@ -327,68 +1289,67 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 	mutatedStateBeforeCall := false
 	rawCallsSeen := map[string]bool{}
 
-	recordRawCall := func(full, leaf string, branchPath []wfBranchFrame, cLine int, cOrder int, inDefer bool) {
-		if full == "" {
-			return
+	checkExternalSDKByImportOrType := func(call *ast.CallExpr, full, leaf, recvType string) bool {
+		if isExternalServiceSDKCall(full, leaf, recvType) {
+			return true
 		}
-		if !rawCallsSeen[full] {
-			rawCallsSeen[full] = true
-			ff.RawCalls = append(ff.RawCalls, full)
-		}
-		if isOutboundHTTPClientCall(full, leaf) || isWriteSideEffectName(full, leaf) || isReadStoreCallName(full, leaf) {
-			return
-		}
-		// Detect interface delegation or callback parameter calls.
-		rootIdent := strings.Split(full, ".")[0]
-		if !isStdHTTPOrCtxParam(rootIdent, paramTypes[rootIdent]) && (paramNames[full] || paramNames[rootIdent]) {
-			if pt := paramTypes[rootIdent]; pt != "" && st.interfaceTypes[pt] {
-				ff.HasInterfaceCall = true
-			}
-			if paramNames[full] {
-				ff.HasUnresolvedCall = true
+		if sel, ok := goUnwrapParens(call.Fun).(*ast.SelectorExpr); ok {
+			if id, okID := goUnwrapParens(sel.X).(*ast.Ident); okID && !isLocalOrPkgIdent(id.Name) {
+				if imp, okImp := pg.imports[id.Name]; okImp {
+					lowImp := strings.ToLower(imp.importPath)
+					for _, sdk := range []string{"grpc", "kafka", "sarama", "nats", "sqs", "pubsub", "go-redis", "stripe", "aws-sdk", "resty", "fasthttp"} {
+						if strings.Contains(lowImp, sdk) {
+							return true
+						}
+					}
+				}
 			}
 		}
-		if !isBenignOrHandledCall(full, leaf, paramNames) {
-			if isStdHTTPOrCtxParam(rootIdent, paramTypes[rootIdent]) {
-				return
-			}
-			ff.LocalCallees = append(ff.LocalCallees, full)
-			if !inDefer {
-				ff.LocalCalleeSites = append(ff.LocalCalleeSites, wfCalleeSite{
-					RawName:    full,
-					Line:       cLine,
-					Order:      cOrder,
-					BranchPath: cloneBranchPath(branchPath),
-				})
+		if dot := strings.IndexByte(recvType, '.'); dot > 0 {
+			pkgAlias := recvType[:dot]
+			if imp, okImp := pg.imports[pkgAlias]; okImp {
+				lowImp := strings.ToLower(imp.importPath)
+				for _, sdk := range []string{"grpc", "kafka", "sarama", "nats", "sqs", "pubsub", "go-redis", "stripe", "aws-sdk", "resty", "fasthttp"} {
+					if strings.Contains(lowImp, sdk) {
+						return true
+					}
+				}
 			}
 		}
+		return false
 	}
 
-	inferEntityFromExpr := func(x ast.Expr, fallback string) string {
+	inferEntityFromExpr := func(x ast.Expr, fallback string) (entity string, heuristic bool) {
 		x = goUnwrapParens(x)
 		if star, okS := x.(*ast.StarExpr); okS {
 			x = goUnwrapParens(star.X)
 		}
 		switch v := x.(type) {
 		case *ast.Ident:
-			if t := varTypes[v.Name]; t != "" {
-				return t
+			if t := strings.TrimPrefix(varTypes[v.Name], "*"); t != "" && !strings.HasPrefix(t, "interface{") && t != "any" {
+				return t, false
+			}
+			if pt := strings.TrimPrefix(pkg.pkgVars[v.Name], "*"); pt != "" && !strings.HasPrefix(pt, "interface{") && pt != "any" {
+				return pt, false
 			}
 			if v.Name != "" && !strings.EqualFold(v.Name, "self") && !strings.EqualFold(v.Name, "this") {
-				return strings.Title(v.Name)
+				return strings.Title(v.Name), true
 			}
 		case *ast.SelectorExpr:
-			if t := varTypes[v.Sel.Name]; t != "" {
-				return t
+			if ft, ambig := resolveExprType(x); !ambig && ft != "" && !strings.HasPrefix(ft, "interface{") && ft != "any" {
+				return strings.TrimPrefix(ft, "*"), false
 			}
 			if v.Sel != nil && v.Sel.Name != "" {
-				return strings.Title(v.Sel.Name)
+				if t := strings.TrimPrefix(varTypes[v.Sel.Name], "*"); t != "" {
+					return t, true
+				}
+				return strings.Title(v.Sel.Name), true
 			}
 		}
 		if fallback != "" {
-			return fallback
+			return fallback, true
 		}
-		return ff.Receiver
+		return ff.Receiver, true
 	}
 
 	exprMentionsStatus := func(expr ast.Expr) (targetKey string, entity string, summary string, ok bool) {
@@ -403,7 +1364,7 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 			case *ast.SelectorExpr:
 				if isStatusFieldName(node.Sel.Name) {
 					ok = true
-					entity = inferEntityFromExpr(node.X, "")
+					entity, _ = inferEntityFromExpr(node.X, "")
 					targetKey = goStatusSelectorTargetKey(fset, src, node)
 					summary = "status check on " + exprTypeString(node)
 					return false
@@ -440,6 +1401,7 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 	}
 
 	var postStateFallibleCalls []wfCallSite
+	errCleanupDepth := 0
 	var walkStmts func(stmts []ast.Stmt, activeGuard string, env map[string]string, branchPath []wfBranchFrame, inDefer bool, inLoop bool, scope *goBlockScope) map[string]string
 	allocConditionalPath := func(branchPath []wfBranchFrame, inLoop bool) (int, []wfBranchFrame) {
 		scGid := st.allocBranchGroupID()
@@ -480,6 +1442,16 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 			recordExprCalls(e.Y, branchPath, inDefer, inLoop)
 
 		case *ast.UnaryExpr:
+			if e.Op == token.ARROW {
+				ff.HasAsyncBoundary = true
+				st.asyncBoundaryCount++
+				cLine := fset.Position(e.Pos()).Line
+				cOrder := 0
+				if !inDefer {
+					cOrder = allocOrder()
+				}
+				ff.AsyncSites = append(ff.AsyncSites, wfCallSite{FuncKey: ff.Key, Name: "<- chan", Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+			}
 			recordExprCalls(e.X, branchPath, inDefer, inLoop)
 
 		case *ast.SelectorExpr:
@@ -515,7 +1487,7 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 			for _, elt := range e.Elts {
 				recordExprCalls(elt, branchPath, inDefer, inLoop)
 			}
-			tName := exprTypeString(e.Type)
+			tName := strings.TrimPrefix(exprTypeString(e.Type), "*")
 			for _, elt := range e.Elts {
 				kv, okKV := elt.(*ast.KeyValueExpr)
 				if !okKV {
@@ -531,41 +1503,48 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				}
 				cLine := fset.Position(kv.Pos()).Line
 				ent := tName
-				if ent == "" {
+				entHeuristic := false
+				if ent == "" || strings.HasPrefix(ent, "struct{") {
 					ent = ff.Receiver
+					entHeuristic = true
 				}
 				mutatedStateBeforeCall = true
 				ff.StatusMutations = append(ff.StatusMutations, wfStatusMutation{
-					Entity:      ent,
-					FieldName:   kIdent.Name,
-					ToState:     toVal,
-					IsDynamicTo: isDyn,
-					Line:        cLine,
-					Guarded:     true, // literal construction initializes a new value
+					Entity:          ent,
+					FieldName:       kIdent.Name,
+					ToState:         toVal,
+					IsDynamicTo:     isDyn,
+					EntityHeuristic: entHeuristic,
+					Line:            cLine,
+					Guarded:         true, // literal construction initializes a new value
 				})
 				st.transitions = append(st.transitions, wfTransitionFact{
-					Entity:        ent,
-					FieldName:     kIdent.Name,
-					ToState:       toVal,
-					IsDynamicTo:   isDyn,
-					TriggerSymbol: ff.Name,
-					GuardSummary:  "struct initialization",
-					Module:        ff.Module,
-					Path:          ff.Path,
-					Line:          cLine,
-					Lang:          "go",
-					Guarded:       true,
-					FromGoAST:     true,
+					Entity:          ent,
+					FieldName:       kIdent.Name,
+					ToState:         toVal,
+					IsDynamicTo:     isDyn,
+					EntityHeuristic: entHeuristic,
+					FuncKey:         ff.Key,
+					TriggerSymbol:   ff.Name,
+					GuardSummary:    "struct initialization",
+					Module:          ff.Module,
+					Path:            ff.Path,
+					Line:            cLine,
+					Lang:            "go",
+					Guarded:         true,
+					FromGoAST:       true,
 				})
 			}
 
 		case *ast.FuncLit:
 			if e.Body != nil {
+				preDiscard := cloneBoolMap(lex.varIsDiscard)
 				litScope := newGoBlockScope()
-				declareFuncLitScopeVars(litScope, e.Type, varTypes)
+				declareFuncLitScopeVars(litScope, e.Type, lex)
 				scGid, litPath := allocConditionalPath(branchPath, inLoop)
 				walkStmts(e.Body.List, "", map[string]string{}, litPath, inDefer, inLoop, litScope)
-				litScope.restoreTypesOnly(varTypes)
+				litScope.restoreTypesOnly(lex)
+				setBoolMap(lex.varIsDiscard, intersectBoolMaps(preDiscard, lex.varIsDiscard))
 				recordBranchEnd(scGid, 0, allocOrder())
 			}
 
@@ -577,9 +1556,9 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				}
 				if fl.Body != nil {
 					litScope := newGoBlockScope()
-					declareFuncLitScopeVars(litScope, fl.Type, varTypes)
+					declareFuncLitScopeVars(litScope, fl.Type, lex)
 					walkStmts(fl.Body.List, "", map[string]string{}, branchPath, inDefer, inLoop, litScope)
-					litScope.restoreTypesOnly(varTypes)
+					litScope.restoreTypesOnly(lex)
 				}
 				return
 			}
@@ -587,36 +1566,188 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 			for _, arg := range e.Args {
 				recordExprCalls(arg, branchPath, inDefer, inLoop)
 			}
-			full, leaf := goCallFullName(e)
-			if full == "" {
-				return
-			}
+
 			cLine := fset.Position(e.Pos()).Line
 			cOrder := 0
 			if !inDefer {
 				cOrder = allocOrder()
 			}
-			recordRawCall(full, leaf, branchPath, cLine, cOrder, inDefer)
-			if !inDefer && isOutboundHTTPClientCall(full, leaf) {
+			fun := goUnwrapParens(e.Fun)
+			full, leaf := goCallFullName(e)
+
+			// 1. Check reflect.* dynamic calls/mutations.
+			if isGoReflectDynamicCall(e) {
+				ff.HasDynamicCall = true
+				ff.HasUnresolvedCall = true
+				ff.HasDynamicStateMutation = true
+				st.dynamicCallCount++
+				st.unresolvedCallSiteCount++
+				if full != "" && !rawCallsSeen[full] {
+					rawCallsSeen[full] = true
+					ff.RawCalls = append(ff.RawCalls, full)
+				}
+				return
+			}
+
+			// 2. Check indirect / dynamic calls (`handlers[k]()`, `getFn()()`, type assertions, local func callbacks).
+			isDynamic := false
+			isInterfaceTypeAssert := false
+			switch fv := fun.(type) {
+			case *ast.CallExpr:
+				isDynamic = true
+			case *ast.TypeAssertExpr:
+				isDynamic = true
+			case *ast.IndexExpr:
+				if id, okID := goUnwrapParens(fv.X).(*ast.Ident); okID && !isLocalDeclared(id.Name) {
+					if _, isGenericFunc := pkg.funcs[id.Name]; isGenericFunc {
+						break
+					}
+					if _, isType := pkg.definedTypes[id.Name]; isType {
+						break
+					}
+				}
+				isDynamic = true
+			case *ast.IndexListExpr:
+				if id, okID := goUnwrapParens(fv.X).(*ast.Ident); okID && !isLocalDeclared(id.Name) {
+					if _, isGenericFunc := pkg.funcs[id.Name]; isGenericFunc {
+						break
+					}
+					if _, isType := pkg.definedTypes[id.Name]; isType {
+						break
+					}
+				}
+				isDynamic = true
+			case *ast.SelectorExpr:
+				switch sx := goUnwrapParens(fv.X).(type) {
+				case *ast.TypeAssertExpr:
+					isDynamic = true
+					isInterfaceTypeAssert = true
+				case *ast.IndexExpr, *ast.IndexListExpr:
+					isDynamic = true
+				case *ast.CallExpr:
+					if rt, _ := resolveExprType(sx); rt == "" {
+						isDynamic = true
+					}
+				}
+			case *ast.Ident:
+				if isLocalDeclared(fv.Name) {
+					isDynamic = true
+				}
+			}
+
+			if isDynamic {
+				ff.HasDynamicCall = true
+				ff.HasUnresolvedCall = true
+				st.dynamicCallCount++
+				st.unresolvedCallSiteCount++
+				if isInterfaceTypeAssert {
+					ff.HasInterfaceCall = true
+					st.interfaceCallCount++
+				}
+				if full != "" {
+					if !rawCallsSeen[full] {
+						rawCallsSeen[full] = true
+						ff.RawCalls = append(ff.RawCalls, full)
+					}
+					if !inDefer && isOutboundHTTPClientCall(full, leaf) {
+						site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
+						ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, site)
+						if mutatedStateBeforeCall {
+							postStateFallibleCalls = append(postStateFallibleCalls, site)
+						}
+					} else if !inDefer && isWriteSideEffectName(full, leaf) {
+						site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
+						ff.WriteCalls = append(ff.WriteCalls, site)
+						if mutatedStateBeforeCall {
+							postStateFallibleCalls = append(postStateFallibleCalls, site)
+						}
+					}
+				}
+				return
+			}
+
+			if full == "" {
+				return
+			}
+			if !rawCallsSeen[full] {
+				rawCallsSeen[full] = true
+				ff.RawCalls = append(ff.RawCalls, full)
+			}
+
+			// 3. Check receiver type on selector calls BEFORE any write/read/HTTP early return!
+			var recvType string
+			isCustomHTTPClient := false
+			isCustomHTTPClientMethod := false
+			isInterfaceRecv := false
+			if sel, okSel := fun.(*ast.SelectorExpr); okSel && sel.Sel != nil {
+				rt, _ := resolveExprType(sel.X)
+				recvType = rt
+				rootIdent := strings.Split(full, ".")[0]
+				if strings.HasPrefix(rt, "func(") {
+					ff.HasDynamicCall = true
+					ff.HasUnresolvedCall = true
+					st.dynamicCallCount++
+					st.unresolvedCallSiteCount++
+				} else if !isStdHTTPOrCtxParam(rootIdent, rt) && isInterfaceType(rt) {
+					isInterfaceRecv = true
+					ff.HasInterfaceCall = true
+					ff.HasUnresolvedCall = true
+					st.interfaceCallCount++
+					st.unresolvedCallSiteCount++
+				}
+				// Check custom *http.Client / http.Client receiver.
+				if isGoHTTPClientTypeName(rt, pg.imports) || goIsHTTPClientCompositeLit(sel.X, pg.imports) {
+					isCustomHTTPClient = true
+					mName := sel.Sel.Name
+					if mName == "Do" || mName == "Get" || mName == "Post" || mName == "PostForm" || mName == "Head" {
+						isCustomHTTPClientMethod = true
+						if id, okID := goUnwrapParens(sel.X).(*ast.Ident); okID {
+							if varHasHTTPTimeout[id.Name] || (pkg.pkgVars[id.Name] != "" && pkg.pkgVarHasHTTPTimeout[id.Name]) {
+								ff.HasTimeout = true
+							}
+						} else if innerSel, okIS := goUnwrapParens(sel.X).(*ast.SelectorExpr); okIS && innerSel.Sel != nil {
+							baseT, _ := resolveExprType(innerSel.X)
+							if baseT != "" && pkg.structFieldHasHTTPTimeout[baseT+"."+innerSel.Sel.Name] {
+								ff.HasTimeout = true
+							}
+						} else if goIsHTTPClientLitWithTimeout(sel.X, pg.imports) {
+							ff.HasTimeout = true
+						}
+					}
+				}
+			}
+
+			isHTTP := isOutboundHTTPClientCall(full, leaf) || isCustomHTTPClientMethod
+			isExtSDK := checkExternalSDKByImportOrType(e, full, leaf, recvType) || isCustomHTTPClient
+			isWrite := isWriteSideEffectName(full, leaf)
+			isRead := isReadStoreCallName(full, leaf) && !isCustomHTTPClientMethod
+
+			if isExtSDK {
+				ff.HasExternalServiceCall = true
+				st.externalServiceCount++
+				ff.ExternalServiceCalls = append(ff.ExternalServiceCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+			}
+			if !inDefer && isHTTP {
 				site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
 				ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, site)
 				if mutatedStateBeforeCall {
 					postStateFallibleCalls = append(postStateFallibleCalls, site)
 				}
 			}
-			if !inDefer && isWriteSideEffectName(full, leaf) {
+			if !inDefer && isWrite && !isCustomHTTPClientMethod {
 				site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
 				ff.WriteCalls = append(ff.WriteCalls, site)
 				if mutatedStateBeforeCall {
 					postStateFallibleCalls = append(postStateFallibleCalls, site)
 				}
 			}
-			if !inDefer && isReadStoreCallName(full, leaf) {
+			if !inDefer && isRead {
 				ff.ReadCalls = append(ff.ReadCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
 				if seenReadLine == 0 {
 					seenReadLine = cLine
 				}
 			}
+
 			// Detect http.HandleFunc("/route", handler) or mux.Post("/route", handler)
 			lowLeaf := strings.ToLower(leaf)
 			if (lowLeaf == "handlefunc" || lowLeaf == "handle" || lowLeaf == "post" || lowLeaf == "put" || lowLeaf == "patch") && len(e.Args) >= 1 {
@@ -635,6 +1766,25 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 							_ = hLeaf
 						}
 					}
+				}
+			}
+
+			if isHTTP || isWrite || isRead || isExtSDK || isInterfaceRecv {
+				return
+			}
+			rootIdent := strings.Split(full, ".")[0]
+			if !isBenignOrHandledCall(full, leaf, paramNames) {
+				if isStdHTTPOrCtxParam(rootIdent, varTypes[rootIdent]) {
+					return
+				}
+				ff.LocalCallees = append(ff.LocalCallees, full)
+				if !inDefer {
+					ff.LocalCalleeSites = append(ff.LocalCalleeSites, wfCalleeSite{
+						RawName:    full,
+						Line:       cLine,
+						Order:      cOrder,
+						BranchPath: cloneBranchPath(branchPath),
+					})
 				}
 			}
 		}
@@ -660,6 +1810,12 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 			case *ast.DeclStmt:
 				if gd, okGD := s.Decl.(*ast.GenDecl); okGD {
 					for _, sp := range gd.Specs {
+						if ts, okTS := sp.(*ast.TypeSpec); okTS {
+							if ts.Name != nil && ts.Name.Name != "" && ts.Name.Name != "_" {
+								scope.declareType(ts.Name.Name, lex)
+							}
+							continue
+						}
 						vs, okVS := sp.(*ast.ValueSpec)
 						if !okVS {
 							continue
@@ -668,25 +1824,62 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 							recordExprCalls(val, branchPath, inDefer, inLoop)
 						}
 						specType := ""
+						specTypeShadowed := false
 						if vs.Type != nil {
 							specType = strings.TrimPrefix(exprTypeString(vs.Type), "*")
+							specTypeShadowed = specType != "" && lex.localTypes[specType]
+						}
+						valTypes := make([]string, len(vs.Values))
+						valTypeShadowed := make([]bool, len(vs.Values))
+						valHasHTTPTimeout := make([]bool, len(vs.Values))
+						valIsDiscard := make([]bool, len(vs.Values))
+						for idx, val := range vs.Values {
+							if specType == "" {
+								if tn := goCompositeLitTypeName(val); tn != "" {
+									valTypes[idx] = tn
+									valTypeShadowed[idx] = lex.localTypes[tn]
+								} else if rt, amb := resolveExprType(val); rt != "" {
+									if !amb {
+										valTypes[idx] = rt
+									} else if lex.localTypes[rt] || isExprLocalTypeShadowed(val) {
+										valTypes[idx] = rt
+										valTypeShadowed[idx] = true
+									}
+								}
+							}
+							if goIsHTTPClientLitWithTimeout(val, pg.imports) {
+								valHasHTTPTimeout[idx] = true
+							}
+							if isExprProvenIODiscard(val) {
+								valIsDiscard[idx] = true
+							}
 						}
 						for idx, nameID := range vs.Names {
 							if nameID != nil && nameID.Name != "_" {
 								if gd.Tok == token.VAR || gd.Tok == token.CONST {
-									scope.declareVar(nameID.Name, curEnv, varTypes)
+									scope.declareVar(nameID.Name, curEnv, lex)
 								} else {
 									clearRootStateEnv(curEnv, nameID.Name)
 								}
 								if specType != "" {
-									varTypes[nameID.Name] = specType
+									lex.varTypes[nameID.Name] = specType
+									if specTypeShadowed {
+										lex.varTypeShadowed[nameID.Name] = true
+									}
 								}
 								if idx < len(vs.Values) {
 									applyCompositeLitState(curEnv, nameID.Name, vs.Values[idx])
-									if specType == "" {
-										if tn := goCompositeLitTypeName(vs.Values[idx]); tn != "" {
-											varTypes[nameID.Name] = tn
+									if specType == "" && valTypes[idx] != "" {
+										lex.varTypes[nameID.Name] = valTypes[idx]
+										if valTypeShadowed[idx] {
+											lex.varTypeShadowed[nameID.Name] = true
 										}
+									}
+									if valHasHTTPTimeout[idx] {
+										lex.varHasHTTPTimeout[nameID.Name] = true
+									}
+									if valIsDiscard[idx] {
+										lex.varIsDiscard[nameID.Name] = true
 									}
 								}
 							}
@@ -696,53 +1889,163 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 
 			case *ast.AssignStmt:
 				sLine := fset.Position(s.Pos()).Line
-				// Check for `_ = fallibleCall(...)` outside defer.
+				// Check for `_ = fallibleCall(...)` or multi-return `a, _ := fallibleCall(...)` outside defer.
 				if !inDefer && len(s.Rhs) == 1 && len(s.Lhs) >= 1 {
-					if lastIdent, okI := s.Lhs[len(s.Lhs)-1].(*ast.Ident); okI && lastIdent.Name == "_" {
-						if call, okC := s.Rhs[0].(*ast.CallExpr); okC {
-							full, leaf := goCallFullName(call)
-							if isWriteSideEffectName(full, leaf) || isOutboundHTTPClientCall(full, leaf) {
+					var blankIdxs []int
+					for idx, lhsExpr := range s.Lhs {
+						if id, okI := goUnwrapParens(lhsExpr).(*ast.Ident); okI && id.Name == "_" {
+							blankIdxs = append(blankIdxs, idx)
+						}
+					}
+					if len(blankIdxs) > 0 {
+						if call, okC := goUnwrapParens(s.Rhs[0]).(*ast.CallExpr); okC {
+							sig := resolveCallSigForDiscard(call)
+							full, _ := goCallFullName(call)
+							if full == "" {
+								full = goNodeText(fset, src, call.Fun)
+							}
+							emitDiscard := false
+							verifiedExact := false
+							lastBlank := false
+							for _, bi := range blankIdxs {
+								if bi == len(s.Lhs)-1 {
+									lastBlank = true
+									break
+								}
+							}
+							if sig.known {
+								if len(s.Lhs) == len(sig.resultTypes) {
+									for _, bi := range blankIdxs {
+										if bi < len(sig.resultTypes) && sig.resultTypes[bi] == "error" {
+											emitDiscard = true
+											verifiedExact = sig.unambiguous
+											break
+										}
+									}
+								} else if sig.plausibleWrite && lastBlank {
+									for _, rt := range sig.resultTypes {
+										if rt == "error" {
+											emitDiscard = true
+											verifiedExact = false
+											break
+										}
+									}
+								}
+							} else if sig.plausibleWrite && lastBlank {
+								emitDiscard = true
+								verifiedExact = false
+							}
+							if emitDiscard {
+								_, callLeaf := goCallFullName(call)
+								// Skip idiomatic Go best-effort cleanup inside an `if err != nil { ... }` branch
+								// (e.g., `_ = l.file.Close()`, `_ = tx.Rollback()`, `_ = os.Remove(tmp)`).
+								if errCleanupDepth > 0 && goIsBestEffortCleanupCall(full, callLeaf) {
+									emitDiscard = false
+								}
+							}
+							if emitDiscard && isGoInfallibleWriterCall(call) {
+								// Skip writes to Go stdlib infallible writers (`hash.Hash`, `bytes.Buffer`, `strings.Builder`, `io.Discard`),
+								// whose Write method is guaranteed by contract never to return a non-nil error.
+								emitDiscard = false
+							}
+							if emitDiscard {
 								ff.DiscardedErrors = append(ff.DiscardedErrors, wfDiscardedError{
-									Kind: "ignored_err",
-									Call: full,
-									Line: sLine,
+									Kind:               "ignored_err",
+									Call:               full,
+									Line:               sLine,
+									VerifiedExactError: verifiedExact,
 								})
 							}
 						}
 					}
 				}
+
 				// Evaluate LHS sub-expressions and RHS calls before shadowing/resetting/updating LHS object state.
 				for _, lhs := range s.Lhs {
 					recordExprCalls(lhs, branchPath, inDefer, inLoop)
 				}
 				for _, rhs := range s.Rhs {
+					isCleanupAssign := false
+					if len(s.Lhs) == 1 {
+						if id, okID := goUnwrapParens(s.Lhs[0]).(*ast.Ident); okID {
+							lowName := strings.ToLower(id.Name)
+							if strings.Contains(lowName, "cleanup") || strings.Contains(lowName, "teardown") || lowName == "closefn" || lowName == "rollback" {
+								if _, okFL := goUnwrapParens(rhs).(*ast.FuncLit); okFL {
+									isCleanupAssign = true
+								}
+							}
+						}
+					}
+					if isCleanupAssign {
+						errCleanupDepth++
+					}
 					recordExprCalls(rhs, branchPath, inDefer, inLoop)
+					if isCleanupAssign {
+						errCleanupDepth--
+					}
 				}
+
+				// Resolve RHS types BEFORE declaring/shadowing LHS idents (Go evaluates RHS before LHS binding).
+				var rhsResolvedTypes []string
+				var rhsTypeShadowed []bool
+				var rhsHasHTTPTimeout []bool
+				var rhsIsDiscard []bool
+				if len(s.Rhs) == 1 && len(s.Lhs) > 1 {
+					if call, okC := goUnwrapParens(s.Rhs[0]).(*ast.CallExpr); okC {
+						resTypes := resolveCallResultsRec(call)
+						if len(resTypes) == len(s.Lhs) {
+							rhsResolvedTypes = resTypes
+						}
+					}
+				} else if len(s.Rhs) == len(s.Lhs) {
+					rhsResolvedTypes = make([]string, len(s.Rhs))
+					rhsTypeShadowed = make([]bool, len(s.Rhs))
+					rhsHasHTTPTimeout = make([]bool, len(s.Rhs))
+					rhsIsDiscard = make([]bool, len(s.Rhs))
+					for idx, rhs := range s.Rhs {
+						if tn := goCompositeLitTypeName(rhs); tn != "" {
+							rhsResolvedTypes[idx] = tn
+							rhsTypeShadowed[idx] = lex.localTypes[tn]
+						} else if rt, amb := resolveExprType(rhs); rt != "" {
+							if !amb {
+								rhsResolvedTypes[idx] = rt
+							} else if lex.localTypes[rt] || isExprLocalTypeShadowed(rhs) {
+								rhsResolvedTypes[idx] = rt
+								rhsTypeShadowed[idx] = true
+							}
+						}
+						if goIsHTTPClientLitWithTimeout(rhs, pg.imports) {
+							rhsHasHTTPTimeout[idx] = true
+						}
+						if isExprProvenIODiscard(rhs) {
+							rhsIsDiscard[idx] = true
+						}
+					}
+				}
+
 				// Track newly declared/shadowed bindings in the current lexical block.
 				if s.Tok == token.DEFINE {
 					for _, lhs := range s.Lhs {
 						if id, okI := goUnwrapParens(lhs).(*ast.Ident); okI && id.Name != "_" {
-							scope.declareVar(id.Name, curEnv, varTypes)
+							scope.declareVar(id.Name, curEnv, lex)
 						}
 					}
 				}
-				// Track variable type from RHS composite lit (`order := &Order{...}`).
-				if len(s.Lhs) >= 1 && len(s.Rhs) == 1 {
-					if id, okI := s.Lhs[0].(*ast.Ident); okI && id.Name != "_" {
-						if tn := goCompositeLitTypeName(s.Rhs[0]); tn != "" {
-							varTypes[id.Name] = tn
-						}
-					}
-				}
+
 				// Check status/state field assignments (`order.Status = StatusPaid`), whole-object reassignments, or RMW mutations.
 				for idx, lhs := range s.Lhs {
 					switch lv := goUnwrapParens(lhs).(type) {
 					case *ast.SelectorExpr:
 						fName := lv.Sel.Name
 						lowField := strings.ToLower(fName)
+						if fName == "Timeout" {
+							if id, okID := goUnwrapParens(lv.X).(*ast.Ident); okID && isGoHTTPClientTypeName(varTypes[id.Name], pg.imports) {
+								varHasHTTPTimeout[id.Name] = true
+							}
+						}
 						if isStatusFieldName(fName) && idx < len(s.Rhs) {
 							toVal, isDyn := goStatusValueString(s.Rhs[idx])
-							ent := inferEntityFromExpr(lv.X, ff.Receiver)
+							ent, entHeuristic := inferEntityFromExpr(lv.X, ff.Receiver)
 							targetKey := goStatusSelectorTargetKey(fset, src, lv)
 							fromState := ""
 							if targetKey != "" {
@@ -752,29 +2055,32 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 							gSummary := localGuard
 							mutatedStateBeforeCall = true
 							ff.StatusMutations = append(ff.StatusMutations, wfStatusMutation{
-								Entity:      ent,
-								FieldName:   fName,
-								FromState:   fromState,
-								ToState:     toVal,
-								IsDynamicTo: isDyn,
-								Line:        sLine,
-								Guarded:     guarded,
-								GuardExpr:   gSummary,
+								Entity:          ent,
+								FieldName:       fName,
+								FromState:       fromState,
+								ToState:         toVal,
+								IsDynamicTo:     isDyn,
+								EntityHeuristic: entHeuristic,
+								Line:            sLine,
+								Guarded:         guarded,
+								GuardExpr:       gSummary,
 							})
 							st.transitions = append(st.transitions, wfTransitionFact{
-								Entity:        ent,
-								FieldName:     fName,
-								FromState:     fromState,
-								ToState:       toVal,
-								IsDynamicTo:   isDyn,
-								TriggerSymbol: ff.Name,
-								GuardSummary:  gSummary,
-								Module:        ff.Module,
-								Path:          ff.Path,
-								Line:          sLine,
-								Lang:          "go",
-								Guarded:       guarded,
-								FromGoAST:     true,
+								Entity:          ent,
+								FieldName:       fName,
+								FromState:       fromState,
+								ToState:         toVal,
+								IsDynamicTo:     isDyn,
+								EntityHeuristic: entHeuristic,
+								FuncKey:         ff.Key,
+								TriggerSymbol:   ff.Name,
+								GuardSummary:    gSummary,
+								Module:          ff.Module,
+								Path:            ff.Path,
+								Line:            sLine,
+								Lang:            "go",
+								Guarded:         guarded,
+								FromGoAST:       true,
 							})
 							if targetKey != "" {
 								if toVal != "" && !isDyn {
@@ -797,6 +2103,26 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 							clearRootStateEnv(curEnv, lv.Name)
 							if idx < len(s.Rhs) {
 								applyCompositeLitState(curEnv, lv.Name, s.Rhs[idx])
+							}
+							if idx < len(rhsResolvedTypes) && rhsResolvedTypes[idx] != "" {
+								lex.varTypes[lv.Name] = strings.TrimPrefix(rhsResolvedTypes[idx], "*")
+								if idx < len(rhsTypeShadowed) && rhsTypeShadowed[idx] {
+									lex.varTypeShadowed[lv.Name] = true
+								} else {
+									delete(lex.varTypeShadowed, lv.Name)
+								}
+							} else if s.Tok == token.ASSIGN && idx < len(s.Rhs) && !isGoNilIdent(s.Rhs[idx]) {
+								delete(lex.varTypes, lv.Name)
+								delete(lex.varTypeShadowed, lv.Name)
+								delete(lex.varHasHTTPTimeout, lv.Name)
+							}
+							if idx < len(rhsHasHTTPTimeout) && rhsHasHTTPTimeout[idx] {
+								lex.varHasHTTPTimeout[lv.Name] = true
+							}
+							if idx < len(rhsIsDiscard) && rhsIsDiscard[idx] {
+								lex.varIsDiscard[lv.Name] = true
+							} else {
+								delete(lex.varIsDiscard, lv.Name)
 							}
 						}
 					case *ast.StarExpr:
@@ -829,10 +2155,32 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				}
 
 			case *ast.SendStmt:
+				sLine := fset.Position(s.Pos()).Line
+				ff.HasAsyncBoundary = true
+				st.asyncBoundaryCount++
+				sOrder := 0
+				if !inDefer {
+					sOrder = allocOrder()
+				}
+				ff.AsyncSites = append(ff.AsyncSites, wfCallSite{FuncKey: ff.Key, Name: "chan <-", Line: sLine, Order: sOrder, BranchPath: cloneBranchPath(branchPath)})
 				recordExprCalls(s.Chan, branchPath, inDefer, inLoop)
 				recordExprCalls(s.Value, branchPath, inDefer, inLoop)
 
 			case *ast.GoStmt:
+				sLine := fset.Position(s.Pos()).Line
+				ff.HasAsyncBoundary = true
+				st.asyncBoundaryCount++
+				goLabel := "go func"
+				if s.Call != nil {
+					if gFull, _ := goCallFullName(s.Call); gFull != "" {
+						goLabel = "go " + gFull
+					}
+				}
+				gOrder := 0
+				if !inDefer {
+					gOrder = allocOrder()
+				}
+				ff.AsyncSites = append(ff.AsyncSites, wfCallSite{FuncKey: ff.Key, Name: goLabel, Line: sLine, Order: gOrder, BranchPath: cloneBranchPath(branchPath)})
 				if s.Call != nil {
 					scGid, scPath := allocConditionalPath(branchPath, inLoop)
 					recordExprCalls(s.Call, scPath, inDefer, inLoop)
@@ -886,13 +2234,24 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					OwnerFuncKey: ff.Key,
 					StartOrder:   thenStart,
 				})
+				preDiscard := cloneBoolMap(lex.varIsDiscard)
+				thenDiscard := cloneBoolMap(preDiscard)
 				if s.Body != nil {
+					isErrBranch := goIsErrNotNilCond(s.Cond)
+					if isErrBranch {
+						errCleanupDepth++
+					}
 					thenBlockScope := newGoBlockScope()
 					thenEnv = walkStmts(s.Body.List, thenGuard, thenEnv, thenPath, inDefer, inLoop, thenBlockScope)
-					thenBlockScope.restoreTo(thenEnv, varTypes)
+					thenBlockScope.restoreTo(thenEnv, lex)
+					thenDiscard = cloneBoolMap(lex.varIsDiscard)
+					if isErrBranch {
+						errCleanupDepth--
+					}
 				}
 				recordBranchEnd(gid, 0, allocOrder())
 
+				setBoolMap(lex.varIsDiscard, preDiscard)
 				elseStart := allocOrder()
 				elsePath := appendBranchFrame(branchPath, wfBranchFrame{
 					GroupID:      gid,
@@ -909,29 +2268,34 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					}
 					elseEnv = walkStmts([]ast.Stmt{s.Else}, elseGuard, elseEnv, elsePath, inDefer, inLoop, ifScope)
 				}
+				elseDiscard := cloneBoolMap(lex.varIsDiscard)
 				recordBranchEnd(gid, 1, allocOrder())
 
 				condMentionsInitShadow := condTargetKey != "" && ifScope.ownsKey(condTargetKey)
 				switch {
 				case thenExits && !elseExits:
 					curEnv = elseEnv
+					setBoolMap(lex.varIsDiscard, elseDiscard)
 					if hasStatusCond && !condMentionsInitShadow {
 						localGuard = condSummary
 					}
 				case !thenExits && elseExits && s.Else != nil:
 					curEnv = thenEnv
+					setBoolMap(lex.varIsDiscard, thenDiscard)
 					if hasStatusCond && !condMentionsInitShadow {
 						localGuard = condSummary
 					}
 				case thenExits && elseExits:
 					curEnv = map[string]string{}
+					setBoolMap(lex.varIsDiscard, preDiscard)
 				default:
 					curEnv = intersectStringMaps(thenEnv, elseEnv)
+					setBoolMap(lex.varIsDiscard, intersectBoolMaps(thenDiscard, elseDiscard))
 				}
 				if thenExits && elseExits {
-					ifScope.restoreTypesOnly(varTypes)
+					ifScope.restoreTypesOnly(lex)
 				} else {
-					ifScope.restoreTo(curEnv, varTypes)
+					ifScope.restoreTo(curEnv, lex)
 				}
 
 			case *ast.SwitchStmt:
@@ -946,8 +2310,6 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					ff.StatusGuardExpr = tagSummary
 				}
 				if s.Body != nil {
-					// Evaluate switch case expressions in Go's top-to-bottom, left-to-right order
-					// BEFORE any case body executes (including a syntactically earlier `default:` clause).
 					nonDefaultCaseIdx := 0
 					for _, item := range s.Body.List {
 						cc, okCC := item.(*ast.CaseClause)
@@ -974,7 +2336,10 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					hasDefault := false
 					hasFallthroughIn := false
 					var prevFallthroughEnv map[string]string
+					var prevFallthroughDiscard map[string]bool
 					var branchEnvs []map[string]string
+					var branchDiscards []map[string]bool
+					preDiscard := cloneBoolMap(lex.varIsDiscard)
 					armIdx := 0
 					for _, item := range s.Body.List {
 						cc, okCC := item.(*ast.CaseClause)
@@ -1020,37 +2385,48 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 							}
 						}
 						if hasFallthroughIn {
-							// Case can be reached either directly or via fallthrough from the preceding case:
-							// retain only state facts that match identically across both incoming paths.
 							caseEnv = intersectStringMaps(caseEnv, prevFallthroughEnv)
+							setBoolMap(lex.varIsDiscard, intersectBoolMaps(preDiscard, prevFallthroughDiscard))
+						} else {
+							setBoolMap(lex.varIsDiscard, preDiscard)
 						}
 						caseScope := newGoBlockScope()
 						outCaseEnv := walkStmts(cc.Body, caseGuard, caseEnv, casePath, inDefer, inLoop, caseScope)
-						caseScope.restoreTo(outCaseEnv, varTypes)
+						caseScope.restoreTo(outCaseEnv, lex)
+						outCaseDiscard := cloneBoolMap(lex.varIsDiscard)
 						recordBranchEnd(gid, armIdx, allocOrder())
 						if !caseExits && !endsWithFallthrough {
 							branchEnvs = append(branchEnvs, outCaseEnv)
+							branchDiscards = append(branchDiscards, outCaseDiscard)
 						}
 						if endsWithFallthrough {
 							hasFallthroughIn = true
 							prevFallthroughEnv = outCaseEnv
+							prevFallthroughDiscard = outCaseDiscard
 						} else {
 							hasFallthroughIn = false
 							prevFallthroughEnv = nil
+							prevFallthroughDiscard = nil
 							armIdx++
 						}
 					}
 					if !hasDefault {
 						branchEnvs = append(branchEnvs, cloneStringMap(curEnv))
+						branchDiscards = append(branchDiscards, cloneBoolMap(preDiscard))
 					}
 					curEnv = intersectAllStringMaps(branchEnvs)
-					if len(branchEnvs) == 0 {
-						swScope.restoreTypesOnly(varTypes)
+					if len(branchDiscards) > 0 {
+						setBoolMap(lex.varIsDiscard, intersectAllBoolMaps(branchDiscards))
 					} else {
-						swScope.restoreTo(curEnv, varTypes)
+						setBoolMap(lex.varIsDiscard, preDiscard)
+					}
+					if len(branchEnvs) == 0 {
+						swScope.restoreTypesOnly(lex)
+					} else {
+						swScope.restoreTo(curEnv, lex)
 					}
 				} else {
-					swScope.restoreTo(curEnv, varTypes)
+					swScope.restoreTo(curEnv, lex)
 				}
 
 			case *ast.TypeSwitchStmt:
@@ -1065,6 +2441,8 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					gid := st.allocBranchGroupID()
 					hasDefault := false
 					var branchEnvs []map[string]string
+					var branchDiscards []map[string]bool
+					preDiscard := cloneBoolMap(lex.varIsDiscard)
 					armIdx := 0
 					for _, item := range s.Body.List {
 						cc, okCC := item.(*ast.CaseClause)
@@ -1084,32 +2462,51 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 							OwnerFuncKey: ff.Key,
 							StartOrder:   caseStart,
 						})
+						setBoolMap(lex.varIsDiscard, preDiscard)
 						caseScope := newGoBlockScope()
 						outCaseEnv := walkStmts(cc.Body, localGuard, cloneStringMap(curEnv), casePath, inDefer, inLoop, caseScope)
-						caseScope.restoreTo(outCaseEnv, varTypes)
+						caseScope.restoreTo(outCaseEnv, lex)
+						outCaseDiscard := cloneBoolMap(lex.varIsDiscard)
 						recordBranchEnd(gid, armIdx, allocOrder())
 						if !caseExits {
 							branchEnvs = append(branchEnvs, outCaseEnv)
+							branchDiscards = append(branchDiscards, outCaseDiscard)
 						}
 						armIdx++
 					}
 					if !hasDefault {
 						branchEnvs = append(branchEnvs, cloneStringMap(curEnv))
+						branchDiscards = append(branchDiscards, cloneBoolMap(preDiscard))
 					}
 					curEnv = intersectAllStringMaps(branchEnvs)
-					if len(branchEnvs) == 0 {
-						tsScope.restoreTypesOnly(varTypes)
+					if len(branchDiscards) > 0 {
+						setBoolMap(lex.varIsDiscard, intersectAllBoolMaps(branchDiscards))
 					} else {
-						tsScope.restoreTo(curEnv, varTypes)
+						setBoolMap(lex.varIsDiscard, preDiscard)
+					}
+					if len(branchEnvs) == 0 {
+						tsScope.restoreTypesOnly(lex)
+					} else {
+						tsScope.restoreTo(curEnv, lex)
 					}
 				} else {
-					tsScope.restoreTo(curEnv, varTypes)
+					tsScope.restoreTo(curEnv, lex)
 				}
 
 			case *ast.SelectStmt:
+				sLine := fset.Position(s.Pos()).Line
+				ff.HasAsyncBoundary = true
+				st.asyncBoundaryCount++
+				sOrder := 0
+				if !inDefer {
+					sOrder = allocOrder()
+				}
+				ff.AsyncSites = append(ff.AsyncSites, wfCallSite{FuncKey: ff.Key, Name: "select", Line: sLine, Order: sOrder, BranchPath: cloneBranchPath(branchPath)})
 				if s.Body != nil {
 					gid := st.allocBranchGroupID()
 					var branchEnvs []map[string]string
+					var branchDiscards []map[string]bool
+					preDiscard := cloneBoolMap(lex.varIsDiscard)
 					armIdx := 0
 					for _, item := range s.Body.List {
 						cc, okCC := item.(*ast.CommClause)
@@ -1126,26 +2523,34 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 							OwnerFuncKey: ff.Key,
 							StartOrder:   caseStart,
 						})
+						setBoolMap(lex.varIsDiscard, preDiscard)
 						commScope := newGoBlockScope()
 						caseEnv := cloneStringMap(curEnv)
 						if cc.Comm != nil {
 							caseEnv = walkStmts([]ast.Stmt{cc.Comm}, localGuard, caseEnv, casePath, inDefer, inLoop, commScope)
 						}
 						outCaseEnv := walkStmts(cc.Body, localGuard, caseEnv, casePath, inDefer, inLoop, commScope)
-						commScope.restoreTo(outCaseEnv, varTypes)
+						commScope.restoreTo(outCaseEnv, lex)
+						outCaseDiscard := cloneBoolMap(lex.varIsDiscard)
 						recordBranchEnd(gid, armIdx, allocOrder())
 						if !caseExits {
 							branchEnvs = append(branchEnvs, outCaseEnv)
+							branchDiscards = append(branchDiscards, outCaseDiscard)
 						}
 						armIdx++
 					}
 					curEnv = intersectAllStringMaps(branchEnvs)
+					if len(branchDiscards) > 0 {
+						setBoolMap(lex.varIsDiscard, intersectAllBoolMaps(branchDiscards))
+					} else {
+						setBoolMap(lex.varIsDiscard, preDiscard)
+					}
 				}
 
 			case *ast.BlockStmt:
 				childScope := newGoBlockScope()
 				curEnv = walkStmts(s.List, localGuard, curEnv, branchPath, inDefer, inLoop, childScope)
-				childScope.restoreTo(curEnv, varTypes)
+				childScope.restoreTo(curEnv, lex)
 
 			case *ast.ForStmt:
 				forScope := newGoBlockScope()
@@ -1153,12 +2558,15 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					curEnv = walkStmts([]ast.Stmt{s.Init}, localGuard, curEnv, branchPath, inDefer, inLoop, forScope)
 				}
 				loopEnv := cloneStringMap(curEnv)
+				preDiscard := cloneBoolMap(lex.varIsDiscard)
 				for _, pref := range goFindMutatedObjectPrefixes(fset, src, s.Body) {
 					clearObjectStateEnv(loopEnv, pref)
+					delete(lex.varIsDiscard, pref)
 				}
 				if s.Post != nil {
 					for _, pref := range goFindMutatedObjectPrefixes(fset, src, &ast.BlockStmt{List: []ast.Stmt{s.Post}}) {
 						clearObjectStateEnv(loopEnv, pref)
+						delete(lex.varIsDiscard, pref)
 					}
 				}
 				if s.Cond != nil {
@@ -1167,7 +2575,7 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				if s.Body != nil {
 					bodyScope := newGoBlockScope()
 					loopEnv = walkStmts(s.Body.List, localGuard, loopEnv, branchPath, inDefer, true, bodyScope)
-					bodyScope.restoreTo(loopEnv, varTypes)
+					bodyScope.restoreTo(loopEnv, lex)
 				}
 				if s.Post != nil {
 					switch goLoopBodyReachesPost(s.Body) {
@@ -1178,11 +2586,11 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 						loopEnv = walkStmts([]ast.Stmt{s.Post}, localGuard, loopEnv, postPath, inDefer, true, forScope)
 						recordBranchEnd(postGID, 0, allocOrder())
 					case goLoopPostUnreachable:
-						// Body unconditionally exits via return/break before reaching post; skip s.Post effects.
 					}
 				}
 				curEnv = intersectStringMaps(curEnv, loopEnv)
-				forScope.restoreTo(curEnv, varTypes)
+				setBoolMap(lex.varIsDiscard, intersectBoolMaps(preDiscard, lex.varIsDiscard))
+				forScope.restoreTo(curEnv, lex)
 
 			case *ast.RangeStmt:
 				recordExprCalls(s.X, branchPath, inDefer, inLoop)
@@ -1192,37 +2600,48 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				}
 				rangeScope := newGoBlockScope()
 				loopEnv := cloneStringMap(curEnv)
+				preDiscard := cloneBoolMap(lex.varIsDiscard)
 				if s.Tok == token.DEFINE {
+					var rangeElemType string
+					if xt, amb := resolveExprType(s.X); !amb && strings.HasPrefix(xt, "[]") {
+						rangeElemType = strings.TrimPrefix(strings.TrimPrefix(xt, "[]"), "*")
+					}
 					if id, okI := s.Key.(*ast.Ident); okI && id.Name != "_" {
-						rangeScope.declareVar(id.Name, loopEnv, varTypes)
+						rangeScope.declareVar(id.Name, loopEnv, lex)
 					}
 					if id, okI := s.Value.(*ast.Ident); okI && id.Name != "_" {
-						rangeScope.declareVar(id.Name, loopEnv, varTypes)
+						rangeScope.declareVar(id.Name, loopEnv, lex)
+						if rangeElemType != "" {
+							lex.varTypes[id.Name] = rangeElemType
+						}
 					}
 				} else {
 					if id, okI := s.Key.(*ast.Ident); okI && id.Name != "_" {
 						clearRootStateEnv(loopEnv, id.Name)
+						delete(lex.varIsDiscard, id.Name)
 					}
 					if id, okI := s.Value.(*ast.Ident); okI && id.Name != "_" {
 						clearRootStateEnv(loopEnv, id.Name)
+						delete(lex.varIsDiscard, id.Name)
 					}
 				}
 				for _, pref := range goFindMutatedObjectPrefixes(fset, src, s.Body) {
 					clearObjectStateEnv(loopEnv, pref)
+					delete(lex.varIsDiscard, pref)
 				}
 				if s.Body != nil {
 					bodyScope := newGoBlockScope()
 					loopEnv = walkStmts(s.Body.List, localGuard, loopEnv, branchPath, inDefer, true, bodyScope)
-					bodyScope.restoreTo(loopEnv, varTypes)
+					bodyScope.restoreTo(loopEnv, lex)
 				}
 				curEnv = intersectStringMaps(curEnv, loopEnv)
-				rangeScope.restoreTo(curEnv, varTypes)
+				setBoolMap(lex.varIsDiscard, intersectBoolMaps(preDiscard, lex.varIsDiscard))
+				rangeScope.restoreTo(curEnv, lex)
 			}
 		}
 		return curEnv
 	}
 
-	rootScope := newGoBlockScope()
 	if fn.Recv != nil {
 		for _, f := range fn.Recv.List {
 			for _, rn := range f.Names {
@@ -1260,6 +2679,12 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 	for i := range ff.OutboundHTTPCalls {
 		patchBranchEndOrders(ff.OutboundHTTPCalls[i].BranchPath)
 	}
+	for i := range ff.ExternalServiceCalls {
+		patchBranchEndOrders(ff.ExternalServiceCalls[i].BranchPath)
+	}
+	for i := range ff.AsyncSites {
+		patchBranchEndOrders(ff.AsyncSites[i].BranchPath)
+	}
 	for i := range ff.ReadCalls {
 		patchBranchEndOrders(ff.ReadCalls[i].BranchPath)
 	}
@@ -1289,7 +2714,6 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 			}
 		}
 	}
-	_ = src
 }
 
 type goStatusFact struct {
@@ -1297,19 +2721,57 @@ type goStatusFact struct {
 	excluded map[string]bool
 }
 
+type goLexicalState struct {
+	varTypes          map[string]string
+	activeVars        map[string]bool
+	varHasHTTPTimeout map[string]bool
+	varIsDiscard      map[string]bool
+	varTypeShadowed   map[string]bool
+	localTypes        map[string]bool
+}
+
+func newGoLexicalState() *goLexicalState {
+	return &goLexicalState{
+		varTypes:          map[string]string{},
+		activeVars:        map[string]bool{},
+		varHasHTTPTimeout: map[string]bool{},
+		varIsDiscard:      map[string]bool{},
+		varTypeShadowed:   map[string]bool{},
+		localTypes:        map[string]bool{},
+	}
+}
+
 type goBlockScope struct {
-	declared    map[string]bool
-	savedEnv    map[string]string
-	savedTypes  map[string]string
-	savedHadTyp map[string]bool
+	declared             map[string]bool
+	savedEnv             map[string]string
+	savedTypes           map[string]string
+	savedHadTyp          map[string]bool
+	savedDeclared        map[string]bool
+	savedTimeout         map[string]bool
+	savedHadTimeout      map[string]bool
+	savedDiscard         map[string]bool
+	savedHadDiscard      map[string]bool
+	savedTypeShadowed    map[string]bool
+	savedHadTypeShadowed map[string]bool
+	declaredTypes        map[string]bool
+	savedLocalTypes      map[string]bool
 }
 
 func newGoBlockScope() *goBlockScope {
 	return &goBlockScope{
-		declared:    map[string]bool{},
-		savedEnv:    map[string]string{},
-		savedTypes:  map[string]string{},
-		savedHadTyp: map[string]bool{},
+		declared:             map[string]bool{},
+		savedEnv:             map[string]string{},
+		savedTypes:           map[string]string{},
+		savedHadTyp:          map[string]bool{},
+		savedDeclared:        map[string]bool{},
+		savedTimeout:         map[string]bool{},
+		savedHadTimeout:      map[string]bool{},
+		savedDiscard:         map[string]bool{},
+		savedHadDiscard:      map[string]bool{},
+		savedTypeShadowed:    map[string]bool{},
+		savedHadTypeShadowed: map[string]bool{},
+		declaredTypes:        map[string]bool{},
+		savedLocalTypes:      map[string]bool{},
 	}
 }
 
@@ -1339,8 +2801,19 @@ func clearRootStateEnv(env map[string]string, root string) {
 	}
 }
 
-func (s *goBlockScope) declareVar(name string, curEnv map[string]string, varTypes map[string]string) {
-	if s == nil || name == "" || name == "_" {
+func (s *goBlockScope) declareType(name string, lex *goLexicalState) {
+	if s == nil || lex == nil || name == "" || name == "_" {
+		return
+	}
+	if !s.declaredTypes[name] {
+		s.declaredTypes[name] = true
+		s.savedLocalTypes[name] = lex.localTypes[name]
+	}
+	lex.localTypes[name] = true
+}
+
+func (s *goBlockScope) declareVar(name string, curEnv map[string]string, lex *goLexicalState) {
+	if s == nil || lex == nil || name == "" || name == "_" {
 		return
 	}
 	if !s.declared[name] {
@@ -1350,34 +2823,84 @@ func (s *goBlockScope) declareVar(name string, curEnv map[string]string, varType
 				s.savedEnv[k] = v
 			}
 		}
-		if vt, ok := varTypes[name]; ok {
+		if vt, ok := lex.varTypes[name]; ok {
 			s.savedTypes[name] = vt
 			s.savedHadTyp[name] = true
 		} else {
 			s.savedHadTyp[name] = false
 		}
+		s.savedDeclared[name] = lex.activeVars[name]
+		lex.activeVars[name] = true
+		if ht, ok := lex.varHasHTTPTimeout[name]; ok {
+			s.savedTimeout[name] = ht
+			s.savedHadTimeout[name] = true
+		} else {
+			s.savedHadTimeout[name] = false
+		}
+		delete(lex.varHasHTTPTimeout, name)
+		if d, ok := lex.varIsDiscard[name]; ok {
+			s.savedDiscard[name] = d
+			s.savedHadDiscard[name] = true
+		} else {
+			s.savedHadDiscard[name] = false
+		}
+		delete(lex.varIsDiscard, name)
+		if sh, ok := lex.varTypeShadowed[name]; ok {
+			s.savedTypeShadowed[name] = sh
+			s.savedHadTypeShadowed[name] = true
+		} else {
+			s.savedHadTypeShadowed[name] = false
+		}
+		delete(lex.varTypeShadowed, name)
 		clearRootStateEnv(curEnv, name)
-		delete(varTypes, name)
+		delete(lex.varTypes, name)
 		return
 	}
 	clearRootStateEnv(curEnv, name)
 }
 
-func (s *goBlockScope) restoreTypesOnly(varTypes map[string]string) {
-	if s == nil || len(s.declared) == 0 {
+func (s *goBlockScope) restoreTypesOnly(lex *goLexicalState) {
+	if s == nil || lex == nil {
 		return
 	}
 	for name := range s.declared {
 		if s.savedHadTyp[name] {
-			varTypes[name] = s.savedTypes[name]
+			lex.varTypes[name] = s.savedTypes[name]
 		} else {
-			delete(varTypes, name)
+			delete(lex.varTypes, name)
+		}
+		if s.savedDeclared[name] {
+			lex.activeVars[name] = true
+		} else {
+			delete(lex.activeVars, name)
+		}
+		if s.savedHadTimeout[name] {
+			lex.varHasHTTPTimeout[name] = s.savedTimeout[name]
+		} else {
+			delete(lex.varHasHTTPTimeout, name)
+		}
+		if s.savedHadDiscard[name] {
+			lex.varIsDiscard[name] = s.savedDiscard[name]
+		} else {
+			delete(lex.varIsDiscard, name)
+		}
+		if s.savedHadTypeShadowed[name] {
+			lex.varTypeShadowed[name] = s.savedTypeShadowed[name]
+		} else {
+			delete(lex.varTypeShadowed, name)
+		}
+	}
+	for tName := range s.declaredTypes {
+		if s.savedLocalTypes[tName] {
+			lex.localTypes[tName] = true
+		} else {
+			delete(lex.localTypes, tName)
 		}
 	}
 }
 
-func (s *goBlockScope) restoreTo(env map[string]string, varTypes map[string]string) {
-	if s == nil || len(s.declared) == 0 {
+func (s *goBlockScope) restoreTo(env map[string]string, lex *goLexicalState) {
+	if s == nil {
 		return
 	}
 	for name := range s.declared {
@@ -1386,7 +2909,7 @@ func (s *goBlockScope) restoreTo(env map[string]string, varTypes map[string]stri
 	for k, v := range s.savedEnv {
 		env[k] = v
 	}
-	s.restoreTypesOnly(varTypes)
+	s.restoreTypesOnly(lex)
 }
 
 func (s *goBlockScope) ownsKey(key string) bool {
@@ -1718,6 +3241,51 @@ func intersectAllStringMaps(envs []map[string]string) map[string]string {
 	return cur
 }
 
+func cloneBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func setBoolMap(dst, src map[string]bool) {
+	for k := range dst {
+		delete(dst, k)
+	}
+	for k, v := range src {
+		if v {
+			dst[k] = true
+		}
+	}
+}
+
+func intersectBoolMaps(a, b map[string]bool) map[string]bool {
+	if len(a) == 0 || len(b) == 0 {
+		return map[string]bool{}
+	}
+	out := map[string]bool{}
+	for k, va := range a {
+		if va && b[k] {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func intersectAllBoolMaps(maps []map[string]bool) map[string]bool {
+	if len(maps) == 0 {
+		return map[string]bool{}
+	}
+	cur := cloneBoolMap(maps[0])
+	for i := 1; i < len(maps); i++ {
+		cur = intersectBoolMaps(cur, maps[i])
+	}
+	return cur
+}
+
 func cloneBranchPath(bp []wfBranchFrame) []wfBranchFrame {
 	if len(bp) == 0 {
 		return nil
@@ -1798,8 +3366,8 @@ func goStatusValueString(expr ast.Expr) (val string, isDynamic bool) {
 	}
 }
 
-func declareFuncLitScopeVars(litScope *goBlockScope, ft *ast.FuncType, varTypes map[string]string) {
-	if litScope == nil || ft == nil {
+func declareFuncLitScopeVars(litScope *goBlockScope, ft *ast.FuncType, lex *goLexicalState) {
+	if litScope == nil || ft == nil || lex == nil {
 		return
 	}
 	dummyEnv := map[string]string{}
@@ -1808,9 +3376,17 @@ func declareFuncLitScopeVars(litScope *goBlockScope, ft *ast.FuncType, varTypes 
 			continue
 		}
 		for _, f := range fieldList.List {
+			ftStr := strings.TrimPrefix(exprTypeString(f.Type), "*")
+			ftShadowed := ftStr != "" && lex.localTypes[ftStr]
 			for _, id := range f.Names {
 				if id != nil && id.Name != "" && id.Name != "_" {
-					litScope.declareVar(id.Name, dummyEnv, varTypes)
+					litScope.declareVar(id.Name, dummyEnv, lex)
+					if ftStr != "" {
+						lex.varTypes[id.Name] = ftStr
+						if ftShadowed {
+							lex.varTypeShadowed[id.Name] = true
+						}
+					}
 				}
 			}
 		}

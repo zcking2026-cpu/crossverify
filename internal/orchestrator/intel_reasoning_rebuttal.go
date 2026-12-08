@@ -591,6 +591,26 @@ func (ic *intelCoordinator) runBoundedEvidenceRebuttal(
 	return res
 }
 
+func tallyEngineeringSummaryTier(sum *types.EngineeringSummary, tier, defaultTier types.EpistemicTier) {
+	if sum == nil {
+		return
+	}
+	t := tier
+	if !t.IsValid() {
+		t = defaultTier
+	}
+	switch t {
+	case types.EpistemicConfirmed:
+		sum.VerifiedCount++
+	case types.EpistemicStronglySupported:
+		sum.StronglySupportedCount++
+	case types.EpistemicSpeculative:
+		sum.SpeculativeCount++
+	default:
+		sum.InferredCount++
+	}
+}
+
 func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.EngineeringSummary {
 	if resp == nil {
 		return nil
@@ -621,11 +641,22 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 			if sum.Understood == "" {
 				sum.Understood = fmt.Sprintf("Indexed %d module(s), %d entrypoint(s), %d API(s), and %d data model(s).", len(u.Modules), len(u.Entrypoints), len(u.APIs), len(u.DataModels))
 			}
-			sum.VerifiedCount = len(u.ConfirmedFacts)
-			sum.InferredCount = len(u.InferredRequirements) + len(u.KnownGaps) + len(u.UnverifiedAssumptions)
+			for _, c := range u.ConfirmedFacts {
+				tallyEngineeringSummaryTier(sum, c.EpistemicTier, types.EpistemicConfirmed)
+			}
+			for _, c := range u.DocumentedRequirements {
+				tallyEngineeringSummaryTier(sum, c.EpistemicTier, types.EpistemicStronglySupported)
+			}
+			for _, c := range u.InferredRequirements {
+				tallyEngineeringSummaryTier(sum, c.EpistemicTier, types.EpistemicInferred)
+			}
+			for _, c := range u.UnverifiedAssumptions {
+				tallyEngineeringSummaryTier(sum, c.EpistemicTier, types.EpistemicSpeculative)
+			}
 			for i, g := range u.KnownGaps {
+				tallyEngineeringSummaryTier(sum, g.EpistemicTier, types.EpistemicInferred)
 				if i >= 5 {
-					break
+					continue
 				}
 				sum.Discovered = append(sum.Discovered, g.Statement)
 				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
@@ -660,11 +691,7 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 		}
 		sum.Understood = fmt.Sprintf("Analyzed %d indexed file(s) and prioritized %d opportunity(ies) plus %d evolution risk(s).", fileCount, len(resp.Opportunities), len(resp.EvolutionRisks))
 		for _, item := range allItems {
-			if item.EpistemicTier == types.EpistemicConfirmed {
-				sum.VerifiedCount++
-			} else {
-				sum.InferredCount++
-			}
+			tallyEngineeringSummaryTier(sum, item.EpistemicTier, types.EpistemicInferred)
 		}
 		for i, item := range allItems {
 			if i >= 5 {
@@ -705,20 +732,16 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 				imp.Performance, imp.UserExperience, imp.BackwardCompatibility,
 			}
 			for _, d := range dims {
-				if d.EpistemicTier == types.EpistemicConfirmed {
-					sum.VerifiedCount++
-				} else {
-					sum.InferredCount++
-				}
+				tallyEngineeringSummaryTier(sum, d.EpistemicTier, types.EpistemicInferred)
 				if d.Severity == "high" && len(sum.Discovered) < 5 {
 					sum.Discovered = append(sum.Discovered, fmt.Sprintf("[%s:%s] %s", d.Dimension, d.Severity, d.Summary))
 				}
 			}
 			for i, c := range imp.RequirementConflicts {
+				tallyEngineeringSummaryTier(sum, c.EpistemicTier, types.EpistemicInferred)
 				if i >= 3 {
-					break
+					continue
 				}
-				sum.InferredCount++
 				sum.Discovered = append(sum.Discovered, "Conflict: "+c.Summary)
 				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
 					ID:           c.ID,
@@ -730,10 +753,10 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 				})
 			}
 			for i, s := range imp.SimplificationOpportunities {
+				tallyEngineeringSummaryTier(sum, s.EpistemicTier, types.EpistemicInferred)
 				if i >= 2 {
-					break
+					continue
 				}
-				sum.InferredCount++
 				sum.Recommendations = append(sum.Recommendations, types.ActionableRecommendation{
 					ID:           s.ID,
 					Title:        s.Summary,
@@ -754,14 +777,14 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 
 	case transport.ProjectActionImprove:
 		if rep := resp.Improvement; rep != nil {
-			sum.Understood = fmt.Sprintf("Completed read-only continuous improvement scan: %d prioritized candidate(s), %d suggested task(s), %d suppressed unchanged rejection(s).",
-				len(rep.Items), len(rep.SuggestedTasks), len(rep.SuppressedRecommendations))
+			modeDesc := "static continuous improvement scan"
+			if rep.DeepModeExecuted {
+				modeDesc = "Deep Improvement Mode continuous improvement scan"
+			}
+			sum.Understood = fmt.Sprintf("Completed read-only %s: %d prioritized candidate(s), %d suggested task(s), %d suppressed unchanged rejection(s).",
+				modeDesc, len(rep.Items), len(rep.SuggestedTasks), len(rep.SuppressedRecommendations))
 			for _, it := range rep.Items {
-				if it.EpistemicTier == types.EpistemicConfirmed {
-					sum.VerifiedCount++
-				} else {
-					sum.InferredCount++
-				}
+				tallyEngineeringSummaryTier(sum, it.EpistemicTier, types.EpistemicInferred)
 			}
 			for i, it := range rep.Items {
 				if i >= 5 {
@@ -777,6 +800,9 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 					SourceKind:   it.Category,
 				})
 			}
+			if rep.KnowledgeQuality.BaselineDriftCount > 0 {
+				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d baseline requirement(s) unimplemented or candidate-only in live code", rep.KnowledgeQuality.BaselineDriftCount))
+			}
 			if rep.KnowledgeQuality.StaleDecisionCount > 0 {
 				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("%d historical decision(s) drifted against live code", rep.KnowledgeQuality.StaleDecisionCount))
 			}
@@ -790,12 +816,40 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 		}
 	}
 
+	var srcDisagreements []types.ModelDisagreement
+	var srcAdjudications []types.ProposalAdjudication
+	if resp.Improvement != nil {
+		srcDisagreements = resp.Improvement.ModelDisagreements
+		srcAdjudications = resp.Improvement.PrimaryAdjudications
+	}
 	if resp.ModelReasoning != nil {
+		if len(srcDisagreements) == 0 {
+			srcDisagreements = resp.ModelReasoning.Disagreements
+		}
+		if len(srcAdjudications) == 0 {
+			srcAdjudications = resp.ModelReasoning.Adjudications
+		}
 		for _, reb := range resp.ModelReasoning.Rebuttals {
 			if reb.Stance == "CHALLENGE" && len(sum.Uncertainties) < 5 {
 				sum.Uncertainties = append(sum.Uncertainties, fmt.Sprintf("Challenge by %s on %s: %s", reb.ReviewerAlias, reb.TargetID, reb.Rationale))
 			}
 		}
+	}
+	for i, d := range srcDisagreements {
+		if i >= 5 {
+			break
+		}
+		sum.DisagreementHighlights = append(sum.DisagreementHighlights, fmt.Sprintf("[%s] %s (%s)", d.Stance, d.Topic, strings.Join(d.EvidenceRefs, ", ")))
+	}
+	for i, a := range srcAdjudications {
+		if i >= 5 {
+			break
+		}
+		rat := a.Rationale
+		if len(rat) > 140 {
+			rat = rat[:137] + "..."
+		}
+		sum.AdjudicationHighlights = append(sum.AdjudicationHighlights, fmt.Sprintf("%s [%s, verified=%t]: %s", a.ProposalID, a.Disposition, a.EvidenceVerified, rat))
 	}
 
 	return sum

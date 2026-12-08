@@ -1239,7 +1239,20 @@ func BuildUnderstanding(
 	}
 
 	// Stratify extracted BusinessWorkflows claims into ConfirmedFacts (direct Go AST facts)
-	// vs InferredRequirements (multi-hop / heuristic / TS / JS / Python workflows, INV-13).
+	// vs InferredRequirements (multi-hop / heuristic / TS / JS / Python workflows, INV-13),
+	// preserving all 4 epistemic tiers (CONFIRMED, STRONGLY_SUPPORTED, INFERRED, SPECULATIVE).
+	preserveWorkflowClaimTier := func(raw types.EpistemicTier, isStale bool) types.EpistemicTier {
+		if !raw.IsValid() || raw == types.EpistemicConfirmed {
+			if isStale || g.HintOnly {
+				return types.EpistemicInferred
+			}
+			return types.EpistemicStronglySupported
+		}
+		if raw == types.EpistemicStronglySupported && (isStale || g.HintOnly) {
+			return types.EpistemicInferred
+		}
+		return raw
+	}
 	if wfMap != nil {
 		for _, ent := range wfMap.Entities {
 			if !inFocusPath(ent.Path) {
@@ -1253,16 +1266,22 @@ func BuildUnderstanding(
 			} else {
 				stmt = fmt.Sprintf("Business entity %s in %s participates in domain lifecycle", ent.Name, ent.Module)
 			}
+			entStale := modStale[ent.Module] || g.HintOnly
 			if ent.EpistemicTier == types.EpistemicConfirmed {
 				addStructuralClaim(claimIDStable("fact:wf_entity", ent.ID), stmt, "ast_code", []string{ent.Path}, modStale[ent.Module], false)
 			} else if refs := filterSafePathSlice(sb, []string{ent.Path}); len(refs) > 0 {
+				tier := preserveWorkflowClaimTier(ent.EpistemicTier, entStale)
+				srcKind := "heuristic"
+				if tier == types.EpistemicStronglySupported && isGoFilePath(ent.Path) {
+					srcKind = "ast_code"
+				}
 				inferredRequirements = append(inferredRequirements, types.UnderstandingClaim{
 					ID:            claimIDStable("inferred:wf_entity", ent.ID),
 					Statement:     sanitizeText(stmt, maxUnderstandingTextBytes),
-					EpistemicTier: types.EpistemicInferred,
-					SourceKind:    "heuristic",
+					EpistemicTier: tier,
+					SourceKind:    srcKind,
 					EvidenceRefs:  refs,
-					Stale:         modStale[ent.Module] || g.HintOnly,
+					Stale:         entStale,
 				})
 			}
 		}
@@ -1276,8 +1295,24 @@ func BuildUnderstanding(
 			if tr.FromState != "" {
 				stmt = fmt.Sprintf("Function %s transitions %s from %s to %s", tr.TriggerSymbol, tr.Entity, tr.FromState, tr.ToState)
 			}
+			trMod := moduleDirForPath(trPath)
+			trStale := modStale[trMod] || anyPathInSet([]string{trPath}, staleSet) || g.HintOnly
 			if tr.EpistemicTier == types.EpistemicConfirmed {
-				addStructuralClaim(claimIDStable("fact:wf_transition", tr.EvidenceRef+":"+tr.ToState), stmt, "ast_code", []string{trPath}, modStale[moduleDirForPath(trPath)], false)
+				addStructuralClaim(claimIDStable("fact:wf_transition", tr.EvidenceRef+":"+tr.ToState), stmt, "ast_code", []string{trPath}, modStale[trMod], false)
+			} else if refs := filterSafePathSlice(sb, []string{trPath}); len(refs) > 0 {
+				tier := preserveWorkflowClaimTier(tr.EpistemicTier, trStale)
+				srcKind := "heuristic"
+				if tier == types.EpistemicStronglySupported && isGoFilePath(trPath) {
+					srcKind = "ast_code"
+				}
+				inferredRequirements = append(inferredRequirements, types.UnderstandingClaim{
+					ID:            claimIDStable("inferred:wf_transition", tr.EvidenceRef+":"+tr.ToState),
+					Statement:     sanitizeText(stmt, maxUnderstandingTextBytes),
+					EpistemicTier: tier,
+					SourceKind:    srcKind,
+					EvidenceRefs:  refs,
+					Stale:         trStale,
+				})
 			}
 		}
 
@@ -1296,16 +1331,22 @@ func BuildUnderstanding(
 			if len(wf.Entities) > 0 {
 				stmt += fmt.Sprintf(" affecting [%s]", strings.Join(wf.Entities, ", "))
 			}
+			wfStale := wf.Stale || g.HintOnly
 			if wf.EpistemicTier == types.EpistemicConfirmed && len(wf.CrossModulePath) <= 1 && !wf.Stale {
 				addStructuralClaim(claimIDStable("fact:workflow", wf.ID), stmt, "ast_code", safeWfPaths, wf.Stale, false)
 			} else {
+				tier := preserveWorkflowClaimTier(wf.EpistemicTier, wfStale)
+				srcKind := "heuristic"
+				if tier == types.EpistemicStronglySupported && isGoFilePath(safeWfPaths[0]) {
+					srcKind = "ast_code"
+				}
 				inferredRequirements = append(inferredRequirements, types.UnderstandingClaim{
 					ID:            claimIDStable("inferred:workflow", wf.ID),
 					Statement:     sanitizeText(stmt, maxUnderstandingTextBytes),
-					EpistemicTier: types.EpistemicInferred,
-					SourceKind:    "heuristic",
+					EpistemicTier: tier,
+					SourceKind:    srcKind,
 					EvidenceRefs:  safeWfPaths,
-					Stale:         wf.Stale || g.HintOnly,
+					Stale:         wfStale,
 				})
 			}
 		}
@@ -1663,10 +1704,16 @@ func BuildUnderstanding(
 	}
 
 	for _, mod := range untestedModules {
+		// F-001: Absence-derived KnownGaps MUST NEVER receive CONFIRMED, even on an exhaustive
+		// complete workspace scan; cap strictly at STRONGLY_SUPPORTED (INFERRED when incomplete/stale).
+		untestedGapTier := types.EpistemicInferred
+		if exhaustiveConfirmed && !focusEmptyAfterFilter && !modStale[mod] {
+			untestedGapTier = types.EpistemicStronglySupported
+		}
 		knownGaps = append(knownGaps, types.UnderstandingClaim{
 			ID:            claimIDStable("gap:untested_module", mod),
-			Statement:     sanitizeText(fmt.Sprintf("Module %s has no test files or test functions indexed", mod), maxUnderstandingTextBytes),
-			EpistemicTier: testingProfile.EpistemicTier,
+			Statement:     sanitizeText(fmt.Sprintf("Module %s has no test files or test functions indexed (absence in scanned workspace does not rule out external or integration tests)", mod), maxUnderstandingTextBytes),
+			EpistemicTier: untestedGapTier,
 			SourceKind:    "test_code",
 			EvidenceRefs:  types.CloneStringSlice(modSourcePaths[mod]),
 			Stale:         modStale[mod],
@@ -2208,10 +2255,33 @@ func redactProjectUnderstandingCopy(u types.ProjectUnderstanding) types.ProjectU
 		for i := range cp.BusinessWorkflows.Workflows {
 			cp.BusinessWorkflows.Workflows[i].Name = redactText(cp.BusinessWorkflows.Workflows[i].Name)
 			cp.BusinessWorkflows.Workflows[i].Entrypoint = redactText(cp.BusinessWorkflows.Workflows[i].Entrypoint)
+			for j := range cp.BusinessWorkflows.Workflows[i].Steps {
+				cp.BusinessWorkflows.Workflows[i].Steps[j].Symbol = redactText(cp.BusinessWorkflows.Workflows[i].Steps[j].Symbol)
+				for k := range cp.BusinessWorkflows.Workflows[i].Steps[j].Uncertainties {
+					cp.BusinessWorkflows.Workflows[i].Steps[j].Uncertainties[k] = redactText(cp.BusinessWorkflows.Workflows[i].Steps[j].Uncertainties[k])
+				}
+			}
+			for j := range cp.BusinessWorkflows.Workflows[i].Uncertainties {
+				cp.BusinessWorkflows.Workflows[i].Uncertainties[j] = redactText(cp.BusinessWorkflows.Workflows[i].Uncertainties[j])
+			}
+			for j := range cp.BusinessWorkflows.Workflows[i].BoundaryCrossings {
+				cp.BusinessWorkflows.Workflows[i].BoundaryCrossings[j] = redactText(cp.BusinessWorkflows.Workflows[i].BoundaryCrossings[j])
+			}
 		}
 		for i := range cp.BusinessWorkflows.Gaps {
 			cp.BusinessWorkflows.Gaps[i].Title = redactText(cp.BusinessWorkflows.Gaps[i].Title)
 			cp.BusinessWorkflows.Gaps[i].RecommendedFix = redactText(cp.BusinessWorkflows.Gaps[i].RecommendedFix)
+			for j := range cp.BusinessWorkflows.Gaps[i].Uncertainties {
+				cp.BusinessWorkflows.Gaps[i].Uncertainties[j] = redactText(cp.BusinessWorkflows.Gaps[i].Uncertainties[j])
+			}
+			for j := range cp.BusinessWorkflows.Gaps[i].BoundaryCrossings {
+				cp.BusinessWorkflows.Gaps[i].BoundaryCrossings[j] = redactText(cp.BusinessWorkflows.Gaps[i].BoundaryCrossings[j])
+			}
+		}
+		if cp.BusinessWorkflows.ScanCoverage != nil {
+			for k, v := range cp.BusinessWorkflows.ScanCoverage.AbstainedByDetector {
+				cp.BusinessWorkflows.ScanCoverage.AbstainedByDetector[k] = redactText(v)
+			}
 		}
 		for i := range cp.BusinessWorkflows.Warnings {
 			cp.BusinessWorkflows.Warnings[i] = redactText(cp.BusinessWorkflows.Warnings[i])

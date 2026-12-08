@@ -91,8 +91,11 @@ func MarkPaid(o *Order) {
 		if !ok {
 			t.Fatalf("expected missing_state_transition gap, got gaps=%+v abstained=%v", wfBad.Gaps, wfBad.AbstainedDetectors)
 		}
-		if gap.EpistemicTier != types.EpistemicConfirmed {
-			t.Fatalf("expected fresh Go AST missing_state_transition gap to have CONFIRMED tier, got %s", gap.EpistemicTier)
+		if gap.EpistemicTier != types.EpistemicStronglySupported {
+			t.Fatalf("expected fresh Go AST missing_state_transition gap to cap at STRONGLY_SUPPORTED (never CONFIRMED on absence), got %s", gap.EpistemicTier)
+		}
+		if len(gap.Uncertainties) == 0 {
+			t.Fatalf("expected missing_state_transition absence gap to carry explicit uncertainty marker, got %+v", gap)
 		}
 		if len(wfBad.Entities) == 0 || len(wfBad.StateTransitions) < 2 {
 			t.Fatalf("expected extracted Order entity and transitions, entities=%+v trans=%+v", wfBad.Entities, wfBad.StateTransitions)
@@ -717,7 +720,7 @@ func TouchFocusOrder(store Store) {
 	t.Run("oversized_256kib_file_skipped_sets_incomplete", func(t *testing.T) {
 		hugePad := strings.Repeat("// padding line for 256KiB cap enforcement test\n", 6000) // > 260 KiB
 		sb, g, _ := wfSetupWorkspace(t, map[string]string{
-			"go.mod": "module example.com/huge\n\ngo 1.22\n",
+			"go.mod":      "module example.com/huge\n\ngo 1.22\n",
 			"huge/big.go": "package huge\n\n" + hugePad + "func BigFn() {}\n",
 			"small/ok.go": `package small
 
@@ -1683,7 +1686,7 @@ func Placeholder() {}
 		st.funcsByName[ff.Name] = []*wfFuncFact{ff}
 		st.funcsByModuleName["svc::"+ff.Name] = []*wfFuncFact{ff}
 
-		gaps := st.detectWorkflowGaps(sb, g, nil)
+		gaps := st.detectWorkflowGaps(sb, g, nil, nil)
 		if gap, ok := wfFindGap(gaps, types.WorkflowGapPartialTransactionFailure); ok {
 			t.Fatalf("unresolved early-exit order MUST abstain rather than emit partial_transaction_failure, got %+v", gap)
 		}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,6 +27,64 @@ func redactSingleLineList(in []string) []string {
 		}
 	}
 	return out
+}
+
+func sortedRedactedStringMapEntries(in map[string]string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		rk := singleLineRedacted(k)
+		rv := singleLineRedacted(in[k])
+		if rk == "" && rv == "" {
+			continue
+		}
+		if rk == "" {
+			out = append(out, rv)
+		} else if rv == "" {
+			out = append(out, rk)
+		} else {
+			out = append(out, rk+"="+rv)
+		}
+	}
+	return out
+}
+
+func sortedRedactedStringIntEntries(in map[string]int) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		rk := singleLineRedacted(k)
+		if rk == "" {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s:%d", rk, in[k]))
+	}
+	return out
+}
+
+func truncateConciseLine(s string, maxLen int) string {
+	clean := singleLineRedacted(s)
+	if maxLen <= 0 || len(clean) <= maxLen {
+		return clean
+	}
+	if maxLen > 3 {
+		return strings.TrimSpace(clean[:maxLen-3]) + "..."
+	}
+	return clean[:maxLen]
 }
 
 func redactKnowledgeNodeForCLI(n types.KnowledgeNode) types.KnowledgeNode {
@@ -79,6 +138,9 @@ func redactCrossSessionRefForCLI(r types.CrossSessionRef) types.CrossSessionRef 
 	r.ContractComparison = redactCLIString(r.ContractComparison)
 	r.ExecutionOutcome = redactCLIString(r.ExecutionOutcome)
 	r.LastAttemptID = redactCLIString(r.LastAttemptID)
+	r.RootCause = redactCLIString(r.RootCause)
+	r.FindingCategory = redactCLIString(r.FindingCategory)
+	r.LastFailureSummary = redactCLIString(r.LastFailureSummary)
 	return r
 }
 
@@ -127,6 +189,17 @@ func redactBusinessStateTransitionsForCLI(in []types.BusinessStateTransition) []
 	return out
 }
 
+func redactWorkflowScanCoverageForCLI(in *types.WorkflowScanCoverage) *types.WorkflowScanCoverage {
+	if in == nil {
+		return nil
+	}
+	cp := types.CloneWorkflowScanCoverage(in)
+	cp.ScannedByLanguage = redactStringIntMapForCLI(cp.ScannedByLanguage)
+	cp.ParseFailuresByLanguage = redactStringIntMapForCLI(cp.ParseFailuresByLanguage)
+	cp.AbstainedByDetector = redactStringMap(cp.AbstainedByDetector)
+	return cp
+}
+
 func redactBusinessWorkflowMapForCLI(in *types.BusinessWorkflowMap) *types.BusinessWorkflowMap {
 	if in == nil {
 		return nil
@@ -155,12 +228,17 @@ func redactBusinessWorkflowMapForCLI(in *types.BusinessWorkflowMap) *types.Busin
 			bw.Workflows[i].Steps[j].Module = redactCLIString(bw.Workflows[i].Steps[j].Module)
 			bw.Workflows[i].Steps[j].Kind = redactCLIString(bw.Workflows[i].Steps[j].Kind)
 			bw.Workflows[i].Steps[j].EvidenceRef = redactCLIString(bw.Workflows[i].Steps[j].EvidenceRef)
+			bw.Workflows[i].Steps[j].EpistemicTier = types.EpistemicTier(redactCLIString(string(bw.Workflows[i].Steps[j].EpistemicTier)))
+			bw.Workflows[i].Steps[j].BoundaryKind = redactCLIString(bw.Workflows[i].Steps[j].BoundaryKind)
+			bw.Workflows[i].Steps[j].Uncertainties = redactStringSlice(bw.Workflows[i].Steps[j].Uncertainties)
 		}
 		bw.Workflows[i].CrossModulePath = redactStringSlice(bw.Workflows[i].CrossModulePath)
 		bw.Workflows[i].StateTransitions = redactBusinessStateTransitionsForCLI(bw.Workflows[i].StateTransitions)
 		bw.Workflows[i].ErrorAndCompensationPaths = redactStringSlice(bw.Workflows[i].ErrorAndCompensationPaths)
 		bw.Workflows[i].RelevantTests = redactStringSlice(bw.Workflows[i].RelevantTests)
 		bw.Workflows[i].EpistemicTier = types.EpistemicTier(redactCLIString(string(bw.Workflows[i].EpistemicTier)))
+		bw.Workflows[i].Uncertainties = redactStringSlice(bw.Workflows[i].Uncertainties)
+		bw.Workflows[i].BoundaryCrossings = redactStringSlice(bw.Workflows[i].BoundaryCrossings)
 	}
 	for i := range bw.Gaps {
 		bw.Gaps[i].ID = redactCLIString(bw.Gaps[i].ID)
@@ -172,7 +250,10 @@ func redactBusinessWorkflowMapForCLI(in *types.BusinessWorkflowMap) *types.Busin
 		bw.Gaps[i].EpistemicTier = types.EpistemicTier(redactCLIString(string(bw.Gaps[i].EpistemicTier)))
 		bw.Gaps[i].EvidenceRefs = redactStringSlice(bw.Gaps[i].EvidenceRefs)
 		bw.Gaps[i].RecommendedFix = redactCLIString(bw.Gaps[i].RecommendedFix)
+		bw.Gaps[i].Uncertainties = redactStringSlice(bw.Gaps[i].Uncertainties)
+		bw.Gaps[i].BoundaryCrossings = redactStringSlice(bw.Gaps[i].BoundaryCrossings)
 	}
+	bw.ScanCoverage = redactWorkflowScanCoverageForCLI(bw.ScanCoverage)
 	bw.AbstainedDetectors = redactStringSlice(bw.AbstainedDetectors)
 	bw.Warnings = redactStringSlice(bw.Warnings)
 	return bw
@@ -190,6 +271,7 @@ func redactSuppressedRecommendationsForCLI(in []types.SuppressedRecommendation) 
 		s.Reason = redactCLIString(s.Reason)
 		s.RejectedAlternative = redactCLIString(s.RejectedAlternative)
 		s.RejectionReason = redactCLIString(s.RejectionReason)
+		s.AcceptanceReason = redactCLIString(s.AcceptanceReason)
 		out[i] = s
 	}
 	return out
@@ -203,13 +285,41 @@ func redactHistoricalTradeoffsForCLI(in []types.HistoricalTradeoffSummary) []typ
 	for i, ht := range in {
 		ht.DecisionID = redactCLIString(ht.DecisionID)
 		ht.Outcome = redactCLIString(ht.Outcome)
+		ht.Rationale = redactCLIString(ht.Rationale)
 		ht.SafePaths = redactStringSlice(ht.SafePaths)
 		ht.AcceptedRecommendations = redactStringSlice(ht.AcceptedRecommendations)
+		ht.AcceptanceReasons = redactStringMap(ht.AcceptanceReasons)
 		ht.RejectedAlternatives = redactStringSlice(ht.RejectedAlternatives)
+		ht.RejectionReasons = redactStringMap(ht.RejectionReasons)
 		ht.StaleReason = redactCLIString(ht.StaleReason)
 		out[i] = ht
 	}
 	return out
+}
+
+func redactRecurringRootCausesForCLI(in []types.RecurringRootCauseSummary) []types.RecurringRootCauseSummary {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.RecurringRootCauseSummary, len(in))
+	for i, rc := range in {
+		rc.RootCause = redactCLIString(rc.RootCause)
+		rc.Category = redactCLIString(rc.Category)
+		rc.AffectedPaths = redactStringSlice(rc.AffectedPaths)
+		rc.Module = redactCLIString(rc.Module)
+		out[i] = rc
+	}
+	return out
+}
+
+func redactArchitecturalTrendForCLI(in *types.ArchitecturalTrendSummary) *types.ArchitecturalTrendSummary {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.Status = redactCLIString(cp.Status)
+	cp.Summary = redactCLIString(cp.Summary)
+	return &cp
 }
 
 func redactKnowledgeQualityForCLI(kq types.KnowledgeQualityReport) types.KnowledgeQualityReport {
@@ -218,6 +328,10 @@ func redactKnowledgeQualityForCLI(kq types.KnowledgeQualityReport) types.Knowled
 	kq.RequirementDriftWarnings = redactStringSlice(kq.RequirementDriftWarnings)
 	kq.DefectHotspotModules = redactStringSlice(kq.DefectHotspotModules)
 	kq.HistoricalTradeoffs = redactHistoricalTradeoffsForCLI(kq.HistoricalTradeoffs)
+	kq.RecurringRootCauses = redactRecurringRootCausesForCLI(kq.RecurringRootCauses)
+	kq.ArchitecturalTrend = redactArchitecturalTrendForCLI(kq.ArchitecturalTrend)
+	kq.RollbackHotspotModules = redactStringSlice(kq.RollbackHotspotModules)
+	kq.UnimplementedBaselineRequirements = redactStringSlice(kq.UnimplementedBaselineRequirements)
 	return kq
 }
 
@@ -232,20 +346,84 @@ func redactDiscoveryOpportunitiesForCLI(in []types.DiscoveryOpportunity) []types
 		d.Perspective = types.DiscoveryPerspective(redactCLIString(string(d.Perspective)))
 		d.Classification = types.DiscoveryClassification(redactCLIString(string(d.Classification)))
 		d.ActionTier = types.DiscoveryActionTier(redactCLIString(string(d.ActionTier)))
+		d.Bucket = types.RecommendationBucket(redactCLIString(string(d.Bucket)))
 		d.SourceKind = redactCLIString(d.SourceKind)
 		d.EvolutionCategory = types.EvolutionRiskCategory(redactCLIString(string(d.EvolutionCategory)))
 		d.EpistemicTier = types.EpistemicTier(redactCLIString(string(d.EpistemicTier)))
 		d.WhatIsMissing = redactCLIString(d.WhatIsMissing)
 		d.WhyItMatters = redactCLIString(d.WhyItMatters)
+		d.Problem = redactCLIString(d.Problem)
+		d.ImpactScope = redactCLIString(d.ImpactScope)
+		d.WhyWorthHandling = redactCLIString(d.WhyWorthHandling)
 		d.AffectedWorkflow = redactCLIString(d.AffectedWorkflow)
 		d.EvidenceRefs = redactStringSlice(d.EvidenceRefs)
 		d.ConsequenceIfUnresolved = redactCLIString(d.ConsequenceIfUnresolved)
 		d.RecommendedSolution = redactCLIString(d.RecommendedSolution)
+		d.Alternatives = redactStringSlice(d.Alternatives)
 		d.EstimatedCost = redactCLIString(d.EstimatedCost)
 		d.ExpectedBenefit = redactCLIString(d.ExpectedBenefit)
+		d.PotentialSideEffects = redactStringSlice(d.PotentialSideEffects)
+		d.VerificationMethod = redactCLIString(d.VerificationMethod)
 		d.Assumptions = redactStringSlice(d.Assumptions)
 		d.ReconsiderationReason = redactCLIString(d.ReconsiderationReason)
 		out[i] = d
+	}
+	return out
+}
+
+func redactDeepImproveStagesForCLI(in []types.DeepImproveStageStatus) []types.DeepImproveStageStatus {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.DeepImproveStageStatus, len(in))
+	for i, st := range in {
+		st.Stage = redactCLIString(st.Stage)
+		st.Status = redactCLIString(st.Status)
+		st.ModelAlias = redactCLIString(st.ModelAlias)
+		st.ModelFamily = redactCLIString(st.ModelFamily)
+		st.Reason = redactCLIString(st.Reason)
+		out[i] = st
+	}
+	return out
+}
+
+func redactModelDisagreementsForCLI(in []types.ModelDisagreement) []types.ModelDisagreement {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.ModelDisagreement, len(in))
+	for i, d := range in {
+		d.ID = redactCLIString(d.ID)
+		d.Topic = redactCLIString(d.Topic)
+		d.TargetID = redactCLIString(d.TargetID)
+		d.Stance = redactCLIString(d.Stance)
+		d.PrimaryModel = redactCLIString(d.PrimaryModel)
+		d.PeerModel = redactCLIString(d.PeerModel)
+		d.PrimaryPosition = redactCLIString(d.PrimaryPosition)
+		d.PeerPosition = redactCLIString(d.PeerPosition)
+		d.EvidenceRefs = redactStringSlice(d.EvidenceRefs)
+		d.Resolution = redactCLIString(d.Resolution)
+		out[i] = d
+	}
+	return out
+}
+
+func redactProposalAdjudicationsForCLI(in []types.ProposalAdjudication) []types.ProposalAdjudication {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.ProposalAdjudication, len(in))
+	for i, a := range in {
+		a.ProposalID = redactCLIString(a.ProposalID)
+		a.Title = redactCLIString(a.Title)
+		a.ProposedBy = redactCLIString(a.ProposedBy)
+		a.Disposition = redactCLIString(a.Disposition)
+		a.Rationale = redactCLIString(a.Rationale)
+		a.EvidenceRefs = redactStringSlice(a.EvidenceRefs)
+		a.ResolvedDisagreementID = redactCLIString(a.ResolvedDisagreementID)
+		a.Bucket = types.RecommendationBucket(redactCLIString(string(a.Bucket)))
+		a.ActionTier = types.DiscoveryActionTier(redactCLIString(string(a.ActionTier)))
+		out[i] = a
 	}
 	return out
 }
@@ -352,7 +530,7 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 		cp.KnowledgeQuality = &kq
 	}
 	if resp.Improvement != nil {
-		imp := *resp.Improvement
+		imp := types.CloneImprovementReport(*resp.Improvement)
 		imp.WorkspaceHash = redactCLIString(imp.WorkspaceHash)
 		imp.Warnings = redactStringSlice(imp.Warnings)
 		if imp.Items != nil {
@@ -362,16 +540,28 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 				it.Category = redactCLIString(it.Category)
 				it.Title = redactCLIString(it.Title)
 				it.ActionTier = types.DiscoveryActionTier(redactCLIString(string(it.ActionTier)))
+				it.Bucket = types.RecommendationBucket(redactCLIString(string(it.Bucket)))
+				it.SourceKind = redactCLIString(it.SourceKind)
 				it.EpistemicTier = types.EpistemicTier(redactCLIString(string(it.EpistemicTier)))
 				it.Summary = redactCLIString(it.Summary)
+				it.Problem = redactCLIString(it.Problem)
+				it.ImpactScope = redactCLIString(it.ImpactScope)
+				it.WhyWorthHandling = redactCLIString(it.WhyWorthHandling)
 				it.EvidenceRefs = redactStringSlice(it.EvidenceRefs)
 				it.RecommendedAction = redactCLIString(it.RecommendedAction)
+				it.Alternatives = redactStringSlice(it.Alternatives)
+				it.EstimatedCost = redactCLIString(it.EstimatedCost)
+				it.PotentialSideEffects = redactStringSlice(it.PotentialSideEffects)
+				it.VerificationMethod = redactCLIString(it.VerificationMethod)
 				it.RelatedIDs = redactStringSlice(it.RelatedIDs)
 				it.ReconsiderationReason = redactCLIString(it.ReconsiderationReason)
 				items[i] = it
 			}
 			imp.Items = items
 		}
+		imp.DeepModeStages = redactDeepImproveStagesForCLI(imp.DeepModeStages)
+		imp.ModelDisagreements = redactModelDisagreementsForCLI(imp.ModelDisagreements)
+		imp.PrimaryAdjudications = redactProposalAdjudicationsForCLI(imp.PrimaryAdjudications)
 		imp.SuppressedRecommendations = redactSuppressedRecommendationsForCLI(imp.SuppressedRecommendations)
 		if imp.SuggestedTasks != nil {
 			tasks := make([]types.SuggestedImprovementTask, len(imp.SuggestedTasks))
@@ -382,6 +572,9 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 				t.FindingIDs = redactStringSlice(t.FindingIDs)
 				t.DecisionID = redactCLIString(t.DecisionID)
 				t.ActionTier = types.DiscoveryActionTier(redactCLIString(string(t.ActionTier)))
+				t.Bucket = types.RecommendationBucket(redactCLIString(string(t.Bucket)))
+				t.VerificationMethod = redactCLIString(t.VerificationMethod)
+				t.DependsOnSuggestedIDs = redactStringSlice(t.DependsOnSuggestedIDs)
 				tasks[i] = t
 			}
 			imp.SuggestedTasks = tasks
@@ -467,6 +660,8 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 			mr.Rebuttals[i].Rationale = redactCLIString(mr.Rebuttals[i].Rationale)
 			mr.Rebuttals[i].EvidenceRefs = redactStringSlice(mr.Rebuttals[i].EvidenceRefs)
 		}
+		mr.Disagreements = redactModelDisagreementsForCLI(mr.Disagreements)
+		mr.Adjudications = redactProposalAdjudicationsForCLI(mr.Adjudications)
 		for i := range mr.ExecutedLayers {
 			mr.ExecutedLayers[i].Layer = redactCLIString(mr.ExecutedLayers[i].Layer)
 			mr.ExecutedLayers[i].Status = redactCLIString(mr.ExecutedLayers[i].Status)
@@ -490,6 +685,8 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 		ds.Understood = redactCLIString(ds.Understood)
 		ds.Discovered = redactStringSlice(ds.Discovered)
 		ds.ContributingModels = redactStringSlice(ds.ContributingModels)
+		ds.DisagreementHighlights = redactStringSlice(ds.DisagreementHighlights)
+		ds.AdjudicationHighlights = redactStringSlice(ds.AdjudicationHighlights)
 		ds.Uncertainties = redactStringSlice(ds.Uncertainties)
 		ds.NextExecutableTasks = redactStringSlice(ds.NextExecutableTasks)
 		for i := range ds.Recommendations {
@@ -508,6 +705,77 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 		cp.EstimatedCostUSD = &c
 	}
 	return &cp
+}
+
+func bucketDisplayLabel(b types.RecommendationBucket) string {
+	switch b {
+	case types.BucketMandatoryCorrection:
+		return "Mandatory Corrections"
+	case types.BucketValuableImprovement:
+		return "Valuable Improvements"
+	case types.BucketProductOpportunity:
+		return "Product Opportunities"
+	case types.BucketSpeculativeIdea:
+		return "Speculative Ideas"
+	default:
+		return "Valuable Improvements"
+	}
+}
+
+func resolveOpportunityBucket(item types.DiscoveryOpportunity) types.RecommendationBucket {
+	if norm := types.NormalizeRecommendationBucket(string(item.Bucket)); norm != "" {
+		return norm
+	}
+	switch item.ActionTier {
+	case types.ActionTierMandatoryCorrection:
+		return types.BucketMandatoryCorrection
+	case types.ActionTierSpeculativeIdea:
+		return types.BucketSpeculativeIdea
+	default:
+		if item.Perspective == types.PerspectiveProductOpportunities {
+			return types.BucketProductOpportunity
+		}
+		return types.BucketValuableImprovement
+	}
+}
+
+func resolveImprovementBucket(it types.ImprovementItem) types.RecommendationBucket {
+	if norm := types.NormalizeRecommendationBucket(string(it.Bucket)); norm != "" {
+		return norm
+	}
+	switch it.ActionTier {
+	case types.ActionTierMandatoryCorrection:
+		return types.BucketMandatoryCorrection
+	case types.ActionTierSpeculativeIdea:
+		return types.BucketSpeculativeIdea
+	default:
+		return types.BucketValuableImprovement
+	}
+}
+
+func resolveTaskBucket(t types.SuggestedImprovementTask) types.RecommendationBucket {
+	if norm := types.NormalizeRecommendationBucket(string(t.Bucket)); norm != "" {
+		return norm
+	}
+	switch t.ActionTier {
+	case types.ActionTierMandatoryCorrection:
+		return types.BucketMandatoryCorrection
+	case types.ActionTierSpeculativeIdea:
+		return types.BucketSpeculativeIdea
+	default:
+		return types.BucketValuableImprovement
+	}
+}
+
+func resolveActionableRecBucket(rec types.ActionableRecommendation) types.RecommendationBucket {
+	switch rec.ActionTier {
+	case types.ActionTierMandatoryCorrection:
+		return types.BucketMandatoryCorrection
+	case types.ActionTierSpeculativeIdea:
+		return types.BucketSpeculativeIdea
+	default:
+		return types.BucketValuableImprovement
+	}
 }
 
 func printProjectGraphSummary(w io.Writer, gs *types.KnowledgeGraphSummary, compact bool) {
@@ -614,6 +882,66 @@ func formatBusinessStateTransition(tr types.BusinessStateTransition, includeEvid
 	return sb.String()
 }
 
+func printWorkflowScanCoverage(w io.Writer, sc *types.WorkflowScanCoverage, compact bool) {
+	if sc == nil {
+		return
+	}
+	denyPart := fmt.Sprintf("skipped_deny=%d", sc.SkippedByDenyCount)
+	if sc.DeniedSubtreePruned {
+		denyPart += " (lower bound; denied subtree pruned)"
+	}
+	parts := []string{
+		fmt.Sprintf("scanned=%d/%d", sc.ScannedFileCount, sc.TotalCandidateFiles),
+		fmt.Sprintf("unsupported_lang=%d", sc.UnsupportedLanguageFileCount),
+		fmt.Sprintf("parse_failures=%d", sc.ParseFailuresTotal),
+		denyPart,
+	}
+	if !compact || sc.SkippedByBudgetCount > 0 {
+		parts = append(parts, fmt.Sprintf("skipped_budget=%d", sc.SkippedByBudgetCount))
+	}
+	if !compact || sc.SkippedBySizeCount > 0 {
+		parts = append(parts, fmt.Sprintf("skipped_size=%d", sc.SkippedBySizeCount))
+	}
+	if !compact || sc.SkippedTestOrGeneratedCount > 0 {
+		parts = append(parts, fmt.Sprintf("skipped_test_or_gen=%d", sc.SkippedTestOrGeneratedCount))
+	}
+	if sc.SkippedUnreadableCount > 0 {
+		parts = append(parts, fmt.Sprintf("skipped_unreadable=%d", sc.SkippedUnreadableCount))
+	}
+	if sc.StaleFileCount > 0 {
+		parts = append(parts, fmt.Sprintf("stale_files=%d", sc.StaleFileCount))
+	}
+	if langs := sortedRedactedStringIntEntries(sc.ScannedByLanguage); len(langs) > 0 {
+		parts = append(parts, "langs="+strings.Join(langs, ","))
+	}
+	if parseErrs := sortedRedactedStringIntEntries(sc.ParseFailuresByLanguage); len(parseErrs) > 0 {
+		parts = append(parts, "parse_failures_by_lang="+strings.Join(parseErrs, ","))
+	}
+	writeRedactedf(w, "  Scan Coverage: %s\n", strings.Join(parts, " | "))
+
+	hasCallInfo := sc.UnresolvedCallSiteCount > 0 ||
+		sc.InterfaceCallCount > 0 ||
+		sc.DynamicCallCount > 0 ||
+		sc.AsyncBoundaryCount > 0 ||
+		sc.ExternalServiceCallCount > 0 ||
+		sc.TruncatedChainCount > 0 ||
+		sc.OutputTruncated
+	if !compact || hasCallInfo {
+		callParts := []string{
+			fmt.Sprintf("unresolved=%d", sc.UnresolvedCallSiteCount),
+			fmt.Sprintf("interface=%d", sc.InterfaceCallCount),
+			fmt.Sprintf("dynamic=%d", sc.DynamicCallCount),
+			fmt.Sprintf("async=%d", sc.AsyncBoundaryCount),
+			fmt.Sprintf("external=%d", sc.ExternalServiceCallCount),
+			fmt.Sprintf("truncated_chains=%d", sc.TruncatedChainCount),
+		}
+		if sc.OutputTruncated {
+			callParts = append(callParts, "output_truncated=true")
+		}
+		writeRedactedf(w, "  Call/Boundary Coverage: %s\n", strings.Join(callParts, " | "))
+	}
+}
+
 func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, compact bool) {
 	if bw == nil {
 		return
@@ -624,6 +952,8 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 	}
 	writeRedactedf(w, "\nBusiness Workflows: entities=%d | transitions=%d | workflows=%d | gaps=%d | scanned_files=%d%s\n",
 		len(bw.Entities), len(bw.StateTransitions), len(bw.Workflows), len(bw.Gaps), bw.ScannedFileCount, covNote)
+
+	printWorkflowScanCoverage(w, bw.ScanCoverage, compact)
 
 	const (
 		compactMaxEntities    = 5
@@ -709,6 +1039,9 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 			if wf.Stale {
 				staleTag = " [stale]"
 			}
+			if wf.ChainTruncated {
+				staleTag += " [chain_truncated]"
+			}
 			entry := ""
 			if e := singleLineRedacted(wf.Entrypoint); e != "" {
 				entry = " entry=" + e
@@ -735,6 +1068,9 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 						sym += "(" + kind + ")"
 					}
 					if !compact {
+						if bk := singleLineRedacted(st.BoundaryKind); bk != "" {
+							sym += " <" + bk + ">"
+						}
 						if ev := singleLineRedacted(st.EvidenceRef); ev != "" {
 							sym += " [" + ev + "]"
 						}
@@ -764,6 +1100,12 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 				if tests := redactSingleLineList(wf.RelevantTests); len(tests) > 0 {
 					writeRedactedf(w, "        relevant_tests: %s\n", strings.Join(tests, ", "))
 				}
+				if bc := redactSingleLineList(wf.BoundaryCrossings); len(bc) > 0 {
+					writeRedactedf(w, "        boundary_crossings: %s\n", strings.Join(bc, ", "))
+				}
+				if unc := redactSingleLineList(wf.Uncertainties); len(unc) > 0 {
+					writeRedactedf(w, "        uncertainties: %s\n", strings.Join(unc, "; "))
+				}
 			}
 		}
 	}
@@ -785,6 +1127,12 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 				if evs := redactSingleLineList(g.EvidenceRefs); len(evs) > 0 {
 					writeRedactedf(w, "        evidence: %s\n", strings.Join(evs, ", "))
 				}
+				if bc := redactSingleLineList(g.BoundaryCrossings); len(bc) > 0 {
+					writeRedactedf(w, "        boundary_crossings: %s\n", strings.Join(bc, ", "))
+				}
+				if unc := redactSingleLineList(g.Uncertainties); len(unc) > 0 {
+					writeRedactedf(w, "        uncertainties: %s\n", strings.Join(unc, "; "))
+				}
 			}
 			if fix := singleLineRedacted(g.RecommendedFix); fix != "" {
 				writeRedactedf(w, "        fix: %s\n", fix)
@@ -792,13 +1140,45 @@ func printProjectBusinessWorkflows(w io.Writer, bw *types.BusinessWorkflowMap, c
 		}
 	}
 
-	if abstained := redactSingleLineList(bw.AbstainedDetectors); len(abstained) > 0 {
+	// Render abstained detectors cleanly, including per-detector reasons when ScanCoverage reports them.
+	if bw.ScanCoverage != nil && len(bw.ScanCoverage.AbstainedByDetector) > 0 {
+		entries := sortedRedactedStringMapEntries(bw.ScanCoverage.AbstainedByDetector)
+		seen := make(map[string]bool, len(bw.ScanCoverage.AbstainedByDetector))
+		for k := range bw.ScanCoverage.AbstainedByDetector {
+			seen[k] = true
+		}
+		for _, det := range bw.AbstainedDetectors {
+			if !seen[det] {
+				if clean := singleLineRedacted(det); clean != "" {
+					entries = append(entries, clean)
+				}
+			}
+		}
+		if len(entries) > 0 {
+			writeRedactedf(w, "  Abstained Detectors: %s\n", strings.Join(entries, "; "))
+		}
+	} else if abstained := redactSingleLineList(bw.AbstainedDetectors); len(abstained) > 0 {
 		writeRedactedf(w, "  Abstained Detectors: %s\n", strings.Join(abstained, ", "))
 	}
+
 	for _, warn := range bw.Warnings {
 		if clean := singleLineRedacted(warn); clean != "" {
 			writeRedactedf(w, "  Workflow Warning: %s\n", clean)
 		}
+	}
+}
+
+func formatCostSummary(implCost int, estimatedCost string) string {
+	est := singleLineRedacted(estimatedCost)
+	switch {
+	case implCost > 0 && est != "":
+		return fmt.Sprintf("%d/5 (%s)", implCost, est)
+	case implCost > 0:
+		return fmt.Sprintf("%d/5", implCost)
+	case est != "":
+		return est
+	default:
+		return ""
 	}
 }
 
@@ -808,65 +1188,384 @@ func printProjectOpportunities(w io.Writer, heading string, items []types.Discov
 		return
 	}
 	writeRedactedf(w, "\n%s (%d):\n", heading, len(items))
+	grouped := make(map[types.RecommendationBucket][]types.DiscoveryOpportunity, 4)
 	for _, item := range items {
-		tag := string(item.Perspective)
-		if isEvolution && strings.TrimSpace(string(item.EvolutionCategory)) != "" {
-			tag = string(item.EvolutionCategory)
+		b := resolveOpportunityBucket(item)
+		grouped[b] = append(grouped[b], item)
+	}
+	for _, bucket := range types.AllRecommendationBuckets() {
+		bItems := grouped[bucket]
+		if len(bItems) == 0 {
+			continue
 		}
-		writeRedactedf(w, "  - %s [%s|%s|%s|score=%.2f] %s\n",
-			fallbackDash(singleLineRedacted(item.ID)),
-			fallbackDash(singleLineRedacted(string(item.ActionTier))),
-			fallbackDash(singleLineRedacted(tag)),
-			fallbackDash(singleLineRedacted(string(item.EpistemicTier))),
-			item.PriorityScore,
-			fallbackDash(singleLineRedacted(item.Title)))
-		if !compact {
-			if s := singleLineRedacted(item.WhatIsMissing); s != "" {
-				writeRedactedf(w, "      missing: %s\n", s)
+		writeRedactedf(w, "  %s (%d):\n", bucketDisplayLabel(bucket), len(bItems))
+		for _, item := range bItems {
+			tag := string(item.Perspective)
+			if isEvolution && strings.TrimSpace(string(item.EvolutionCategory)) != "" {
+				tag = string(item.EvolutionCategory)
 			}
-			if s := singleLineRedacted(item.WhyItMatters); s != "" {
-				writeRedactedf(w, "      why: %s\n", s)
+			reconsiderTag := ""
+			if item.ReconsiderationJustified {
+				reconsiderTag = " [RECONSIDERED]"
 			}
-			if s := singleLineRedacted(item.RecommendedSolution); s != "" {
-				writeRedactedf(w, "      recommendation: %s\n", s)
+			writeRedactedf(w, "    - %s [%s|%s|%s|score=%.2f]%s %s\n",
+				fallbackDash(singleLineRedacted(item.ID)),
+				fallbackDash(singleLineRedacted(string(bucket))),
+				fallbackDash(singleLineRedacted(tag)),
+				fallbackDash(singleLineRedacted(string(item.EpistemicTier))),
+				item.PriorityScore,
+				reconsiderTag,
+				fallbackDash(singleLineRedacted(item.Title)))
+			if item.ReconsiderationJustified || strings.TrimSpace(item.ReconsiderationReason) != "" {
+				reason := singleLineRedacted(item.ReconsiderationReason)
+				if reason == "" {
+					reason = "reopened due to code or requirement change"
+				}
+				writeRedactedf(w, "        RECONSIDERATION JUSTIFIED: %s\n", reason)
 			}
-			if len(item.EvidenceRefs) > 0 {
-				writeRedactedf(w, "      evidence: %s\n", singleLineRedacted(strings.Join(item.EvidenceRefs, ", ")))
+			if compact {
+				if rec := truncateConciseLine(item.RecommendedSolution, 180); rec != "" {
+					writeRedactedf(w, "        recommendation: %s\n", rec)
+				}
+				if evs := redactSingleLineList(item.EvidenceRefs); len(evs) > 0 {
+					limit := min(len(evs), 3)
+					writeRedactedf(w, "        evidence: %s\n", strings.Join(evs[:limit], ", "))
+				}
+				continue
+			}
+			// Full mode: render all 9 structured recommendation fields cleanly.
+			problem := singleLineRedacted(item.Problem)
+			if problem == "" {
+				problem = singleLineRedacted(item.WhatIsMissing)
+			}
+			if problem != "" {
+				writeRedactedf(w, "        problem: %s\n", problem)
+			}
+			if evs := redactSingleLineList(item.EvidenceRefs); len(evs) > 0 {
+				writeRedactedf(w, "        evidence: %s\n", strings.Join(evs, ", "))
+			}
+			impactScope := singleLineRedacted(item.ImpactScope)
+			if impactScope == "" {
+				impactScope = singleLineRedacted(item.AffectedWorkflow)
+			}
+			if impactScope != "" {
+				writeRedactedf(w, "        impact_scope: %s\n", impactScope)
+			}
+			whyWorth := singleLineRedacted(item.WhyWorthHandling)
+			if whyWorth == "" {
+				whyWorth = singleLineRedacted(item.WhyItMatters)
+			}
+			if whyWorth != "" {
+				writeRedactedf(w, "        why_worth_handling: %s\n", whyWorth)
+			}
+			if sol := singleLineRedacted(item.RecommendedSolution); sol != "" {
+				writeRedactedf(w, "        recommendation: %s\n", sol)
+			}
+			if alts := redactSingleLineList(item.Alternatives); len(alts) > 0 {
+				writeRedactedf(w, "        alternatives: %s\n", strings.Join(alts, "; "))
+			}
+			if costStr := formatCostSummary(item.ImplementationCost, item.EstimatedCost); costStr != "" {
+				writeRedactedf(w, "        cost: %s\n", costStr)
+			}
+			if sideEff := redactSingleLineList(item.PotentialSideEffects); len(sideEff) > 0 {
+				writeRedactedf(w, "        potential_side_effects: %s\n", strings.Join(sideEff, "; "))
+			}
+			if vm := singleLineRedacted(item.VerificationMethod); vm != "" {
+				writeRedactedf(w, "        verification_method: %s\n", vm)
 			}
 		}
 	}
 }
 
-func printProjectImprovement(w io.Writer, rep *types.ImprovementReport, compact bool) {
+func printDeepModeStages(w io.Writer, indent string, executed bool, stages []types.DeepImproveStageStatus) {
+	if !executed && len(stages) == 0 {
+		return
+	}
+	writeRedactedf(w, "%sDeep Mode: executed=%t\n", indent, executed)
+	if len(stages) == 0 {
+		return
+	}
+	writeRedactedf(w, "%sDeep Mode Stages (%d):\n", indent, len(stages))
+	for _, st := range stages {
+		var details []string
+		if alias := singleLineRedacted(st.ModelAlias); alias != "" {
+			modelPart := "model=" + alias
+			if fam := singleLineRedacted(st.ModelFamily); fam != "" {
+				modelPart += " (" + fam + ")"
+			}
+			details = append(details, modelPart)
+		}
+		if st.ItemsProduced > 0 {
+			details = append(details, fmt.Sprintf("items=%d", st.ItemsProduced))
+		}
+		if reason := singleLineRedacted(st.Reason); reason != "" {
+			details = append(details, "reason="+reason)
+		}
+		if len(details) > 0 {
+			writeRedactedf(w, "%s  - %s [%s] | %s\n",
+				indent,
+				fallbackDash(singleLineRedacted(st.Stage)),
+				fallbackDash(singleLineRedacted(st.Status)),
+				strings.Join(details, " | "))
+		} else {
+			writeRedactedf(w, "%s  - %s [%s]\n",
+				indent,
+				fallbackDash(singleLineRedacted(st.Stage)),
+				fallbackDash(singleLineRedacted(st.Status)))
+		}
+	}
+}
+
+func printModelDisagreements(w io.Writer, indent string, disagreements []types.ModelDisagreement, compact bool) {
+	if len(disagreements) == 0 {
+		return
+	}
+	limit := len(disagreements)
+	if compact && limit > 3 {
+		limit = 3
+	}
+	writeRedactedf(w, "%sModel Disagreements (%d):\n", indent, len(disagreements))
+	for _, d := range disagreements[:limit] {
+		var meta []string
+		if id := singleLineRedacted(d.ID); id != "" {
+			meta = append(meta, "id="+id)
+		}
+		if target := singleLineRedacted(d.TargetID); target != "" {
+			meta = append(meta, "target="+target)
+		}
+		pm := singleLineRedacted(d.PrimaryModel)
+		peer := singleLineRedacted(d.PeerModel)
+		if pm != "" || peer != "" {
+			meta = append(meta, fmt.Sprintf("%s vs %s", fallbackDash(pm), fallbackDash(peer)))
+		}
+		metaSuffix := ""
+		if len(meta) > 0 {
+			metaSuffix = " (" + strings.Join(meta, ", ") + ")"
+		}
+		writeRedactedf(w, "%s  - [%s] %s%s\n",
+			indent,
+			fallbackDash(singleLineRedacted(d.Stance)),
+			fallbackDash(singleLineRedacted(d.Topic)),
+			metaSuffix)
+		if pos := singleLineRedacted(d.PrimaryPosition); pos != "" {
+			writeRedactedf(w, "%s      primary: %s\n", indent, pos)
+		}
+		if pos := singleLineRedacted(d.PeerPosition); pos != "" {
+			writeRedactedf(w, "%s      peer: %s\n", indent, pos)
+		}
+		if evs := redactSingleLineList(d.EvidenceRefs); len(evs) > 0 {
+			evLimit := len(evs)
+			if compact && evLimit > 3 {
+				evLimit = 3
+			}
+			writeRedactedf(w, "%s      evidence: %s\n", indent, strings.Join(evs[:evLimit], ", "))
+		}
+		if res := singleLineRedacted(d.Resolution); res != "" {
+			writeRedactedf(w, "%s      resolution: %s\n", indent, res)
+		}
+	}
+	if len(disagreements) > limit {
+		writeRedactedf(w, "%s  (+%d more disagreements)\n", indent, len(disagreements)-limit)
+	}
+}
+
+func printPrimaryAdjudications(w io.Writer, indent string, adjudications []types.ProposalAdjudication, compact bool) {
+	if len(adjudications) == 0 {
+		return
+	}
+	limit := len(adjudications)
+	if compact && limit > 5 {
+		limit = 5
+	}
+	writeRedactedf(w, "%sPrimary Adjudications (%d):\n", indent, len(adjudications))
+	for _, a := range adjudications[:limit] {
+		tags := []string{
+			fallbackDash(singleLineRedacted(a.Disposition)),
+			fmt.Sprintf("verified=%t", a.EvidenceVerified),
+		}
+		if b := singleLineRedacted(string(a.Bucket)); b != "" {
+			tags = append(tags, b)
+		} else if t := singleLineRedacted(string(a.ActionTier)); t != "" {
+			tags = append(tags, t)
+		}
+		titlePart := ""
+		if title := singleLineRedacted(a.Title); title != "" {
+			titlePart = " " + title
+		}
+		byPart := ""
+		if by := singleLineRedacted(a.ProposedBy); by != "" {
+			byPart = " (by=" + by + ")"
+		}
+		writeRedactedf(w, "%s  - %s [%s]%s%s\n",
+			indent,
+			fallbackDash(singleLineRedacted(a.ProposalID)),
+			strings.Join(tags, "|"),
+			titlePart,
+			byPart)
+		if rat := singleLineRedacted(a.Rationale); rat != "" {
+			writeRedactedf(w, "%s      rationale: %s\n", indent, rat)
+		}
+		if evs := redactSingleLineList(a.EvidenceRefs); len(evs) > 0 {
+			evLimit := len(evs)
+			if compact && evLimit > 3 {
+				evLimit = 3
+			}
+			writeRedactedf(w, "%s      evidence: %s\n", indent, strings.Join(evs[:evLimit], ", "))
+		}
+		if !compact {
+			if disID := singleLineRedacted(a.ResolvedDisagreementID); disID != "" {
+				writeRedactedf(w, "%s      resolved_disagreement: %s\n", indent, disID)
+			}
+		}
+	}
+	if len(adjudications) > limit {
+		writeRedactedf(w, "%s  (+%d more adjudications)\n", indent, len(adjudications)-limit)
+	}
+}
+
+func printSuggestedTasks(w io.Writer, indent string, tasks []types.SuggestedImprovementTask, compact bool) {
+	if len(tasks) == 0 {
+		return
+	}
+	writeRedactedf(w, "%sSuggested Tasks (%d):\n", indent, len(tasks))
+	for _, t := range tasks {
+		bucket := resolveTaskBucket(t)
+		writeRedactedf(w, "%s  - [%s|score=%.1f] %s\n",
+			indent,
+			fallbackDash(singleLineRedacted(string(bucket))),
+			t.PriorityScore,
+			fallbackDash(singleLineRedacted(t.Title)))
+		if !compact {
+			if desc := singleLineRedacted(t.Description); desc != "" {
+				writeRedactedf(w, "%s      description: %s\n", indent, desc)
+			}
+		}
+		if files := redactSingleLineList(t.AffectedFiles); len(files) > 0 {
+			writeRedactedf(w, "%s      affected_files: %s\n", indent, strings.Join(files, ", "))
+		}
+		if vm := singleLineRedacted(t.VerificationMethod); vm != "" {
+			writeRedactedf(w, "%s      verification_method: %s\n", indent, vm)
+		}
+		if deps := redactSingleLineList(t.DependsOnSuggestedIDs); len(deps) > 0 {
+			writeRedactedf(w, "%s      depends_on: %s\n", indent, strings.Join(deps, ", "))
+		}
+		if !compact {
+			if fids := redactSingleLineList(t.FindingIDs); len(fids) > 0 {
+				writeRedactedf(w, "%s      findings: %s\n", indent, strings.Join(fids, ", "))
+			}
+			if dec := singleLineRedacted(t.DecisionID); dec != "" {
+				writeRedactedf(w, "%s      decision_id: %s\n", indent, dec)
+			}
+		}
+	}
+}
+
+func printProjectImprovement(w io.Writer, rep *types.ImprovementReport, compact bool, includeTopSections bool) {
 	if rep == nil {
 		return
 	}
-	writeRedactedf(w, "Improvement Scan: read_only=%t | advisory_only=%t | candidates=%d | suggested_tasks=%d | suppressed=%d\n",
-		rep.ReadOnly, rep.AdvisoryOnly, len(rep.Items), len(rep.SuggestedTasks), len(rep.SuppressedRecommendations))
+	writeRedactedf(w, "\nImprovement Scan: read_only=%t | advisory_only=%t | deep_mode=%t | candidates=%d | suggested_tasks=%d | suppressed=%d\n",
+		rep.ReadOnly, rep.AdvisoryOnly, rep.DeepModeExecuted, len(rep.Items), len(rep.SuggestedTasks), len(rep.SuppressedRecommendations))
+	if rs := rep.RankingSummary; rs != nil {
+		writeRedactedf(w, "Ranking Summary: mandatory=%d | valuable=%d | product=%d | optional=%d | speculative=%d | pruned_low_value=%d\n",
+			rs.MandatoryCorrections, rs.ValuableImprovements, rs.ProductOpportunities, rs.OptionalImprovements, rs.SpeculativeIdeas, rs.PrunedLowValueCount)
+	}
 	if len(rep.Items) == 0 {
 		writeRedacted(w, "\nImprovement Candidates: (none)\n")
 	} else {
 		writeRedactedf(w, "\nImprovement Candidates (%d):\n", len(rep.Items))
+		grouped := make(map[types.RecommendationBucket][]types.ImprovementItem, 4)
 		for _, it := range rep.Items {
-			writeRedactedf(w, "  - %s [%s|%s|%s|score=%.1f] %s\n",
-				fallbackDash(singleLineRedacted(it.ID)),
-				fallbackDash(singleLineRedacted(it.Category)),
-				fallbackDash(singleLineRedacted(string(it.ActionTier))),
-				fallbackDash(singleLineRedacted(string(it.EpistemicTier))),
-				it.PriorityScore,
-				fallbackDash(singleLineRedacted(it.Title)))
-			if !compact && strings.TrimSpace(it.RecommendedAction) != "" {
-				writeRedactedf(w, "      action: %s\n", singleLineRedacted(it.RecommendedAction))
+			b := resolveImprovementBucket(it)
+			grouped[b] = append(grouped[b], it)
+		}
+		for _, bucket := range types.AllRecommendationBuckets() {
+			bItems := grouped[bucket]
+			if len(bItems) == 0 {
+				continue
+			}
+			writeRedactedf(w, "  %s (%d):\n", bucketDisplayLabel(bucket), len(bItems))
+			for _, it := range bItems {
+				reconsiderTag := ""
+				if it.ReconsiderationJustified {
+					reconsiderTag = " [RECONSIDERED]"
+				}
+				writeRedactedf(w, "    - %s [%s|%s|%s|score=%.1f]%s %s\n",
+					fallbackDash(singleLineRedacted(it.ID)),
+					fallbackDash(singleLineRedacted(it.Category)),
+					fallbackDash(singleLineRedacted(string(bucket))),
+					fallbackDash(singleLineRedacted(string(it.EpistemicTier))),
+					it.PriorityScore,
+					reconsiderTag,
+					fallbackDash(singleLineRedacted(it.Title)))
+				if it.ReconsiderationJustified || strings.TrimSpace(it.ReconsiderationReason) != "" {
+					reason := singleLineRedacted(it.ReconsiderationReason)
+					if reason == "" {
+						reason = "reopened due to code or requirement change"
+					}
+					writeRedactedf(w, "        RECONSIDERATION JUSTIFIED: %s\n", reason)
+				}
+				if compact {
+					if act := truncateConciseLine(it.RecommendedAction, 180); act != "" {
+						writeRedactedf(w, "        recommendation: %s\n", act)
+					}
+					if evs := redactSingleLineList(it.EvidenceRefs); len(evs) > 0 {
+						limit := min(len(evs), 3)
+						writeRedactedf(w, "        evidence: %s\n", strings.Join(evs[:limit], ", "))
+					}
+					continue
+				}
+				// Full mode: render all 9 structured recommendation fields cleanly.
+				problem := singleLineRedacted(it.Problem)
+				if problem == "" {
+					problem = singleLineRedacted(it.Summary)
+				}
+				if problem != "" {
+					writeRedactedf(w, "        problem: %s\n", problem)
+				}
+				if evs := redactSingleLineList(it.EvidenceRefs); len(evs) > 0 {
+					writeRedactedf(w, "        evidence: %s\n", strings.Join(evs, ", "))
+				}
+				if scope := singleLineRedacted(it.ImpactScope); scope != "" {
+					writeRedactedf(w, "        impact_scope: %s\n", scope)
+				}
+				if why := singleLineRedacted(it.WhyWorthHandling); why != "" {
+					writeRedactedf(w, "        why_worth_handling: %s\n", why)
+				}
+				if act := singleLineRedacted(it.RecommendedAction); act != "" {
+					writeRedactedf(w, "        recommendation: %s\n", act)
+				}
+				if alts := redactSingleLineList(it.Alternatives); len(alts) > 0 {
+					writeRedactedf(w, "        alternatives: %s\n", strings.Join(alts, "; "))
+				}
+				if costStr := formatCostSummary(it.ImplementationCost, it.EstimatedCost); costStr != "" {
+					writeRedactedf(w, "        cost: %s\n", costStr)
+				}
+				if sideEff := redactSingleLineList(it.PotentialSideEffects); len(sideEff) > 0 {
+					writeRedactedf(w, "        potential_side_effects: %s\n", strings.Join(sideEff, "; "))
+				}
+				if vm := singleLineRedacted(it.VerificationMethod); vm != "" {
+					writeRedactedf(w, "        verification_method: %s\n", vm)
+				}
 			}
 		}
 	}
-	if len(rep.SuggestedTasks) > 0 {
-		writeRedactedf(w, "\nSuggested Tasks (%d):\n", len(rep.SuggestedTasks))
-		for _, t := range rep.SuggestedTasks {
-			writeRedactedf(w, "  - [%s|score=%.1f] %s\n",
-				fallbackDash(singleLineRedacted(string(t.ActionTier))),
-				t.PriorityScore,
-				fallbackDash(singleLineRedacted(t.Title)))
+	if includeTopSections {
+		if rep.DeepModeExecuted || len(rep.DeepModeStages) > 0 {
+			writeRedacted(w, "\n")
+			printDeepModeStages(w, "", rep.DeepModeExecuted, rep.DeepModeStages)
+		}
+		if len(rep.ModelDisagreements) > 0 {
+			writeRedacted(w, "\n")
+			printModelDisagreements(w, "", rep.ModelDisagreements, compact)
+		}
+		if len(rep.PrimaryAdjudications) > 0 {
+			writeRedacted(w, "\n")
+			printPrimaryAdjudications(w, "", rep.PrimaryAdjudications, compact)
+		}
+		if len(rep.SuggestedTasks) > 0 {
+			writeRedacted(w, "\n")
+			printSuggestedTasks(w, "", rep.SuggestedTasks, compact)
 		}
 	}
 }
@@ -875,9 +1574,23 @@ func printProjectKnowledgeQuality(w io.Writer, kq *types.KnowledgeQualityReport,
 	if kq == nil {
 		return
 	}
-	writeRedactedf(w, "\nKnowledge Quality: semantic_edges=%d (density=%.2f) | decisions=%d (stale=%d, superseded=%d, req_drifted=%d) | repeated_defect_clusters=%d | rolled_back_tasks=%d | rollback_conflicts=%d | regressed_tasks=%d\n",
+	writeRedactedf(w, "\nKnowledge Quality: semantic_edges=%d (density=%.2f) | decisions=%d (stale=%d, superseded=%d, req_drifted=%d) | repeated_defect_clusters=%d | rolled_back_tasks=%d | repeated_rollbacks=%d | rollback_conflicts=%d | regressed_tasks=%d | baseline_drift=%d\n",
 		kq.SemanticEdgeCount, kq.SemanticEdgeDensity, kq.TotalDecisions, kq.StaleDecisionCount, kq.SupersededDecisionCount, kq.RequirementsDriftedDecisionCount,
-		kq.RepeatedDefectClusterCount, kq.RolledBackTaskCount, kq.RollbackConflictCount, kq.RegressedTaskCount)
+		kq.RepeatedDefectClusterCount, kq.RolledBackTaskCount, kq.RepeatedRollbackTaskCount, kq.RollbackConflictCount, kq.RegressedTaskCount, kq.BaselineDriftCount)
+	if at := kq.ArchitecturalTrend; at != nil {
+		summarySuffix := ""
+		if s := singleLineRedacted(at.Summary); s != "" {
+			summarySuffix = " — " + s
+		}
+		writeRedactedf(w, "  Architectural Trend: status=%s (snapshots=%d, oversized_delta=%+d, high_coupling_delta=%+d, untested_ratio_delta=%+.2f, unresolved_import_delta=%+.2f)%s\n",
+			fallbackDash(singleLineRedacted(at.Status)),
+			at.SnapshotsCompared,
+			at.OversizedFileDelta,
+			at.HighCouplingModuleDelta,
+			at.UntestedModuleRatioDelta,
+			at.UnresolvedImportDelta,
+			summarySuffix)
+	}
 	if warnings := redactSingleLineList(kq.ContractDriftWarnings); len(warnings) > 0 {
 		writeRedactedf(w, "  Contract Drift Warnings: %s\n", strings.Join(warnings, "; "))
 	}
@@ -886,6 +1599,37 @@ func printProjectKnowledgeQuality(w io.Writer, kq *types.KnowledgeQualityReport,
 	}
 	if hotspots := redactSingleLineList(kq.DefectHotspotModules); len(hotspots) > 0 {
 		writeRedactedf(w, "  Defect Hotspot Modules: %s\n", strings.Join(hotspots, ", "))
+	}
+	if rbHotspots := redactSingleLineList(kq.RollbackHotspotModules); len(rbHotspots) > 0 {
+		writeRedactedf(w, "  Rollback Hotspot Modules: %s\n", strings.Join(rbHotspots, ", "))
+	}
+	if unimpl := redactSingleLineList(kq.UnimplementedBaselineRequirements); len(unimpl) > 0 {
+		writeRedactedf(w, "  Unimplemented Baseline Requirements (%d): %s\n", len(unimpl), strings.Join(unimpl, "; "))
+	}
+	if len(kq.RecurringRootCauses) > 0 {
+		limit := len(kq.RecurringRootCauses)
+		if compact && limit > 5 {
+			limit = 5
+		}
+		writeRedactedf(w, "  Recurring Root Causes (%d):\n", len(kq.RecurringRootCauses))
+		for _, rc := range kq.RecurringRootCauses[:limit] {
+			var meta []string
+			if cat := singleLineRedacted(rc.Category); cat != "" {
+				meta = append(meta, "category="+cat)
+			}
+			meta = append(meta, fmt.Sprintf("occurrences=%d", rc.Occurrences))
+			if mod := singleLineRedacted(rc.Module); mod != "" {
+				meta = append(meta, "module="+mod)
+			}
+			pathsPart := ""
+			if paths := redactSingleLineList(rc.AffectedPaths); len(paths) > 0 {
+				pathsPart = " (paths=" + strings.Join(paths, ", ") + ")"
+			}
+			writeRedactedf(w, "    - %s [%s]%s\n",
+				fallbackDash(singleLineRedacted(rc.RootCause)),
+				strings.Join(meta, "|"),
+				pathsPart)
+		}
 	}
 	if len(kq.HistoricalTradeoffs) > 0 {
 		limit := len(kq.HistoricalTradeoffs)
@@ -916,11 +1660,20 @@ func printProjectKnowledgeQuality(w io.Writer, kq *types.KnowledgeQualityReport,
 				fallbackDash(singleLineRedacted(ht.DecisionID)),
 				fallbackDash(singleLineRedacted(ht.Outcome)),
 				flagPart)
+			if rat := singleLineRedacted(ht.Rationale); rat != "" {
+				writeRedactedf(w, "        rationale: %s\n", rat)
+			}
 			if acc := redactSingleLineList(ht.AcceptedRecommendations); len(acc) > 0 {
 				writeRedactedf(w, "        accepted: %s\n", strings.Join(acc, "; "))
 			}
+			if accReasons := sortedRedactedStringMapEntries(ht.AcceptanceReasons); len(accReasons) > 0 {
+				writeRedactedf(w, "        acceptance_reasons: %s\n", strings.Join(accReasons, "; "))
+			}
 			if rej := redactSingleLineList(ht.RejectedAlternatives); len(rej) > 0 {
 				writeRedactedf(w, "        rejected: %s\n", strings.Join(rej, "; "))
+			}
+			if rejReasons := sortedRedactedStringMapEntries(ht.RejectionReasons); len(rejReasons) > 0 {
+				writeRedactedf(w, "        rejection_reasons: %s\n", strings.Join(rejReasons, "; "))
 			}
 			if paths := redactSingleLineList(ht.SafePaths); !compact && len(paths) > 0 {
 				writeRedactedf(w, "        paths: %s\n", strings.Join(paths, ", "))
@@ -929,21 +1682,55 @@ func printProjectKnowledgeQuality(w io.Writer, kq *types.KnowledgeQualityReport,
 	}
 }
 
+func isAcceptedDecisionSuppression(s types.SuppressedRecommendation) bool {
+	if strings.EqualFold(strings.TrimSpace(s.Reason), "suppressed_by_accepted_decision") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(s.Reason), "suppressed_by_verified_unchanged_rejection") {
+		return false
+	}
+	return strings.TrimSpace(s.AcceptanceReason) != "" && strings.TrimSpace(s.RejectionReason) == "" && strings.TrimSpace(s.RejectedAlternative) == ""
+}
+
 func printProjectSuppressedRecommendations(w io.Writer, suppressed []types.SuppressedRecommendation) {
 	if len(suppressed) == 0 {
 		return
 	}
-	writeRedactedf(w, "\nSuppressed Unchanged Rejections (%d):\n", len(suppressed))
+	var rejectedSup, acceptedSup []types.SuppressedRecommendation
 	for _, s := range suppressed {
-		extra := ""
-		if rr := singleLineRedacted(s.RejectionReason); rr != "" {
-			extra = " | rejection_reason: " + rr
+		if isAcceptedDecisionSuppression(s) {
+			acceptedSup = append(acceptedSup, s)
+		} else {
+			rejectedSup = append(rejectedSup, s)
 		}
-		writeRedactedf(w, "  - %s (suppressed by %s: %s%s)\n",
-			fallbackDash(singleLineRedacted(s.Title)),
-			fallbackDash(singleLineRedacted(s.SuppressedByDecisionID)),
-			fallbackDash(singleLineRedacted(s.Reason)),
-			extra)
+	}
+	if len(rejectedSup) > 0 {
+		writeRedactedf(w, "\nSuppressed by Unchanged Rejection (%d):\n", len(rejectedSup))
+		for _, s := range rejectedSup {
+			extra := ""
+			if rr := singleLineRedacted(s.RejectionReason); rr != "" {
+				extra = " | rejection_reason: " + rr
+			}
+			writeRedactedf(w, "  - %s (suppressed by %s: %s%s)\n",
+				fallbackDash(singleLineRedacted(s.Title)),
+				fallbackDash(singleLineRedacted(s.SuppressedByDecisionID)),
+				fallbackDash(singleLineRedacted(s.Reason)),
+				extra)
+		}
+	}
+	if len(acceptedSup) > 0 {
+		writeRedactedf(w, "\nSuppressed by Accepted Decision (%d):\n", len(acceptedSup))
+		for _, s := range acceptedSup {
+			extra := ""
+			if ar := singleLineRedacted(s.AcceptanceReason); ar != "" {
+				extra = " | acceptance_reason: " + ar
+			}
+			writeRedactedf(w, "  - %s (suppressed by %s: %s%s)\n",
+				fallbackDash(singleLineRedacted(s.Title)),
+				fallbackDash(singleLineRedacted(s.SuppressedByDecisionID)),
+				fallbackDash(singleLineRedacted(s.Reason)),
+				extra)
+		}
 	}
 }
 
@@ -973,29 +1760,195 @@ func printProjectReasoningTrace(w io.Writer, trace []types.ReasoningLayerRecord)
 	}
 }
 
-func printProjectDeveloperSummary(w io.Writer, ds *types.EngineeringSummary) {
-	if ds == nil {
-		return
+type summaryBucketItem struct {
+	ID            string
+	Title         string
+	EpistemicTier types.EpistemicTier
+	Why           string
+}
+
+func collectDeveloperSummaryBuckets(resp *transport.ProjectResponse) (counts types.DiscoveryRankingSummary, grouped map[types.RecommendationBucket][]summaryBucketItem, hasBuckets bool) {
+	grouped = make(map[types.RecommendationBucket][]summaryBucketItem, 4)
+	if resp == nil {
+		return counts, grouped, false
 	}
-	writeRedactedf(w, "\nDeveloper Summary:\n")
-	writeRedactedf(w, "  Understood: %s\n", fallbackDash(singleLineRedacted(ds.Understood)))
-	writeRedactedf(w, "  Models: %s | Verified: %d | Inferred: %d\n",
-		fallbackDash(singleLineRedacted(strings.Join(ds.ContributingModels, ", "))),
-		ds.VerifiedCount, ds.InferredCount)
-	if len(ds.Recommendations) > 0 {
-		writeRedactedf(w, "  Top Recommendations (%d):\n", len(ds.Recommendations))
-		for _, rec := range ds.Recommendations {
-			writeRedactedf(w, "    - [%s] %s — %s\n",
-				fallbackDash(singleLineRedacted(string(rec.ActionTier))),
-				singleLineRedacted(rec.Title),
-				singleLineRedacted(rec.Why))
+
+	addItem := func(b types.RecommendationBucket, it summaryBucketItem) {
+		grouped[b] = append(grouped[b], it)
+		hasBuckets = true
+	}
+
+	if resp.DiscoverySummary != nil {
+		counts = *resp.DiscoverySummary
+		hasBuckets = true
+	} else if resp.Improvement != nil && resp.Improvement.RankingSummary != nil {
+		counts = *resp.Improvement.RankingSummary
+		hasBuckets = true
+	}
+
+	switch {
+	case len(resp.Opportunities) > 0 || len(resp.EvolutionRisks) > 0:
+		for _, opp := range append(append([]types.DiscoveryOpportunity(nil), resp.Opportunities...), resp.EvolutionRisks...) {
+			b := resolveOpportunityBucket(opp)
+			why := singleLineRedacted(opp.WhyWorthHandling)
+			if why == "" {
+				why = singleLineRedacted(opp.WhyItMatters)
+			}
+			if why == "" {
+				why = singleLineRedacted(opp.Problem)
+			}
+			addItem(b, summaryBucketItem{
+				ID:            opp.ID,
+				Title:         opp.Title,
+				EpistemicTier: opp.EpistemicTier,
+				Why:           why,
+			})
+		}
+		if resp.DiscoverySummary == nil {
+			counts.MandatoryCorrections = len(grouped[types.BucketMandatoryCorrection])
+			counts.ValuableImprovements = len(grouped[types.BucketValuableImprovement])
+			counts.ProductOpportunities = len(grouped[types.BucketProductOpportunity])
+			counts.SpeculativeIdeas = len(grouped[types.BucketSpeculativeIdea])
+			counts.OptionalImprovements = counts.ValuableImprovements + counts.ProductOpportunities
+		}
+
+	case resp.Improvement != nil && len(resp.Improvement.Items) > 0:
+		for _, it := range resp.Improvement.Items {
+			b := resolveImprovementBucket(it)
+			why := singleLineRedacted(it.WhyWorthHandling)
+			if why == "" {
+				why = singleLineRedacted(it.Summary)
+			}
+			addItem(b, summaryBucketItem{
+				ID:            it.ID,
+				Title:         it.Title,
+				EpistemicTier: it.EpistemicTier,
+				Why:           why,
+			})
+		}
+		if resp.Improvement.RankingSummary == nil {
+			counts.MandatoryCorrections = len(grouped[types.BucketMandatoryCorrection])
+			counts.ValuableImprovements = len(grouped[types.BucketValuableImprovement])
+			counts.ProductOpportunities = len(grouped[types.BucketProductOpportunity])
+			counts.SpeculativeIdeas = len(grouped[types.BucketSpeculativeIdea])
+			counts.OptionalImprovements = counts.ValuableImprovements + counts.ProductOpportunities
+		}
+
+	case resp.DeveloperSummary != nil && len(resp.DeveloperSummary.Recommendations) > 0:
+		for _, rec := range resp.DeveloperSummary.Recommendations {
+			b := resolveActionableRecBucket(rec)
+			addItem(b, summaryBucketItem{
+				ID:    rec.ID,
+				Title: rec.Title,
+				Why:   singleLineRedacted(rec.Why),
+			})
+		}
+		if resp.DiscoverySummary == nil && (resp.Improvement == nil || resp.Improvement.RankingSummary == nil) {
+			counts.MandatoryCorrections = len(grouped[types.BucketMandatoryCorrection])
+			counts.ValuableImprovements = len(grouped[types.BucketValuableImprovement])
+			counts.ProductOpportunities = len(grouped[types.BucketProductOpportunity])
+			counts.SpeculativeIdeas = len(grouped[types.BucketSpeculativeIdea])
+			counts.OptionalImprovements = counts.ValuableImprovements + counts.ProductOpportunities
 		}
 	}
-	if len(ds.Uncertainties) > 0 {
-		writeRedactedf(w, "  Uncertainties: %s\n", singleLineRedacted(strings.Join(ds.Uncertainties, "; ")))
+
+	return counts, grouped, hasBuckets
+}
+
+func printProjectDeveloperSummary(w io.Writer, resp *transport.ProjectResponse, compact bool) {
+	if resp == nil || resp.DeveloperSummary == nil {
+		return
 	}
-	if len(ds.NextExecutableTasks) > 0 {
-		writeRedactedf(w, "  Next Tasks: %s\n", singleLineRedacted(strings.Join(ds.NextExecutableTasks, " | ")))
+	ds := resp.DeveloperSummary
+	writeRedacted(w, "\nDeveloper Summary:\n")
+	writeRedactedf(w, "  Understood: %s\n", fallbackDash(singleLineRedacted(ds.Understood)))
+	writeRedactedf(w, "  Models: %s\n", fallbackDash(singleLineRedacted(strings.Join(ds.ContributingModels, ", "))))
+	writeRedactedf(w, "  Facts vs Inferences: Verified (CONFIRMED): %d | Strongly Supported: %d | Inferred: %d | Speculative: %d\n",
+		ds.VerifiedCount, ds.StronglySupportedCount, ds.InferredCount, ds.SpeculativeCount)
+
+	// 4-Bucket Prioritized Conclusions.
+	counts, grouped, hasBuckets := collectDeveloperSummaryBuckets(resp)
+	if hasBuckets {
+		prunedPart := ""
+		if counts.PrunedLowValueCount > 0 {
+			prunedPart = fmt.Sprintf(" | Pruned Low-Value=%d", counts.PrunedLowValueCount)
+		}
+		writeRedactedf(w, "  Prioritized Conclusions: Mandatory Corrections=%d | Valuable Improvements=%d | Product Opportunities=%d | Speculative Ideas=%d%s\n",
+			counts.MandatoryCorrections, counts.ValuableImprovements, counts.ProductOpportunities, counts.SpeculativeIdeas, prunedPart)
+		perBucketCap := 5
+		if compact {
+			perBucketCap = 3
+		}
+		for _, bucket := range types.AllRecommendationBuckets() {
+			bItems := grouped[bucket]
+			if len(bItems) == 0 {
+				continue
+			}
+			writeRedactedf(w, "    %s (%d):\n", bucketDisplayLabel(bucket), len(bItems))
+			limit := min(len(bItems), perBucketCap)
+			for _, it := range bItems[:limit] {
+				idPart := ""
+				if id := singleLineRedacted(it.ID); id != "" {
+					idPart = "[" + id + "] "
+				}
+				tierPart := ""
+				if t := singleLineRedacted(string(it.EpistemicTier)); t != "" {
+					tierPart = " (" + t + ")"
+				}
+				whyPart := ""
+				if why := truncateConciseLine(it.Why, 140); why != "" {
+					whyPart = " — " + why
+				}
+				writeRedactedf(w, "      - %s%s%s%s\n", idPart, fallbackDash(singleLineRedacted(it.Title)), tierPart, whyPart)
+			}
+			if len(bItems) > limit {
+				writeRedactedf(w, "      (+%d more)\n", len(bItems)-limit)
+			}
+		}
+	}
+
+	// Model Disagreements, Primary Adjudications & Deep Mode Stages.
+	if resp.Improvement != nil && (resp.Improvement.DeepModeExecuted || len(resp.Improvement.DeepModeStages) > 0) {
+		printDeepModeStages(w, "  ", resp.Improvement.DeepModeExecuted, resp.Improvement.DeepModeStages)
+	}
+	if highlights := redactSingleLineList(ds.DisagreementHighlights); len(highlights) > 0 {
+		writeRedactedf(w, "  Disagreement Highlights (%d):\n", len(highlights))
+		for _, h := range highlights {
+			writeRedactedf(w, "    - %s\n", h)
+		}
+	}
+	var disagreements []types.ModelDisagreement
+	var adjudications []types.ProposalAdjudication
+	if resp.Improvement != nil {
+		disagreements = resp.Improvement.ModelDisagreements
+		adjudications = resp.Improvement.PrimaryAdjudications
+	}
+	if resp.ModelReasoning != nil {
+		if len(disagreements) == 0 {
+			disagreements = resp.ModelReasoning.Disagreements
+		}
+		if len(adjudications) == 0 {
+			adjudications = resp.ModelReasoning.Adjudications
+		}
+	}
+	printModelDisagreements(w, "  ", disagreements, compact)
+	if highlights := redactSingleLineList(ds.AdjudicationHighlights); len(highlights) > 0 {
+		writeRedactedf(w, "  Adjudication Highlights (%d):\n", len(highlights))
+		for _, h := range highlights {
+			writeRedactedf(w, "    - %s\n", h)
+		}
+	}
+	printPrimaryAdjudications(w, "  ", adjudications, compact)
+
+	// Uncertainties & Concrete Actionable Next Steps.
+	if uncs := redactSingleLineList(ds.Uncertainties); len(uncs) > 0 {
+		writeRedactedf(w, "  Uncertainties: %s\n", strings.Join(uncs, "; "))
+	}
+	if tasks := redactSingleLineList(ds.NextExecutableTasks); len(tasks) > 0 {
+		writeRedactedf(w, "  Next Tasks: %s\n", strings.Join(tasks, " | "))
+	}
+	if resp.Improvement != nil && len(resp.Improvement.SuggestedTasks) > 0 {
+		printSuggestedTasks(w, "  ", resp.Improvement.SuggestedTasks, compact)
 	}
 }
 
@@ -1016,9 +1969,8 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 	}
 	compact := strings.EqualFold(strings.TrimSpace(detail), "compact")
 
-	writeRedactedf(w, "Project Action: %s | Workspace Hash: %s\n",
-		fallbackDash(singleLineRedacted(resp.Action)),
-		fallbackDash(singleLineRedacted(resp.WorkspaceHash)))
+	// 1. Brief 1-line header.
+	writeRedactedf(w, "Project Action: %s\n", fallbackDash(singleLineRedacted(resp.Action)))
 
 	if resp.Action == transport.ProjectActionInvalidate {
 		writeRedactedf(w, "Invalidated Scope: %s | Cost Ledger Preserved: %t\n",
@@ -1026,21 +1978,15 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 			resp.CostLedgerPreserved)
 	}
 
-	printProjectGraphSummary(w, resp.GraphSummary, compact)
-	if wp := resp.WorkflowPlan; wp != nil {
-		writeRedactedf(w, "Workflow Plan: task_type=%s | depth=%s | reasoning=%s | discovery=%s | impact=%t (max_depth=%d)\n",
-			fallbackDash(singleLineRedacted(string(wp.TaskType))),
-			fallbackDash(singleLineRedacted(string(wp.Depth))),
-			fallbackDash(singleLineRedacted(wp.ReasoningDepth)),
-			fallbackDash(singleLineRedacted(wp.DiscoveryMode)),
-			wp.EnableImpactAnalysis,
-			wp.ImpactMaxDepth)
-	}
+	// 2. Top-Down Developer Summary right at the top.
+	hasDevSummary := resp.DeveloperSummary != nil
+	printProjectDeveloperSummary(w, resp, compact)
 
+	// 3. Detailed Action Output.
 	switch resp.Action {
 	case transport.ProjectActionQuery:
 		if qr := resp.QueryResult; qr != nil {
-			writeRedactedf(w, "Query: kind=%s | epistemic=%s | closure_verified=%t | inventory_drifted=%t\n",
+			writeRedactedf(w, "\nQuery: kind=%s | epistemic=%s | closure_verified=%t | inventory_drifted=%t\n",
 				fallbackDash(singleLineRedacted(string(qr.Kind))),
 				fallbackDash(singleLineRedacted(string(qr.EpistemicTier))),
 				qr.ClosureVerified,
@@ -1103,7 +2049,7 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 
 	case transport.ProjectActionUnderstand:
 		if u := resp.Understanding; u != nil {
-			writeRedactedf(w, "Understanding: closure_verified=%t | inventory_drifted=%t\n",
+			writeRedactedf(w, "\nUnderstanding: closure_verified=%t | inventory_drifted=%t\n",
 				u.ClosureVerified, u.InventoryDrifted)
 			if s := singleLineRedacted(u.PurposeSummary); s != "" {
 				writeRedactedf(w, "Purpose: %s\n", s)
@@ -1132,15 +2078,15 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 
 	case transport.ProjectActionDiscover:
 		if ds := resp.DiscoverySummary; ds != nil {
-			writeRedactedf(w, "Ranking Summary: mandatory=%d | optional=%d | speculative=%d | pruned_low_value=%d\n",
-				ds.MandatoryCorrections, ds.OptionalImprovements, ds.SpeculativeIdeas, ds.PrunedLowValueCount)
+			writeRedactedf(w, "\nRanking Summary: mandatory=%d | valuable=%d | product=%d | optional=%d | speculative=%d | pruned_low_value=%d\n",
+				ds.MandatoryCorrections, ds.ValuableImprovements, ds.ProductOpportunities, ds.OptionalImprovements, ds.SpeculativeIdeas, ds.PrunedLowValueCount)
 		}
 		printProjectOpportunities(w, "Opportunities", resp.Opportunities, compact, false)
 		printProjectOpportunities(w, "Evolution Risks", resp.EvolutionRisks, compact, true)
 
 	case transport.ProjectActionImpact:
 		if imp := resp.Impact; imp != nil {
-			writeRedactedf(w, "Impact: closure_verified=%t | inventory_drifted=%t\n",
+			writeRedactedf(w, "\nImpact: closure_verified=%t | inventory_drifted=%t\n",
 				imp.ClosureVerified, imp.InventoryDrifted)
 			if len(imp.TargetPaths) > 0 {
 				writeRedactedf(w, "Target Paths: %s\n", singleLineRedacted(strings.Join(imp.TargetPaths, ", ")))
@@ -1174,6 +2120,9 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 				if !compact && len(d.AffectedItems) > 0 {
 					writeRedactedf(w, "      affected: %s\n", singleLineRedacted(strings.Join(d.AffectedItems, ", ")))
 				}
+				if !compact && len(d.EvidenceRefs) > 0 {
+					writeRedactedf(w, "      evidence: %s\n", singleLineRedacted(strings.Join(d.EvidenceRefs, ", ")))
+				}
 			}
 			if len(imp.RequirementConflicts) > 0 {
 				writeRedactedf(w, "\nRequirement Conflicts (%d):\n", len(imp.RequirementConflicts))
@@ -1201,9 +2150,10 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 		}
 
 	case transport.ProjectActionImprove:
-		printProjectImprovement(w, resp.Improvement, compact)
+		printProjectImprovement(w, resp.Improvement, compact, !hasDevSummary)
 	}
 
+	// 4. Knowledge Quality & Separated Suppressions.
 	kq := resp.KnowledgeQuality
 	if kq == nil && resp.Action == transport.ProjectActionImprove && resp.Improvement != nil {
 		kqCopy := resp.Improvement.KnowledgeQuality
@@ -1217,6 +2167,7 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 	}
 	printProjectSuppressedRecommendations(w, suppressed)
 
+	// 5. Concise Plumbing & Telemetry Footer (Model Reasoning, Reasoning Trace, Workflow Plan, Graph, Workspace Hash, Cost Ledger).
 	if mr := resp.ModelReasoning; mr != nil {
 		writeRedactedf(w, "\nModel Reasoning: mode=%s | trigger=%s | depth=%s | static=%d | model_inferred=%d | calls=%d\n",
 			fallbackDash(singleLineRedacted(mr.Mode)),
@@ -1245,6 +2196,10 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 					singleLineRedacted(r.Rationale))
 			}
 		}
+		if !hasDevSummary && resp.Improvement == nil {
+			printModelDisagreements(w, "  ", mr.Disagreements, compact)
+			printPrimaryAdjudications(w, "  ", mr.Adjudications, compact)
+		}
 	}
 	trace := resp.ReasoningTrace
 	if len(trace) == 0 && resp.ModelReasoning != nil {
@@ -1253,13 +2208,32 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 	if len(trace) > 0 {
 		printProjectReasoningTrace(w, trace)
 	}
-	printProjectDeveloperSummary(w, resp.DeveloperSummary)
 
-	if resp.EstimatedCostUSD != nil {
-		writeRedactedf(w, "\nEstimated cost: $%.4f\n", *resp.EstimatedCostUSD)
+	if resp.WorkflowPlan != nil || resp.GraphSummary != nil || strings.TrimSpace(resp.WorkspaceHash) != "" || resp.CostLedger != nil || resp.EstimatedCostUSD != nil {
+		writeRedacted(w, "\n")
 	}
-	if resp.CostLedger != nil && resp.CostLedger.BoundViolated {
-		writeRedactedf(w, "Cost budget violated: %s\n", singleLineRedacted(resp.CostLedger.BoundViolationReason))
+	if wp := resp.WorkflowPlan; wp != nil {
+		writeRedactedf(w, "Workflow Plan: task_type=%s | depth=%s | reasoning=%s | discovery=%s | impact=%t (max_depth=%d)\n",
+			fallbackDash(singleLineRedacted(string(wp.TaskType))),
+			fallbackDash(singleLineRedacted(string(wp.Depth))),
+			fallbackDash(singleLineRedacted(wp.ReasoningDepth)),
+			fallbackDash(singleLineRedacted(wp.DiscoveryMode)),
+			wp.EnableImpactAnalysis,
+			wp.ImpactMaxDepth)
+	}
+	printProjectGraphSummary(w, resp.GraphSummary, compact)
+	if strings.TrimSpace(resp.WorkspaceHash) != "" {
+		writeRedactedf(w, "Workspace Hash: %s\n", fallbackDash(singleLineRedacted(resp.WorkspaceHash)))
+	}
+	if resp.CostLedger != nil {
+		writeRedactedf(w, "Cost Ledger: spent=$%.4f | budget=$%.4f | reserved=$%.4f | entries=%d\n",
+			resp.CostLedger.SpentUSD, resp.CostLedger.BudgetUSD, resp.CostLedger.ReservedUSD, len(resp.CostLedger.Entries))
+		if resp.CostLedger.BoundViolated {
+			writeRedactedf(w, "Cost budget violated: %s\n", singleLineRedacted(resp.CostLedger.BoundViolationReason))
+		}
+	}
+	if resp.EstimatedCostUSD != nil {
+		writeRedactedf(w, "Estimated cost: $%.4f\n", *resp.EstimatedCostUSD)
 	}
 	for _, warn := range resp.Warnings {
 		writeRedactedf(w, "Warning: %s\n", warn)

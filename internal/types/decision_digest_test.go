@@ -141,9 +141,10 @@ func TestComputeDecisionRecordDigestDeterminismAndLegacyCompatibility(t *testing
 		t.Fatalf("legacy canonical JSON drifted:\n got: %s\nwant: %s", canonRaw, wantLegacyJSON)
 	}
 
-	// Non-nil empty Wave 2A collections must also collapse cleanly to preserve exact legacy JSON.
+	// Non-nil empty Wave 2A / Phase 8 collections must also collapse cleanly to preserve exact legacy JSON.
 	legacyWithEmptyWave2A := legacy
 	legacyWithEmptyWave2A.AcceptedRecommendations = []string{}
+	legacyWithEmptyWave2A.AcceptedRecommendationReasons = map[string]string{}
 	legacyWithEmptyWave2A.RejectedAlternativeReasons = map[string]string{}
 	legacyWithEmptyWave2A.RequirementBaseline = []DecisionContractSignature{}
 	canonEmptyRaw, err := json.Marshal(CanonicalizeDecisionRecord(legacyWithEmptyWave2A))
@@ -151,7 +152,104 @@ func TestComputeDecisionRecordDigestDeterminismAndLegacyCompatibility(t *testing
 		t.Fatalf("marshal legacyWithEmptyWave2A: %v", err)
 	}
 	if string(canonEmptyRaw) != wantLegacyJSON {
-		t.Fatalf("legacy canonical JSON drifted with empty Wave 2A slices/maps:\n got: %s\nwant: %s", canonEmptyRaw, wantLegacyJSON)
+		t.Fatalf("legacy canonical JSON drifted with empty Wave 2A / Phase 8 slices/maps:\n got: %s\nwant: %s", canonEmptyRaw, wantLegacyJSON)
+	}
+	digLegacy, err := ComputeDecisionRecordDigest(legacy)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(legacy): %v", err)
+	}
+	digLegacyEmpty, err := ComputeDecisionRecordDigest(legacyWithEmptyWave2A)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(legacyWithEmptyWave2A): %v", err)
+	}
+	if digLegacy != digLegacyEmpty {
+		t.Fatalf("legacy digest drifted when AcceptedRecommendationReasons is empty map: %s vs %s", digLegacy, digLegacyEmpty)
+	}
+}
+
+func TestPhase8AcceptedRecommendationReasonsDigestAndTamperDetection(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	// Colliding or empty keys/values fail ComputeDecisionRecordDigest deterministically.
+	badCollide := DecisionRecord{
+		ID:      "dec_p8_bad",
+		AuditID: "aud_p8",
+		Outcome: DecisionAccept,
+		Rationale: "Test colliding accepted recommendation reasons",
+		AcceptedRecommendationReasons: map[string]string{
+			" rec_1": "reason a",
+			"rec_1 ": "reason b",
+		},
+		CreatedAt: now,
+	}
+	if _, err := ComputeDecisionRecordDigest(badCollide); err == nil {
+		t.Fatalf("expected ComputeDecisionRecordDigest to fail on colliding AcceptedRecommendationReasons")
+	}
+	c1, err1 := json.Marshal(CanonicalizeDecisionRecord(badCollide))
+	c2, err2 := json.Marshal(CanonicalizeDecisionRecord(badCollide))
+	if err1 != nil || err2 != nil || !bytes.Equal(c1, c2) {
+		t.Fatalf("CanonicalizeDecisionRecord must remain deterministic on colliding AcceptedRecommendationReasons")
+	}
+
+	badEmpty := badCollide
+	badEmpty.AcceptedRecommendationReasons = map[string]string{"rec_1": "   "}
+	if _, err := ComputeDecisionRecordDigest(badEmpty); err == nil {
+		t.Fatalf("expected ComputeDecisionRecordDigest to fail on empty value in AcceptedRecommendationReasons")
+	}
+
+	// Equivalent whitespace/order variations produce identical digests.
+	recA := DecisionRecord{
+		ID:                      "dec_p8_ok",
+		AuditID:                 "aud_p8",
+		Outcome:                 DecisionAccept,
+		Rationale:               "Accept structured recommendations",
+		AcceptedRecommendations: []string{"rec_2", "rec_1"},
+		AcceptedRecommendationReasons: map[string]string{
+			" rec_1 ": " eliminates race condition ",
+			"rec_2":   " improves startup latency",
+		},
+		CreatedAt: now,
+	}
+	recB := DecisionRecord{
+		ID:                      "dec_p8_ok",
+		AuditID:                 "aud_p8",
+		Outcome:                 DecisionAccept,
+		Rationale:               "Accept structured recommendations",
+		AcceptedRecommendations: []string{"rec_1", "rec_2"},
+		AcceptedRecommendationReasons: map[string]string{
+			"rec_2": "improves startup latency",
+			"rec_1": "eliminates race condition",
+		},
+		CreatedAt: now,
+	}
+	digA, err := ComputeDecisionRecordDigest(recA)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(recA): %v", err)
+	}
+	digB, err := ComputeDecisionRecordDigest(recB)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(recB): %v", err)
+	}
+	if digA != digB {
+		t.Fatalf("expected identical digests for equivalent AcceptedRecommendationReasons: %s vs %s", digA, digB)
+	}
+
+	recB.RecordDigest = digA
+	if err := VerifyDecisionRecordDigest(recB); err != nil {
+		t.Fatalf("VerifyDecisionRecordDigest(recB) failed: %v", err)
+	}
+
+	// Tampering any AcceptedRecommendationReasons entry must fail verification.
+	tampered := CloneDecisionRecord(recB)
+	tampered.AcceptedRecommendationReasons["rec_1"] = "tampered reason"
+	if err := VerifyDecisionRecordDigest(tampered); err == nil {
+		t.Fatalf("expected VerifyDecisionRecordDigest to detect tampered AcceptedRecommendationReasons")
+	}
+	// Adding a new entry must also fail verification.
+	tamperedExtra := CloneDecisionRecord(recB)
+	tamperedExtra.AcceptedRecommendationReasons["rec_3"] = "injected"
+	if err := VerifyDecisionRecordDigest(tamperedExtra); err == nil {
+		t.Fatalf("expected VerifyDecisionRecordDigest to detect injected AcceptedRecommendationReasons entry")
 	}
 }
 

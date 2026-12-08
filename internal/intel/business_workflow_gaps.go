@@ -14,19 +14,37 @@ func (st *wfWorkspaceState) resolveCalleeKey(caller *wfFuncFact, raw string) (st
 	if dot := strings.LastIndexByte(raw, '.'); dot >= 0 {
 		leaf = raw[dot+1:]
 	}
-	// Try exact module match first, then unique name match.
-	cands := st.funcsByModuleName[caller.Module+"::"+leaf]
-	if len(cands) == 0 {
-		cands = st.funcsByName[leaf]
+	filterLang := func(list []*wfFuncFact) []*wfFuncFact {
+		var filtered []*wfFuncFact
+		for _, c := range list {
+			if c.Key == caller.Key {
+				continue
+			}
+			if caller.Lang != "" && c.Lang != "" && c.Lang != caller.Lang {
+				continue
+			}
+			filtered = append(filtered, c)
+		}
+		return filtered
 	}
-	if len(cands) == 1 && cands[0].Key != caller.Key {
+
+	// Try exact module match first (filtered strictly by caller.Lang), then unique name match.
+	cands := filterLang(st.funcsByModuleName[caller.Module+"::"+leaf])
+	if len(cands) == 0 {
+		cands = filterLang(st.funcsByName[leaf])
+	}
+	if len(cands) == 1 {
 		return cands[0].Key, true
 	}
 	if len(cands) > 1 {
+		var samePath []*wfFuncFact
 		for _, c := range cands {
-			if c.Path == caller.Path && c.Key != caller.Key {
-				return c.Key, true
+			if c.Path == caller.Path {
+				samePath = append(samePath, c)
 			}
+		}
+		if len(samePath) == 1 {
+			return samePath[0].Key, true
 		}
 	}
 	return "", false
@@ -34,17 +52,7 @@ func (st *wfWorkspaceState) resolveCalleeKey(caller *wfFuncFact, raw string) (st
 
 func (st *wfWorkspaceState) resolveLocalCallees() {
 	for _, ff := range st.funcsByKey {
-		if len(ff.LocalCallees) > 0 {
-			resolved := make([]string, 0, len(ff.LocalCallees))
-			for _, raw := range ff.LocalCallees {
-				if key, ok := st.resolveCalleeKey(ff, raw); ok {
-					resolved = append(resolved, key)
-				} else {
-					ff.HasUnresolvedCall = true
-				}
-			}
-			ff.LocalCallees = resolved
-		}
+		unresolvedSeen := map[string]bool{}
 		if len(ff.LocalCalleeSites) > 0 {
 			resolvedSites := make([]wfCalleeSite, 0, len(ff.LocalCalleeSites))
 			for _, cs := range ff.LocalCalleeSites {
@@ -53,9 +61,33 @@ func (st *wfWorkspaceState) resolveLocalCallees() {
 					resolvedSites = append(resolvedSites, cs)
 				} else {
 					ff.HasUnresolvedCall = true
+					siteTag := fmt.Sprintf("%s@%d:%d", cs.RawName, cs.Line, cs.Order)
+					if !unresolvedSeen[siteTag] {
+						unresolvedSeen[siteTag] = true
+						st.unresolvedCallSiteCount++
+					}
 				}
 			}
 			ff.LocalCalleeSites = resolvedSites
+		}
+		if len(ff.LocalCallees) > 0 {
+			resolved := make([]string, 0, len(ff.LocalCallees))
+			seenSiteRaw := map[string]bool{}
+			for _, cs := range ff.LocalCalleeSites {
+				seenSiteRaw[cs.RawName] = true
+			}
+			for _, raw := range ff.LocalCallees {
+				if key, ok := st.resolveCalleeKey(ff, raw); ok {
+					resolved = append(resolved, key)
+				} else {
+					ff.HasUnresolvedCall = true
+					if !seenSiteRaw[raw] && !unresolvedSeen["raw:"+raw] {
+						unresolvedSeen["raw:"+raw] = true
+						st.unresolvedCallSiteCount++
+					}
+				}
+			}
+			ff.LocalCallees = resolved
 		}
 	}
 }
@@ -74,7 +106,7 @@ func (st *wfWorkspaceState) closureFacts(root *wfFuncFact) (visited []*wfFuncFac
 		cur := q[0]
 		q = q[1:]
 		visited = append(visited, cur.ff)
-		if cur.ff.HasUnresolvedCall || cur.ff.HasInterfaceCall {
+		if cur.ff.HasUnresolvedCall || cur.ff.HasInterfaceCall || cur.ff.HasDynamicCall {
 			hasUnresolved = true
 		}
 		if cur.hop >= maxWorkflowTraversalHops {
@@ -98,46 +130,128 @@ func (st *wfWorkspaceState) closureFacts(root *wfFuncFact) (visited []*wfFuncFac
 	return visited, hasUnresolved
 }
 
+func closureHasAsyncOrDynamic(closure []*wfFuncFact) (hasAsync, hasDynamic, hasInterface, hasExternal bool) {
+	for _, cf := range closure {
+		if cf == nil {
+			continue
+		}
+		if cf.HasAsyncBoundary {
+			hasAsync = true
+		}
+		if cf.HasDynamicCall || cf.HasDynamicStateMutation {
+			hasDynamic = true
+		}
+		if cf.HasInterfaceCall {
+			hasInterface = true
+		}
+		if cf.HasExternalServiceCall || len(cf.OutboundHTTPCalls) > 0 {
+			hasExternal = true
+		}
+	}
+	return hasAsync, hasDynamic, hasInterface, hasExternal
+}
+
+func transitionEpistemicTier(st *wfWorkspaceState, tr wfTransitionFact, fn *wfFuncFact, forceBelowConfirmed bool) types.EpistemicTier {
+	if !tr.FromGoAST || st.staleFiles[tr.Path] {
+		return types.EpistemicInferred
+	}
+	if forceBelowConfirmed || tr.EntityHeuristic || tr.IsDynamicTo || fn == nil ||
+		fn.HasAmbiguousControlFlow || fn.HasUnresolvedCall || fn.HasInterfaceCall || fn.HasDynamicCall {
+		return types.EpistemicStronglySupported
+	}
+	return types.EpistemicConfirmed
+}
+
 // -----------------------------------------------------------------------------
 // Synthesis: Entities, Transitions, Multi-Hop Workflows
 // -----------------------------------------------------------------------------
 
 func (st *wfWorkspaceState) buildBusinessEntities(focusPaths []string) []types.BusinessEntitySummary {
 	var out []types.BusinessEntitySummary
+	funcTouchesEntity := func(ff *wfFuncFact, entName string) (direct bool, touchesOther bool) {
+		if ff == nil || entName == "" {
+			return false, false
+		}
+		if ff.Receiver == entName {
+			return true, false
+		}
+		for _, pt := range ff.ParamTypes {
+			if strings.EqualFold(strings.TrimPrefix(pt, "*"), entName) {
+				return true, false
+			}
+		}
+		for _, rt := range ff.ReturnTypes {
+			if strings.EqualFold(strings.TrimPrefix(rt, "*"), entName) {
+				return true, false
+			}
+		}
+		matchedOther := false
+		for _, sm := range ff.StatusMutations {
+			if strings.EqualFold(sm.Entity, entName) {
+				if !sm.EntityHeuristic {
+					return true, false
+				}
+				return false, false
+			} else if sm.Entity != "" {
+				matchedOther = true
+			}
+		}
+		if ff.Receiver != "" && !strings.EqualFold(ff.Receiver, entName) {
+			matchedOther = true
+		}
+		return false, matchedOther
+	}
+
 	for _, ent := range st.entities {
 		if !isFocusMatchingPath(ent.Path, focusPaths) {
 			continue
 		}
 		statesSet := map[string]bool{}
+		hasPartialOrHeuristic := false
+
 		for _, ef := range st.enums {
-			// Match enum type to entity status field or same module/entity prefix.
-			matched := false
+			directMatch := false
 			for _, ft := range ent.FieldTypes {
 				if strings.EqualFold(strings.TrimPrefix(ft, "*"), ef.Name) {
-					matched = true
+					directMatch = true
 					break
 				}
 			}
-			if !matched && ef.Module == ent.Module && strings.Contains(strings.ToLower(ef.Name), strings.ToLower(ent.Name)) {
-				matched = true
+			heuristicMatch := false
+			if !directMatch && ef.Module == ent.Module && strings.Contains(strings.ToLower(ef.Name), strings.ToLower(ent.Name)) {
+				heuristicMatch = true
 			}
-			if !matched && ef.Module == ent.Module && len(ent.StatusFields) > 0 && ef.Name == "Status" {
-				matched = true
+			if !directMatch && !heuristicMatch && ef.Module == ent.Module && len(ent.StatusFields) > 0 && ef.Name == "Status" {
+				heuristicMatch = true
 			}
-			if matched {
-				for _, s := range ef.States {
-					statesSet[s] = true
-				}
+			if !directMatch && !heuristicMatch {
+				continue
+			}
+			if !directMatch || !ef.FromGoAST || st.staleFiles[ef.Path] || (ent.PkgKey != "" && ef.PkgKey != "" && ent.PkgKey != ef.PkgKey) {
+				hasPartialOrHeuristic = true
+			}
+			for _, s := range ef.States {
+				statesSet[s] = true
 			}
 		}
+
 		for _, tr := range st.transitions {
-			if tr.Path == ent.Path || tr.Module == ent.Module || strings.EqualFold(tr.Entity, ent.Name) {
-				if tr.ToState != "" {
-					statesSet[tr.ToState] = true
-				}
-				if tr.FromState != "" {
-					statesSet[tr.FromState] = true
-				}
+			// Isolate entities strictly: ignore transitions positively bound to a different entity.
+			if tr.Entity != "" && !strings.EqualFold(tr.Entity, ent.Name) {
+				continue
+			}
+			directEnt := tr.Entity != "" && strings.EqualFold(tr.Entity, ent.Name) && !tr.EntityHeuristic && tr.FromGoAST && !st.staleFiles[tr.Path]
+			if tr.Entity == "" && tr.Path != ent.Path {
+				continue
+			}
+			if !directEnt || tr.IsDynamicTo {
+				hasPartialOrHeuristic = true
+			}
+			if tr.ToState != "" {
+				statesSet[tr.ToState] = true
+			}
+			if tr.FromState != "" {
+				statesSet[tr.FromState] = true
 			}
 		}
 		states := sortedKeysFromBoolMap(statesSet)
@@ -147,17 +261,33 @@ func (st *wfWorkspaceState) buildBusinessEntities(focusPaths []string) []types.B
 			if ff.Module != ent.Module && ff.Receiver != ent.Name {
 				continue
 			}
-			if ff.Receiver == ent.Name || len(ff.StatusMutations) > 0 || isBusinessWorkflowFuncName(ff.Name) {
+			directOp, touchesOther := funcTouchesEntity(ff, ent.Name)
+			if directOp {
+				if !ff.FromGoAST || st.staleFiles[ff.Path] {
+					hasPartialOrHeuristic = true
+				}
+				opsSet[ff.Name] = true
+				continue
+			}
+			if touchesOther {
+				continue
+			}
+			if len(ff.StatusMutations) > 0 || isBusinessWorkflowFuncName(ff.Name) {
+				hasPartialOrHeuristic = true
 				opsSet[ff.Name] = true
 			}
 		}
 		ops := sortedKeysFromBoolMap(opsSet)
 
-		tier := types.EpistemicStronglySupported
+		// F-013: Fix stale Go AST bug (stale -> INFERRED) and require every included state & op to be
+		// directly verified against this specific entity from fresh Go AST for CONFIRMED.
+		tier := types.EpistemicInferred
 		if ent.FromGoAST && !st.staleFiles[ent.Path] {
-			tier = types.EpistemicConfirmed
-		} else if !ent.FromGoAST {
-			tier = types.EpistemicInferred
+			if !hasPartialOrHeuristic {
+				tier = types.EpistemicConfirmed
+			} else {
+				tier = types.EpistemicStronglySupported
+			}
 		}
 
 		out = append(out, types.BusinessEntitySummary{
@@ -175,6 +305,7 @@ func (st *wfWorkspaceState) buildBusinessEntities(focusPaths []string) []types.B
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	if len(out) > maxWorkflowItems {
+		st.outputTruncated = true
 		out = out[:maxWorkflowItems]
 	}
 	return out
@@ -200,10 +331,19 @@ func (st *wfWorkspaceState) buildBusinessStateTransitions(focusPaths []string) [
 			continue
 		}
 		seen[key] = true
-		tier := types.EpistemicInferred
-		if tr.FromGoAST && !st.staleFiles[tr.Path] {
-			tier = types.EpistemicConfirmed
+		var fn *wfFuncFact
+		if tr.FuncKey != "" {
+			fn = st.funcsByKey[tr.FuncKey]
 		}
+		if fn == nil && tr.TriggerSymbol != "" {
+			for _, cand := range st.funcsByName[tr.TriggerSymbol] {
+				if cand.Path == tr.Path {
+					fn = cand
+					break
+				}
+			}
+		}
+		tier := transitionEpistemicTier(st, tr, fn, false)
 		out = append(out, types.BusinessStateTransition{
 			Entity:        redactText(tr.Entity),
 			FromState:     redactText(tr.FromState),
@@ -221,6 +361,7 @@ func (st *wfWorkspaceState) buildBusinessStateTransitions(focusPaths []string) [
 		return out[i].ToState < out[j].ToState
 	})
 	if len(out) > maxWorkflowItems*2 {
+		st.outputTruncated = true
 		out = out[:maxWorkflowItems*2]
 	}
 	return out
@@ -370,10 +511,20 @@ func isWorkflowNonASTEdge(e types.KnowledgeEdge) bool {
 		return false
 	}
 	ext := strings.TrimSpace(e.Metadata["extractor"])
-	if ext != "" && !IsAuthoritativeCodeExtractor(ext) {
+	if ext != "" && !IsAuthoritativeCodeExtractor(ext) && ext != "go_ast_inferred" {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(e.Metadata["authoritative"]), "false")
+	// Heuristic edges without an authoritative Go AST origin count as non-AST (`INFERRED`).
+	if ext == "" && strings.EqualFold(strings.TrimSpace(e.Metadata["authoritative"]), "false") {
+		return true
+	}
+	return false
+}
+
+type wfTestEdgeTarget struct {
+	path          string
+	authoritative bool
+	astExtractor  bool
 }
 
 func (st *wfWorkspaceState) buildBusinessWorkflows(
@@ -381,20 +532,26 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 	g *types.ProjectKnowledgeGraph,
 	focusPaths []string,
 ) []types.BusinessWorkflow {
-	// Index APIs -> entry functions and test coverage edges.
+	// Index APIs -> entry functions and test coverage edges with authority metadata.
 	apiByHandler := map[string]types.KnowledgeNode{}
 	for _, n := range g.Nodes {
 		if n.Kind == types.NodeAPI && isSafeGraphNode(sb, n) {
 			apiByHandler[n.ID] = n
 		}
 	}
-	testsByTarget := map[string][]string{}
+	testsByTarget := map[string][]wfTestEdgeTarget{}
 	for _, e := range g.Edges {
 		if e.Kind != types.EdgeTests || !isSafeGraphEdge(sb, e) {
 			continue
 		}
 		if tn, ok := g.Nodes[e.FromID]; ok && isSafeGraphNode(sb, tn) && tn.Path != "" && !sb.IsSensitivePath(tn.Path) {
-			testsByTarget[e.ToID] = append(testsByTarget[e.ToID], normalizeSlashPath(tn.Path))
+			ext := strings.TrimSpace(e.Metadata["extractor"])
+			astExt := ext == "" || IsAuthoritativeCodeExtractor(ext)
+			testsByTarget[e.ToID] = append(testsByTarget[e.ToID], wfTestEdgeTarget{
+				path:          normalizeSlashPath(tn.Path),
+				authoritative: IsAuthoritativeSemanticEdge(e),
+				astExtractor:  astExt,
+			})
 		}
 	}
 
@@ -420,21 +577,31 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 		sort.Strings(graphIDsByFuncKey[k])
 	}
 
-	// Build candidate workflow entrypoints.
+	// Build candidate workflow entrypoints, recording non-authoritative API->handler EdgeCalls.
 	var roots []*wfFuncFact
 	seenRoots := map[string]bool{}
+	entryEdgeHeuristic := map[string]bool{}
+	entryEdgeNonAST := map[string]bool{}
 	for _, e := range g.Edges {
 		if e.Kind != types.EdgeCalls || !isSafeGraphEdge(sb, e) {
 			continue
 		}
 		if apiNode, isAPI := apiByHandler[e.FromID]; isAPI {
-			if ff := st.resolveGraphNodeToFuncFact(sb, g, e.ToID); ff != nil && !seenRoots[ff.Key] {
-				if ff.RoutePath == "" {
-					ff.RoutePath = apiNode.Name
+			if ff := st.resolveGraphNodeToFuncFact(sb, g, e.ToID); ff != nil {
+				if !IsAuthoritativeSemanticEdge(e) {
+					entryEdgeHeuristic[ff.Key] = true
 				}
-				ff.IsHTTPHandler = true
-				seenRoots[ff.Key] = true
-				roots = append(roots, ff)
+				if isWorkflowNonASTEdge(e) {
+					entryEdgeNonAST[ff.Key] = true
+				}
+				if !seenRoots[ff.Key] {
+					if ff.RoutePath == "" {
+						ff.RoutePath = apiNode.Name
+					}
+					ff.IsHTTPHandler = true
+					seenRoots[ff.Key] = true
+					roots = append(roots, ff)
+				}
 			}
 		}
 	}
@@ -487,6 +654,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 		type wfClosureProv struct {
 			viaService bool
 			viaNonAST  bool
+			crossLang  bool
 		}
 		type wfReachNode struct {
 			ff         *wfFuncFact
@@ -494,11 +662,12 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			hop        int
 			viaService bool
 			viaNonAST  bool
+			crossLang  bool
 		}
 
 		closure := []*wfFuncFact{root}
 		funcProv := map[string]wfClosureProv{
-			root.Key: {viaService: false, viaNonAST: !root.FromGoAST},
+			root.Key: {viaService: false, viaNonAST: !root.FromGoAST || entryEdgeNonAST[root.Key]},
 		}
 		seenFuncKeys := map[string]bool{root.Key: true}
 		seenGraphIDs := map[string]bool{root.Key: true}
@@ -506,7 +675,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			ff:        root,
 			graphID:   root.Key,
 			hop:       0,
-			viaNonAST: !root.FromGoAST,
+			viaNonAST: !root.FromGoAST || entryEdgeNonAST[root.Key],
 		}}
 		for _, altID := range graphIDsByFuncKey[root.Key] {
 			if !seenGraphIDs[altID] {
@@ -515,17 +684,18 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 					ff:        root,
 					graphID:   altID,
 					hop:       0,
-					viaNonAST: !root.FromGoAST,
+					viaNonAST: !root.FromGoAST || entryEdgeNonAST[root.Key],
 				})
 			}
 		}
 
-		usedHeuristicEdge := !root.FromGoAST
+		usedHeuristicEdge := !root.FromGoAST || entryEdgeHeuristic[root.Key]
 		usedServiceEdge := false
-		usedNonASTEdge := !root.FromGoAST
+		usedNonASTEdge := !root.FromGoAST || entryEdgeNonAST[root.Key]
 		crossLang := false
+		chainTruncated := false
 
-		addFuncToClosure := func(nextFF *wfFuncFact, nextHop int, nextService, nextNonAST bool) {
+		addFuncToClosure := func(nextFF *wfFuncFact, nextHop int, nextService, nextNonAST, nextCrossLang bool) {
 			if nextNonAST || !nextFF.FromGoAST {
 				nextNonAST = true
 				usedNonASTEdge = true
@@ -533,16 +703,21 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			if nextService {
 				usedServiceEdge = true
 			}
+			if nextFF.Lang != "" && root.Lang != "" && nextFF.Lang != root.Lang {
+				nextCrossLang = true
+				crossLang = true
+			}
 			if prev, exists := funcProv[nextFF.Key]; exists {
 				prev.viaService = prev.viaService || nextService
 				prev.viaNonAST = prev.viaNonAST || nextNonAST
+				prev.crossLang = prev.crossLang || nextCrossLang
 				funcProv[nextFF.Key] = prev
 			}
 			if seenFuncKeys[nextFF.Key] {
 				return
 			}
 			seenFuncKeys[nextFF.Key] = true
-			funcProv[nextFF.Key] = wfClosureProv{viaService: nextService, viaNonAST: nextNonAST}
+			funcProv[nextFF.Key] = wfClosureProv{viaService: nextService, viaNonAST: nextNonAST, crossLang: nextCrossLang}
 			closure = append(closure, nextFF)
 			q = append(q, wfReachNode{
 				ff:         nextFF,
@@ -550,6 +725,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 				hop:        nextHop,
 				viaService: nextService,
 				viaNonAST:  nextNonAST,
+				crossLang:  nextCrossLang,
 			})
 			for _, altID := range graphIDsByFuncKey[nextFF.Key] {
 				if !seenGraphIDs[altID] {
@@ -560,6 +736,7 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 						hop:        nextHop,
 						viaService: nextService,
 						viaNonAST:  nextNonAST,
+						crossLang:  nextCrossLang,
 					})
 				}
 			}
@@ -569,13 +746,16 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			cur := q[0]
 			q = q[1:]
 			if cur.hop >= maxWorkflowTraversalHops {
+				if (cur.ff != nil && len(cur.ff.LocalCallees) > 0) || len(graphOut[cur.graphID]) > 0 {
+					chainTruncated = true
+				}
 				continue
 			}
 
 			if cur.ff != nil {
 				for _, ck := range cur.ff.LocalCallees {
 					if nextFF, ok := st.funcsByKey[ck]; ok {
-						addFuncToClosure(nextFF, cur.hop+1, cur.viaService, cur.viaNonAST || !nextFF.FromGoAST)
+						addFuncToClosure(nextFF, cur.hop+1, cur.viaService, cur.viaNonAST || !nextFF.FromGoAST, cur.crossLang)
 					}
 				}
 			}
@@ -583,24 +763,28 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			for _, e := range graphOut[cur.graphID] {
 				edgeIsService := isWorkflowServiceEdge(e, g)
 				edgeIsNonAST := isWorkflowNonASTEdge(e)
-				if !IsAuthoritativeSemanticEdge(e) {
-					usedHeuristicEdge = true
-				}
-				if edgeIsService {
-					usedServiceEdge = true
-				}
-				if edgeIsNonAST {
-					usedNonASTEdge = true
-				}
-				if e.Metadata["cross_language"] == "true" || e.Metadata["cross_language_service"] == "true" {
-					crossLang = true
-				}
-
+				edgeCrossLang := cur.crossLang || e.Metadata["cross_language"] == "true" || e.Metadata["cross_language_service"] == "true"
 				nextService := cur.viaService || edgeIsService
 				nextNonAST := cur.viaNonAST || edgeIsNonAST
 
+				markEdgeUsed := func() {
+					if !IsAuthoritativeSemanticEdge(e) {
+						usedHeuristicEdge = true
+					}
+					if edgeIsService {
+						usedServiceEdge = true
+					}
+					if edgeIsNonAST {
+						usedNonASTEdge = true
+					}
+					if edgeCrossLang {
+						crossLang = true
+					}
+				}
+
 				if targetFF := st.resolveGraphNodeToFuncFact(sb, g, e.ToID); targetFF != nil {
-					addFuncToClosure(targetFF, cur.hop+1, nextService, nextNonAST)
+					markEdgeUsed()
+					addFuncToClosure(targetFF, cur.hop+1, nextService, nextNonAST, edgeCrossLang)
 					if !seenGraphIDs[e.ToID] {
 						seenGraphIDs[e.ToID] = true
 						q = append(q, wfReachNode{
@@ -609,12 +793,14 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 							hop:        cur.hop + 1,
 							viaService: nextService,
 							viaNonAST:  nextNonAST,
+							crossLang:  edgeCrossLang,
 						})
 					}
 					continue
 				}
 
 				if apiNode, okAPI := g.Nodes[e.ToID]; okAPI && apiNode.Kind == types.NodeAPI && isSafeGraphNode(sb, apiNode) {
+					markEdgeUsed()
 					if !seenGraphIDs[apiNode.ID] {
 						seenGraphIDs[apiNode.ID] = true
 						q = append(q, wfReachNode{
@@ -623,12 +809,15 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 							hop:        cur.hop + 1,
 							viaService: nextService,
 							viaNonAST:  nextNonAST,
+							crossLang:  edgeCrossLang,
 						})
 					}
 					if hSym := strings.TrimSpace(apiNode.Metadata["handler_symbol"]); hSym != "" && cur.hop+2 <= maxWorkflowTraversalHops {
 						if hFF := st.matchFuncByPathAndSymbol(normalizeSlashPath(apiNode.Path), apiNode.Module, hSym, 0, ""); hFF != nil {
-							addFuncToClosure(hFF, cur.hop+2, nextService, nextNonAST)
+							addFuncToClosure(hFF, cur.hop+2, nextService, nextNonAST, edgeCrossLang)
 						}
+					} else if hSym != "" && cur.hop+2 > maxWorkflowTraversalHops {
+						chainTruncated = true
 					}
 				}
 			}
@@ -639,40 +828,131 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 		crossMods := []string{root.Module}
 		entitiesSet := map[string]bool{}
 		compSet := map[string]bool{}
-		testsSet := map[string]bool{}
+		authTestsSet := map[string]bool{}
+		heurTestsSet := map[string]bool{}
+		heurTestNonAST := false
 		var wfTransitions []types.BusinessStateTransition
 		anyStale := st.staleFiles[root.Path]
 		allGoAST := root.FromGoAST
+		boundarySet := map[string]bool{}
+		uncertaintySet := map[string]bool{}
+		addUncertainty := func(u string) {
+			if strings.TrimSpace(u) != "" {
+				uncertaintySet[u] = true
+			}
+		}
+		addBoundary := func(b string) {
+			if strings.TrimSpace(b) != "" {
+				boundarySet[b] = true
+			}
+		}
 
-		addStep := func(sym, mod, kind, ref string) {
+		addStep := func(sym, mod, kind, ref string, tier types.EpistemicTier, boundaryKind string, stepUncertainties []string) {
+			var uOut []string
+			if len(stepUncertainties) > 0 {
+				uSeen := map[string]bool{}
+				for _, u := range stepUncertainties {
+					if strings.TrimSpace(u) != "" && !uSeen[u] {
+						uSeen[u] = true
+						uOut = append(uOut, u)
+					}
+				}
+			}
 			steps = append(steps, types.BusinessWorkflowStep{
-				Symbol:      redactText(sym),
-				Module:      mod,
-				Kind:        kind,
-				EvidenceRef: ref,
+				Symbol:        redactText(sym),
+				Module:        mod,
+				Kind:          kind,
+				EvidenceRef:   ref,
+				EpistemicTier: tier,
+				BoundaryKind:  boundaryKind,
+				Uncertainties: uOut,
 			})
 		}
 
 		for _, ff := range closure {
 			prov := funcProv[ff.Key]
+			ffStale := st.staleFiles[ff.Path]
 			if !ff.FromGoAST {
 				allGoAST = false
+				addUncertainty("includes non-Go heuristic parser facts")
 			}
-			if st.staleFiles[ff.Path] {
+			if ffStale {
 				anyStale = true
+				addUncertainty("includes stale files modified after graph sync")
 			}
 			if !modsSeen[ff.Module] {
 				modsSeen[ff.Module] = true
 				crossMods = append(crossMods, ff.Module)
 				usedHeuristicEdge = true
+				addBoundary("cross_module")
 			}
+			if prov.crossLang {
+				addBoundary("cross_language")
+			}
+			if prov.viaService || ff.HasExternalServiceCall || len(ff.OutboundHTTPCalls) > 0 {
+				addBoundary("external_service")
+			}
+			if ff.HasAsyncBoundary {
+				addBoundary("async")
+				addUncertainty("contains asynchronous or concurrent execution boundaries")
+			}
+			if ff.HasInterfaceCall {
+				addBoundary("dynamic_interface")
+				addUncertainty("invokes interface methods whose concrete implementation cannot be statically bound")
+			}
+			if ff.HasDynamicCall {
+				addBoundary("dynamic_call")
+				addUncertainty("contains dynamic or reflection-based dispatch")
+			}
+			if ff.HasUnresolvedCall {
+				addUncertainty("contains unresolved callee references")
+			}
+			if ff.HasAmbiguousControlFlow {
+				addUncertainty("contains ambiguous intra-procedural control flow")
+			}
+
+			stepTier := types.EpistemicInferred
+			if ff.FromGoAST && !ffStale && !prov.viaService && !prov.viaNonAST && !prov.crossLang {
+				if len(closure) == 1 && !usedHeuristicEdge && !entryEdgeHeuristic[ff.Key] &&
+					!ff.HasUnresolvedCall && !ff.HasInterfaceCall && !ff.HasDynamicCall &&
+					!ff.HasAmbiguousControlFlow && !ff.HasAsyncBoundary && !ff.HasExternalServiceCall && !st.coverageIncomplete {
+					stepTier = types.EpistemicConfirmed
+				} else {
+					stepTier = types.EpistemicStronglySupported
+				}
+			}
+			stepBoundary := ""
+			var stepUnc []string
+			switch {
+			case prov.crossLang:
+				stepBoundary = "cross_language"
+				stepUnc = append(stepUnc, "cross-language boundary reached via heuristic/service edge")
+			case prov.viaService:
+				stepBoundary = "external_service"
+				stepUnc = append(stepUnc, "service call boundary cannot be statically verified end-to-end")
+			case ff.Module != root.Module:
+				stepBoundary = "cross_module"
+			case ff.HasDynamicCall:
+				stepBoundary = "dynamic"
+				stepUnc = append(stepUnc, "contains dynamic or reflection call")
+			case ff.HasInterfaceCall:
+				stepBoundary = "dynamic"
+				stepUnc = append(stepUnc, "invokes interface method")
+			}
+			if ff.HasAsyncBoundary {
+				stepUnc = append(stepUnc, "launches or interacts with async execution")
+			}
+			if ff.HasUnresolvedCall {
+				stepUnc = append(stepUnc, "callee resolution incomplete")
+			}
+
 			stepKind := "business_logic"
 			if ff.IsHTTPHandler {
 				stepKind = "api_entry"
 			} else if ff.StatusGuardExpr != "" || ff.HasIdempotencyGuard {
 				stepKind = "validation"
 			}
-			addStep(ff.Name, ff.Module, stepKind, discFormatCitation(ff.Path, ff.Line))
+			addStep(ff.Name, ff.Module, stepKind, discFormatCitation(ff.Path, ff.Line), stepTier, stepBoundary, stepUnc)
 
 			for _, sm := range ff.StatusMutations {
 				if sm.Entity != "" {
@@ -682,15 +962,24 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 				if toS == "" && sm.IsDynamicTo {
 					toS = "<dynamic>"
 				}
+				trFact := wfTransitionFact{
+					Entity:          sm.Entity,
+					FromState:       sm.FromState,
+					ToState:         toS,
+					IsDynamicTo:     sm.IsDynamicTo,
+					EntityHeuristic: sm.EntityHeuristic,
+					FuncKey:         ff.Key,
+					TriggerSymbol:   ff.Name,
+					GuardSummary:    sm.GuardExpr,
+					Module:          ff.Module,
+					Path:            ff.Path,
+					Line:            sm.Line,
+					Lang:            ff.Lang,
+					FromGoAST:       ff.FromGoAST,
+				}
+				forceBelow := len(closure) > 1 || usedHeuristicEdge || usedServiceEdge || usedNonASTEdge || prov.viaService || prov.viaNonAST || prov.crossLang
+				trTier := transitionEpistemicTier(st, trFact, ff, forceBelow)
 				if toS != "" {
-					trTier := types.EpistemicInferred
-					if ff.FromGoAST && !st.staleFiles[ff.Path] && !prov.viaService && !prov.viaNonAST && !usedServiceEdge && !usedNonASTEdge {
-						if len(closure) == 1 && !usedHeuristicEdge {
-							trTier = types.EpistemicConfirmed
-						} else {
-							trTier = types.EpistemicStronglySupported
-						}
-					}
 					wfTransitions = append(wfTransitions, types.BusinessStateTransition{
 						Entity:        redactText(sm.Entity),
 						FromState:     redactText(sm.FromState),
@@ -701,34 +990,84 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 						EpistemicTier: trTier,
 					})
 				}
-				addStep(ff.Name+".state", ff.Module, "state_write", discFormatCitation(ff.Path, sm.Line))
+				writeBnd := ""
+				var writeUnc []string
+				if sm.IsDynamicTo {
+					writeBnd = "dynamic"
+					writeUnc = append(writeUnc, "dynamic target state value cannot be statically resolved")
+					addUncertainty("contains dynamic destination state assignment")
+				}
+				addStep(ff.Name+".state", ff.Module, "state_write", discFormatCitation(ff.Path, sm.Line), trTier, writeBnd, writeUnc)
 			}
+
+			siteTier := stepTier
+			if siteTier == types.EpistemicConfirmed && (ff.HasInterfaceCall || ff.HasDynamicCall || ff.HasUnresolvedCall) {
+				siteTier = types.EpistemicStronglySupported
+			}
+			extEmitted := map[string]bool{}
 			for _, wc := range ff.WriteCalls {
 				sk := "persistence"
+				bnd := ""
 				if isOutboundHTTPClientCall(wc.Name, wc.Name) || strings.Contains(strings.ToLower(wc.Name), "publish") || strings.Contains(strings.ToLower(wc.Name), "charge") {
 					sk = "external_call"
+					bnd = "external_service"
+					addBoundary("external_service")
 				}
-				addStep(wc.Name, ff.Module, sk, discFormatCitation(ff.Path, wc.Line))
+				addStep(wc.Name, ff.Module, sk, discFormatCitation(ff.Path, wc.Line), siteTier, bnd, nil)
 			}
 			for _, oc := range ff.OutboundHTTPCalls {
-				addStep(oc.Name, ff.Module, "external_call", discFormatCitation(ff.Path, oc.Line))
+				extEmitted[fmt.Sprintf("%s@%d", oc.Name, oc.Line)] = true
+				extTier := siteTier
+				if extTier == types.EpistemicConfirmed {
+					extTier = types.EpistemicStronglySupported
+				}
+				addStep(oc.Name, ff.Module, "external_call", discFormatCitation(ff.Path, oc.Line), extTier, "external_service", []string{"external network behavior cannot be verified statically"})
+			}
+			for _, ec := range ff.ExternalServiceCalls {
+				key := fmt.Sprintf("%s@%d", ec.Name, ec.Line)
+				if extEmitted[key] {
+					continue
+				}
+				extTier := siteTier
+				if extTier == types.EpistemicConfirmed {
+					extTier = types.EpistemicStronglySupported
+				}
+				addStep(ec.Name, ff.Module, "external_call", discFormatCitation(ff.Path, ec.Line), extTier, "external_service", []string{"external SDK/service behavior cannot be verified statically"})
+			}
+			for _, as := range ff.AsyncSites {
+				asyncTier := siteTier
+				if asyncTier == types.EpistemicConfirmed {
+					asyncTier = types.EpistemicStronglySupported
+				}
+				addStep(as.Name, ff.Module, "async", discFormatCitation(ff.Path, as.Line), asyncTier, "async", []string{"asynchronous/concurrent execution timing cannot be linearly proved statically"})
 			}
 			if ff.HasRollbackOrComp {
 				compSet[fmt.Sprintf("%s (%s)", ff.Name, discFormatCitation(ff.Path, ff.Line))] = true
-				addStep(ff.Name+".compensate", ff.Module, "compensation", discFormatCitation(ff.Path, ff.Line))
+				addStep(ff.Name+".compensate", ff.Module, "compensation", discFormatCitation(ff.Path, ff.Line), stepTier, "", nil)
 			} else if ff.ReturnsError || ff.HasErrorProp {
 				compSet[fmt.Sprintf("error return in %s", ff.Name)] = true
 			}
-			for _, tf := range testsByTarget[ff.Key] {
-				testsSet[tf] = true
-			}
-			for _, altID := range graphIDsByFuncKey[ff.Key] {
-				for _, tf := range testsByTarget[altID] {
-					testsSet[tf] = true
+
+			recordTestRef := func(ref wfTestEdgeTarget) {
+				if ref.authoritative {
+					authTestsSet[ref.path] = true
+				} else {
+					heurTestsSet[ref.path] = true
+					if !ref.astExtractor {
+						heurTestNonAST = true
+					}
 				}
 			}
-			for _, tf := range testsByTarget["module:"+ff.Module] {
-				testsSet[tf] = true
+			for _, trRef := range testsByTarget[ff.Key] {
+				recordTestRef(trRef)
+			}
+			for _, altID := range graphIDsByFuncKey[ff.Key] {
+				for _, trRef := range testsByTarget[altID] {
+					recordTestRef(trRef)
+				}
+			}
+			for _, trRef := range testsByTarget["module:"+ff.Module] {
+				recordTestRef(trRef)
 			}
 		}
 
@@ -737,13 +1076,43 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			continue
 		}
 
-		// INV-13 strict epistemic ceiling.
+		testsSet := map[string]bool{}
+		usedHeuristicTestEdge := false
+		for tp := range authTestsSet {
+			testsSet[tp] = true
+		}
+		for tp := range heurTestsSet {
+			testsSet[tp] = true
+			if !authTestsSet[tp] {
+				usedHeuristicTestEdge = true
+			}
+		}
+
+		if chainTruncated {
+			st.truncatedChainCount++
+			addUncertainty(fmt.Sprintf("workflow call chain truncated at max hop depth (%d)", maxWorkflowTraversalHops))
+		}
+		if st.coverageIncomplete {
+			addUncertainty("workspace scan coverage incomplete due to exclusions, size/budget limits, or parse failures")
+		}
+		if entryEdgeHeuristic[root.Key] {
+			addUncertainty("workflow entrypoint linked via non-authoritative heuristic API edge")
+		}
+		if usedHeuristicTestEdge {
+			addUncertainty("relevant test link derived from non-authoritative symbol-level test edge")
+		}
+
+		// F-013 + INV-13 strict epistemic ceiling for BusinessWorkflow.
 		tier := types.EpistemicInferred
-		if allGoAST && !anyStale && !crossLang && !usedServiceEdge && !usedNonASTEdge {
-			if len(crossMods) > 1 || usedHeuristicEdge || len(closure) > 1 {
-				tier = types.EpistemicStronglySupported
-			} else {
+		singleFuncClean := len(closure) == 1 && len(crossMods) <= 1 && !usedHeuristicEdge && !usedHeuristicTestEdge &&
+			!root.HasUnresolvedCall && !root.HasInterfaceCall && !root.HasDynamicCall &&
+			!root.HasAmbiguousControlFlow && !root.HasAsyncBoundary && !root.HasExternalServiceCall &&
+			!st.coverageIncomplete && !chainTruncated
+		if allGoAST && !anyStale && !crossLang && !usedServiceEdge && !usedNonASTEdge && !(usedHeuristicTestEdge && heurTestNonAST) {
+			if singleFuncClean {
 				tier = types.EpistemicConfirmed
+			} else {
+				tier = types.EpistemicStronglySupported
 			}
 		}
 
@@ -767,10 +1136,14 @@ func (st *wfWorkspaceState) buildBusinessWorkflows(
 			RelevantTests:             sortedKeysFromBoolMap(testsSet),
 			EpistemicTier:             tier,
 			Stale:                     anyStale,
+			Uncertainties:             sortedKeysFromBoolMap(uncertaintySet),
+			BoundaryCrossings:         sortedKeysFromBoolMap(boundarySet),
+			ChainTruncated:            chainTruncated,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	if len(out) > maxWorkflowItems {
+		st.outputTruncated = true
 		out = out[:maxWorkflowItems]
 	}
 	return out
@@ -784,26 +1157,132 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 	sb *sandbox.Sandbox,
 	g *types.ProjectKnowledgeGraph,
 	focusPaths []string,
+	workflows []types.BusinessWorkflow,
 ) []types.BusinessWorkflowGap {
+	wfByEntry := map[string]types.BusinessWorkflow{}
+	wfByEntity := map[string]types.BusinessWorkflow{}
+	wfByModule := map[string]types.BusinessWorkflow{}
+	for _, wf := range workflows {
+		if wf.Entrypoint != "" {
+			wfByEntry[wf.Entrypoint] = wf
+		}
+		for _, ent := range wf.Entities {
+			if ent != "" {
+				if _, exists := wfByEntity[ent]; !exists {
+					wfByEntity[ent] = wf
+				}
+			}
+		}
+		for _, mod := range wf.CrossModulePath {
+			if mod != "" {
+				if _, exists := wfByModule[mod]; !exists {
+					wfByModule[mod] = wf
+				}
+			}
+		}
+	}
+	resolveWorkflowID := func(funcKey, entity, module string) string {
+		if funcKey != "" {
+			if wf, ok := wfByEntry[funcKey]; ok {
+				return wf.ID
+			}
+		}
+		if entity != "" {
+			if wf, ok := wfByEntity[entity]; ok {
+				return wf.ID
+			}
+		}
+		if module != "" {
+			if wf, ok := wfByModule[module]; ok {
+				return wf.ID
+			}
+		}
+		return ""
+	}
+	collectBoundariesForClosure := func(root *wfFuncFact, closure []*wfFuncFact, truncated bool, extraBoundaries ...string) ([]string, []string) {
+		bSet := map[string]bool{}
+		uSet := map[string]bool{}
+		for _, eb := range extraBoundaries {
+			if strings.TrimSpace(eb) != "" {
+				bSet[eb] = true
+			}
+		}
+		if truncated {
+			uSet[fmt.Sprintf("call chain truncated at max hop depth (%d)", maxWorkflowTraversalHops)] = true
+		}
+		if st.coverageIncomplete {
+			uSet["workspace scan coverage incomplete"] = true
+		}
+		hasAsync, hasDyn, hasIface, hasExt := closureHasAsyncOrDynamic(closure)
+		if hasAsync {
+			bSet["async"] = true
+			uSet["closure touches asynchronous boundaries"] = true
+		}
+		if hasDyn {
+			bSet["dynamic_call"] = true
+			uSet["closure contains dynamic dispatch"] = true
+		}
+		if hasIface {
+			bSet["dynamic_interface"] = true
+			uSet["closure invokes interface methods"] = true
+		}
+		if hasExt {
+			bSet["external_service"] = true
+		}
+		for _, cf := range closure {
+			if root != nil && cf.Module != root.Module {
+				bSet["cross_module"] = true
+			}
+			if root != nil && cf.Lang != "" && root.Lang != "" && cf.Lang != root.Lang {
+				bSet["cross_language"] = true
+			}
+			if !cf.FromGoAST {
+				uSet["extracted via non-Go heuristic parser"] = true
+			}
+			if st.staleFiles[cf.Path] {
+				uSet["includes stale files modified after graph sync"] = true
+			}
+		}
+		return sortedKeysFromBoolMap(bSet), sortedKeysFromBoolMap(uSet)
+	}
+
 	var gaps []types.BusinessWorkflowGap
 	seenGapID := map[string]bool{}
 	addGap := func(gap types.BusinessWorkflowGap) {
-		if len(gaps) >= maxWorkflowGaps || len(gap.EvidenceRefs) == 0 {
+		if len(gap.EvidenceRefs) == 0 {
 			return
 		}
 		if seenGapID[gap.ID] {
+			return
+		}
+		if len(gaps) >= maxWorkflowGaps {
+			st.outputTruncated = true
 			return
 		}
 		seenGapID[gap.ID] = true
 		gaps = append(gaps, gap)
 	}
 
-	// Detector 1: missing_state_transition (absence-based -> abstain if coverage incomplete).
+	// Detector 1: missing_state_transition (absence-based -> F-001 unconditional ceiling below CONFIRMED).
 	if st.coverageIncomplete {
-		st.abstain(string(types.WorkflowGapMissingStateTransition))
+		st.abstainReason(string(types.WorkflowGapMissingStateTransition), "incomplete_coverage")
 	} else {
+		modHasDynMut := map[string]bool{}
+		modHasAsync := map[string]bool{}
+		for _, ff := range st.funcsByKey {
+			if ff.HasDynamicStateMutation {
+				modHasDynMut[ff.Module] = true
+			}
+			if ff.HasAsyncBoundary {
+				modHasAsync[ff.Module] = true
+			}
+		}
 		for _, ef := range st.enums {
 			if !isFocusMatchingPath(ef.Path, focusPaths) || len(ef.States) < 3 {
+				continue
+			}
+			if modHasDynMut[ef.Module] {
+				st.abstainReason(string(types.WorkflowGapMissingStateTransition), "dynamic_state_mutation")
 				continue
 			}
 			// Check whether any dynamic state assignment hits an entity in this module/enum.
@@ -818,20 +1297,30 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 					break
 				}
 				if tr.ToState != "" {
-					assignedCanonical[strings.ToLower(tr.ToState)] = true
+					lowTo := strings.ToLower(tr.ToState)
+					assignedCanonical[lowTo] = true
+					if mapped, okA := ef.StateAliases[lowTo]; okA {
+						assignedCanonical[strings.ToLower(mapped)] = true
+					}
 					if canon := canonicalStateToken(tr.ToState); canon != "" {
 						assignedCanonical[canon] = true
 					}
 				}
 			}
 			if hasDynamicAssignment {
+				st.abstainReason(string(types.WorkflowGapMissingStateTransition), "dynamic_state_mutation")
 				continue
 			}
 			siblingAssigned := 0
 			var missingRecovery []string
 			for _, sName := range ef.States {
+				lowS := strings.ToLower(sName)
 				canon := canonicalStateToken(sName)
-				if assignedCanonical[strings.ToLower(sName)] || (canon != "" && assignedCanonical[canon]) {
+				aliasCanon := false
+				if mapped, okA := ef.StateAliases[lowS]; okA && assignedCanonical[strings.ToLower(mapped)] {
+					aliasCanon = true
+				}
+				if assignedCanonical[lowS] || aliasCanon || (canon != "" && assignedCanonical[canon]) {
 					siblingAssigned++
 				} else if isRecoveryStateName(sName) {
 					missingRecovery = append(missingRecovery, sName)
@@ -839,21 +1328,41 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 			}
 			if siblingAssigned >= 2 && len(missingRecovery) > 0 {
 				sort.Strings(missingRecovery)
-				tier := types.EpistemicInferred
-				if ef.FromGoAST && !st.staleFiles[ef.Path] {
-					tier = types.EpistemicConfirmed
+				// F-001: absence-of-code MUST NEVER receive CONFIRMED.
+				tier := types.EpistemicStronglySupported
+				uncertainties := []string{
+					"absence in scanned workspace files does not prove absence across external services, SQL/ORM triggers, or dynamic writers",
+				}
+				if !ef.FromGoAST || st.staleFiles[ef.Path] || modHasAsync[ef.Module] {
+					tier = types.EpistemicInferred
+					if !ef.FromGoAST {
+						uncertainties = append(uncertainties, "enum/state assignments extracted via non-Go heuristic parser")
+					}
+					if st.staleFiles[ef.Path] {
+						uncertainties = append(uncertainties, "file modified after graph sync (stale)")
+					}
+					if modHasAsync[ef.Module] {
+						uncertainties = append(uncertainties, "module contains asynchronous execution boundaries")
+					}
 				}
 				ref := discFormatCitation(ef.Path, ef.Line)
 				gid := fmt.Sprintf("wf:gap:missing_state_transition:%s:%s", ef.Path, ef.Name)
+				var boundaries []string
+				if modHasAsync[ef.Module] {
+					boundaries = append(boundaries, "async")
+				}
 				addGap(types.BusinessWorkflowGap{
-					ID:             gid,
-					Kind:           types.WorkflowGapMissingStateTransition,
-					Entity:         redactText(ef.Name),
-					Title:          fmt.Sprintf("State enum %s declares recovery/terminal state(s) (%s) with zero transition assignments", ef.Name, strings.Join(missingRecovery, ", ")),
-					Severity:       "medium",
-					EpistemicTier:  tier,
-					EvidenceRefs:   []string{ref},
-					RecommendedFix: fmt.Sprintf("Implement guarded state transition paths to %s or remove unused states from %s.", strings.Join(missingRecovery, ", "), ef.Name),
+					ID:                gid,
+					Kind:              types.WorkflowGapMissingStateTransition,
+					WorkflowID:        resolveWorkflowID("", ef.Name, ef.Module),
+					Entity:            redactText(ef.Name),
+					Title:             fmt.Sprintf("State enum %s declares recovery/terminal state(s) (%s) with zero transition assignments", ef.Name, strings.Join(missingRecovery, ", ")),
+					Severity:          "medium",
+					EpistemicTier:     tier,
+					EvidenceRefs:      []string{ref},
+					RecommendedFix:    fmt.Sprintf("Implement guarded state transition paths to %s or remove unused states from %s.", strings.Join(missingRecovery, ", "), ef.Name),
+					Uncertainties:     uncertainties,
+					BoundaryCrossings: boundaries,
 				})
 			}
 		}
@@ -873,70 +1382,102 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 		if ff.IsConstructor || ff.IsGetter || len(ff.StatusMutations) == 0 {
 			continue
 		}
+		seenEntForFunc := map[string]bool{}
 		for _, sm := range ff.StatusMutations {
-			if sm.Entity != "" {
+			if sm.Entity != "" && !seenEntForFunc[sm.Entity] {
+				seenEntForFunc[sm.Entity] = true
 				mutatorsByEntity[sm.Entity] = append(mutatorsByEntity[sm.Entity], ff)
-				break
 			}
 		}
 	}
 
 	// Detector 2: incomplete_failure_handling
-	// (a) Directly observed positive defects (_ = save/write, empty catch {}, except: pass) are ALWAYS reportable.
-	// (b) Absence of error propagation after state mutation abstains on incomplete coverage or unresolved delegation.
+	// (a) Directly observed positive defects (_ = save/write, empty catch {}, except: pass) obey F-002 precision.
+	// (b) Absence of error propagation after state mutation abstains on incomplete coverage, unresolved delegation, or async/dynamic boundaries.
 	for _, k := range funcKeys {
 		ff := st.funcsByKey[k]
 		if !isFocusMatchingPath(ff.Path, focusPaths) || ff.IsGetter {
 			continue
 		}
+		wfID := resolveWorkflowID(ff.Key, ff.Receiver, ff.Module)
 		for _, de := range ff.DiscardedErrors {
 			ref := discFormatCitation(ff.Path, de.Line)
 			tier := types.EpistemicInferred
-			if ff.FromGoAST && !st.staleFiles[ff.Path] {
-				tier = types.EpistemicConfirmed
+			var unc []string
+			if ff.FromGoAST {
+				if !st.staleFiles[ff.Path] && de.VerifiedExactError {
+					tier = types.EpistemicConfirmed
+				} else if !st.staleFiles[ff.Path] {
+					tier = types.EpistemicStronglySupported
+					unc = append(unc, "callee signature, import alias, shadowing, or positional error slot could not be unambiguously resolved by Go AST")
+				} else {
+					unc = append(unc, "source file is stale since graph sync")
+				}
+			} else if !st.staleFiles[ff.Path] {
+				tier = types.EpistemicStronglySupported
+				unc = append(unc, "detected via non-Go heuristic parser (INV-13 ceiling below CONFIRMED)")
+			} else {
+				unc = append(unc, "stale non-Go source file")
+			}
+			var bnd []string
+			if ff.HasExternalServiceCall || len(ff.OutboundHTTPCalls) > 0 {
+				bnd = append(bnd, "external_service")
 			}
 			gid := fmt.Sprintf("wf:gap:incomplete_failure_handling:%s:%d", ff.Path, de.Line)
 			addGap(types.BusinessWorkflowGap{
-				ID:             gid,
-				Kind:           types.WorkflowGapIncompleteFailureHandling,
-				Entity:         redactText(ff.Receiver),
-				Title:          fmt.Sprintf("Discarded error/exception on %s in workflow function %s (%s)", de.Call, ff.Name, ref),
-				Severity:       "high",
-				EpistemicTier:  tier,
-				EvidenceRefs:   []string{ref},
-				RecommendedFix: fmt.Sprintf("Check, log, or propagate failures from %s in %s and roll back partial state changes.", de.Call, ff.Name),
+				ID:                gid,
+				Kind:              types.WorkflowGapIncompleteFailureHandling,
+				WorkflowID:        wfID,
+				Entity:            redactText(ff.Receiver),
+				Title:             fmt.Sprintf("Discarded error/exception on %s in workflow function %s (%s)", de.Call, ff.Name, ref),
+				Severity:          "high",
+				EpistemicTier:     tier,
+				EvidenceRefs:      []string{ref},
+				RecommendedFix:    fmt.Sprintf("Check, log, or propagate failures from %s in %s and roll back partial state changes.", de.Call, ff.Name),
+				Uncertainties:     unc,
+				BoundaryCrossings: bnd,
 			})
 		}
 		if len(ff.UncheckedAfterState) > 0 && !ff.IsGetter {
 			closure, hasUnresolved := st.closureFacts(ff)
-			_ = closure
-			if st.coverageIncomplete || hasUnresolved {
-				st.abstain(string(types.WorkflowGapIncompleteFailureHandling))
-			} else {
+			hasAsync, hasDyn, _, _ := closureHasAsyncOrDynamic(closure)
+			switch {
+			case st.coverageIncomplete:
+				st.abstainReason(string(types.WorkflowGapIncompleteFailureHandling), "incomplete_coverage")
+			case hasAsync || hasDyn:
+				st.abstainReason(string(types.WorkflowGapIncompleteFailureHandling), "async_or_dynamic_boundary")
+			case hasUnresolved:
+				st.abstainReason(string(types.WorkflowGapIncompleteFailureHandling), "unresolved_or_interface_call")
+			default:
 				wc := ff.UncheckedAfterState[0]
 				ref := discFormatCitation(ff.Path, wc.Line)
 				tier := types.EpistemicStronglySupported
-				if !ff.FromGoAST || st.staleFiles[ff.Path] {
+				if !ff.FromGoAST || st.staleFiles[ff.Path] || len(closure) > 1 {
 					tier = types.EpistemicInferred
 				}
+				bnd, unc := collectBoundariesForClosure(ff, closure, false)
+				unc = append(unc, "absence of error check or rollback in scanned AST does not rule out outer middleware or external compensation")
 				gid := fmt.Sprintf("wf:gap:incomplete_failure_handling:mut:%s:%d", ff.Path, wc.Line)
 				addGap(types.BusinessWorkflowGap{
-					ID:             gid,
-					Kind:           types.WorkflowGapIncompleteFailureHandling,
-					Entity:         redactText(ff.Receiver),
-					Title:          fmt.Sprintf("Workflow %s mutates state before fallible %s without error propagation or rollback (%s)", ff.Name, wc.Name, ref),
-					Severity:       "high",
-					EpistemicTier:  tier,
-					EvidenceRefs:   []string{ref},
-					RecommendedFix: fmt.Sprintf("Propagate errors from %s in %s and revert prior state changes if it fails.", wc.Name, ff.Name),
+					ID:                gid,
+					Kind:              types.WorkflowGapIncompleteFailureHandling,
+					WorkflowID:        wfID,
+					Entity:            redactText(ff.Receiver),
+					Title:             fmt.Sprintf("Workflow %s mutates state before fallible %s without error propagation or rollback (%s)", ff.Name, wc.Name, ref),
+					Severity:          "high",
+					EpistemicTier:     tier,
+					EvidenceRefs:      []string{ref},
+					RecommendedFix:    fmt.Sprintf("Propagate errors from %s in %s and revert prior state changes if it fails.", wc.Name, ff.Name),
+					Uncertainties:     unc,
+					BoundaryCrossings: bnd,
 				})
 			}
 		}
 	}
 
-	// Detector 3: inconsistent_business_rule (absence-based -> abstain on incomplete coverage or unresolved delegation).
+	// Detector 3: inconsistent_business_rule (absence-based -> abstain on incomplete coverage or unresolved/async/dynamic delegation).
 	if st.coverageIncomplete {
-		st.abstain(string(types.WorkflowGapInconsistentBusinessRule))
+		st.abstainReason(string(types.WorkflowGapInconsistentBusinessRule), "incomplete_coverage")
 	} else {
 		entNames := make([]string, 0, len(mutatorsByEntity))
 		for e := range mutatorsByEntity {
@@ -981,26 +1522,36 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 				if hasClosureGuard {
 					continue
 				}
+				hasAsync, hasDyn, _, _ := closureHasAsyncOrDynamic(closure)
+				if hasAsync || hasDyn {
+					st.abstainReason(string(types.WorkflowGapInconsistentBusinessRule), "async_or_dynamic_boundary")
+					continue
+				}
 				if hasUnresolved {
-					st.abstain(string(types.WorkflowGapInconsistentBusinessRule))
+					st.abstainReason(string(types.WorkflowGapInconsistentBusinessRule), "unresolved_or_interface_call")
 					continue
 				}
 				mutLine := m.StatusMutations[0].Line
 				ref := discFormatCitation(m.Path, mutLine)
 				tier := types.EpistemicStronglySupported
-				if !m.FromGoAST || st.staleFiles[m.Path] {
+				if !m.FromGoAST || st.staleFiles[m.Path] || len(closure) > 1 {
 					tier = types.EpistemicInferred
 				}
+				bnd, unc := collectBoundariesForClosure(m, closure, false)
+				unc = append(unc, "absence of an inline status guard does not prove the invariant is absent in upstream callers or DB constraints")
 				gid := fmt.Sprintf("wf:gap:inconsistent_business_rule:%s:%s:%s", ent, m.Path, m.Name)
 				addGap(types.BusinessWorkflowGap{
-					ID:             gid,
-					Kind:           types.WorkflowGapInconsistentBusinessRule,
-					Entity:         redactText(ent),
-					Title:          fmt.Sprintf("Inconsistent state guard on %s: %s mutates status without precondition while %s checks status", ent, m.Name, guardedFn.Name),
-					Severity:       "medium",
-					EpistemicTier:  tier,
-					EvidenceRefs:   []string{ref},
-					RecommendedFix: fmt.Sprintf("Enforce the same %s status precondition guard in %s as in %s.", ent, m.Name, guardedFn.Name),
+					ID:                gid,
+					Kind:              types.WorkflowGapInconsistentBusinessRule,
+					WorkflowID:        resolveWorkflowID(m.Key, ent, m.Module),
+					Entity:            redactText(ent),
+					Title:             fmt.Sprintf("Inconsistent state guard on %s: %s mutates status without precondition while %s checks status", ent, m.Name, guardedFn.Name),
+					Severity:          "medium",
+					EpistemicTier:     tier,
+					EvidenceRefs:      []string{ref},
+					RecommendedFix:    fmt.Sprintf("Enforce the same %s status precondition guard in %s as in %s.", ent, m.Name, guardedFn.Name),
+					Uncertainties:     unc,
+					BoundaryCrossings: bnd,
 				})
 			}
 		}
@@ -1013,6 +1564,8 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 			continue
 		}
 		closure, hasUnresolved := st.closureFacts(ff)
+		hasAsync, hasDyn, hasIface, hasExt := closureHasAsyncOrDynamic(closure)
+		wfID := resolveWorkflowID(ff.Key, ff.Receiver, ff.Module)
 
 		var writeSites []wfCallSite
 		var httpSites []wfCallSite
@@ -1051,9 +1604,14 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 		isMutatingHTTPOrBiz := (ff.IsHTTPHandler && (ff.HTTPMethod == "" || ff.HTTPMethod == "POST" || ff.HTTPMethod == "PUT" || ff.HTTPMethod == "PATCH")) ||
 			isBusinessWorkflowFuncName(ff.Name)
 		if isMutatingHTTPOrBiz && (len(writeSites) > 0 || len(httpSites) > 0) && !hasIdemp {
-			if st.coverageIncomplete || hasUnresolved {
-				st.abstain(string(types.WorkflowGapMissingIdempotency))
-			} else if isCheckoutPaymentOrderEntry(ff) {
+			switch {
+			case st.coverageIncomplete:
+				st.abstainReason(string(types.WorkflowGapMissingIdempotency), "incomplete_coverage")
+			case hasAsync || hasDyn:
+				st.abstainReason(string(types.WorkflowGapMissingIdempotency), "async_or_dynamic_boundary")
+			case hasUnresolved || hasIface:
+				st.abstainReason(string(types.WorkflowGapMissingIdempotency), "unresolved_or_interface_call")
+			case isCheckoutPaymentOrderEntry(ff):
 				targetLine := ff.Line
 				if len(writeSites) > 0 {
 					targetLine = writeSites[0].Line
@@ -1065,23 +1623,29 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 				if !ff.FromGoAST || len(closure) > 1 || st.staleFiles[ff.Path] {
 					tier = types.EpistemicInferred
 				}
+				bnd, unc := collectBoundariesForClosure(ff, closure, false)
+				unc = append(unc, "absence of explicit idempotency-key handling in scanned code does not rule out gateway middleware or DB unique constraints")
 				gid := fmt.Sprintf("wf:gap:missing_idempotency:%s:%s", ff.Path, ff.Name)
 				addGap(types.BusinessWorkflowGap{
-					ID:             gid,
-					Kind:           types.WorkflowGapMissingIdempotency,
-					Entity:         redactText(ff.Receiver),
-					Title:          fmt.Sprintf("Mutating workflow entrypoint %s lacks idempotency or deduplication key guard (%s)", ff.Name, ref),
-					Severity:       "high",
-					EpistemicTier:  tier,
-					EvidenceRefs:   []string{ref},
-					RecommendedFix: fmt.Sprintf("Accept and enforce an idempotency/request_id key (or unique constraint/upsert) before executing mutations in %s.", ff.Name),
+					ID:                gid,
+					Kind:              types.WorkflowGapMissingIdempotency,
+					WorkflowID:        wfID,
+					Entity:            redactText(ff.Receiver),
+					Title:             fmt.Sprintf("Mutating workflow entrypoint %s lacks idempotency or deduplication key guard (%s)", ff.Name, ref),
+					Severity:          "high",
+					EpistemicTier:     tier,
+					EvidenceRefs:      []string{ref},
+					RecommendedFix:    fmt.Sprintf("Accept and enforce an idempotency/request_id key (or unique constraint/upsert) before executing mutations in %s.", ff.Name),
+					Uncertainties:     unc,
+					BoundaryCrossings: bnd,
 				})
 			}
 		}
 
 		// Detector 5: partial_transaction_failure
-		// Require >=2 distinct write/outbound targets executable on ONE feasible execution path.
-		expandedWrites, expandedHTTPs, hasAmbiguousFlow := st.collectExpandedWriteSites(ff)
+		// Require >=2 distinct write/outbound targets executable on ONE feasible execution path,
+		// and abstain conservatively on async/dynamic boundaries or hop-depth truncation even if only 1 write appeared before the boundary.
+		expandedWrites, expandedHTTPs, hasAmbiguousFlow, hopTruncated := st.collectExpandedWriteSites(ff)
 		distinctWrites, totalRawSites, feasibleFirstLine, hasUnresolvedOrder := analyzeFeasibleWriteTargets(ff.Key, expandedWrites, expandedHTTPs)
 		uncondWrites := filterUnconditionalCallSites(expandedWrites)
 		uncondHTTPs := filterUnconditionalCallSites(expandedHTTPs)
@@ -1091,10 +1655,35 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 		if hasConditionalWrites {
 			uncondDistinctWrites, _, uncondFirstLine, _ = analyzeFeasibleWriteTargets(ff.Key, uncondWrites, uncondHTTPs)
 		}
-		if distinctWrites >= 2 && !hasTx && !hasRollback {
-			if st.coverageIncomplete || hasUnresolved || hasAmbiguousFlow || hasUnresolvedOrder || (hasConditionalWrites && uncondDistinctWrites < 2) {
-				st.abstain(string(types.WorkflowGapPartialTransactionFailure))
-			} else {
+		if !hasTx && !hasRollback {
+			abstainPartialReason := ""
+			switch {
+			case (totalRawSites >= 1 || hasExt) && hopTruncated:
+				abstainPartialReason = "hop_depth_truncated"
+			case (totalRawSites >= 1 || hasExt) && (hasAsync || hasDyn):
+				abstainPartialReason = "async_or_dynamic_boundary"
+			case distinctWrites >= 2:
+				switch {
+				case st.coverageIncomplete:
+					abstainPartialReason = "incomplete_coverage"
+				case hasUnresolved || hasIface:
+					abstainPartialReason = "unresolved_or_interface_call"
+				case hasAmbiguousFlow || hasUnresolvedOrder || (hasConditionalWrites && uncondDistinctWrites < 2):
+					abstainPartialReason = "ambiguous_control_flow"
+				}
+			case totalRawSites >= 2 && (st.coverageIncomplete || hasUnresolved || hasIface || hasAmbiguousFlow || hasUnresolvedOrder || writeSitesShareLoopBranchAmbiguity(expandedWrites, expandedHTTPs)):
+				if st.coverageIncomplete {
+					abstainPartialReason = "incomplete_coverage"
+				} else if hasUnresolved || hasIface {
+					abstainPartialReason = "unresolved_or_interface_call"
+				} else {
+					abstainPartialReason = "ambiguous_control_flow"
+				}
+			}
+
+			if abstainPartialReason != "" {
+				st.abstainReason(string(types.WorkflowGapPartialTransactionFailure), abstainPartialReason)
+			} else if distinctWrites >= 2 {
 				firstLine := ff.Line
 				if uncondFirstLine > 0 {
 					firstLine = uncondFirstLine
@@ -1106,69 +1695,93 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 				if !ff.FromGoAST || len(closure) > 1 || st.staleFiles[ff.Path] {
 					tier = types.EpistemicInferred
 				}
+				bnd, unc := collectBoundariesForClosure(ff, closure, false)
+				unc = append(unc, "static call-path analysis cannot prove whether external callers or out-of-band queues compensate partial failures")
 				gid := fmt.Sprintf("wf:gap:partial_transaction_failure:%s:%s", ff.Path, ff.Name)
 				addGap(types.BusinessWorkflowGap{
-					ID:             gid,
-					Kind:           types.WorkflowGapPartialTransactionFailure,
-					Entity:         redactText(ff.Receiver),
-					Title:          fmt.Sprintf("Workflow %s performs %d sequential writes/external calls without transaction or rollback (%s)", ff.Name, distinctWrites, ref),
-					Severity:       "high",
-					EpistemicTier:  tier,
-					EvidenceRefs:   []string{ref},
-					RecommendedFix: fmt.Sprintf("Wrap multi-step writes in a transaction (BeginTx/WithTx) or register compensating rollback handlers on failure in %s.", ff.Name),
+					ID:                gid,
+					Kind:              types.WorkflowGapPartialTransactionFailure,
+					WorkflowID:        wfID,
+					Entity:            redactText(ff.Receiver),
+					Title:             fmt.Sprintf("Workflow %s performs %d sequential writes/external calls without transaction or rollback (%s)", ff.Name, distinctWrites, ref),
+					Severity:          "high",
+					EpistemicTier:     tier,
+					EvidenceRefs:      []string{ref},
+					RecommendedFix:    fmt.Sprintf("Wrap multi-step writes in a transaction (BeginTx/WithTx) or register compensating rollback handlers on failure in %s.", ff.Name),
+					Uncertainties:     unc,
+					BoundaryCrossings: bnd,
 				})
 			}
-		} else if totalRawSites >= 2 && !hasTx && !hasRollback && (st.coverageIncomplete || hasUnresolved || hasAmbiguousFlow || hasUnresolvedOrder || writeSitesShareLoopBranchAmbiguity(expandedWrites, expandedHTTPs)) {
-			st.abstain(string(types.WorkflowGapPartialTransactionFailure))
 		}
 
 		// Detector 6: retry_recovery_gap
 		if len(httpSites) > 0 && !hasTimeout && !hasRetry {
-			if st.coverageIncomplete || hasUnresolved {
-				st.abstain(string(types.WorkflowGapRetryRecoveryGap))
-			} else {
+			switch {
+			case st.coverageIncomplete:
+				st.abstainReason(string(types.WorkflowGapRetryRecoveryGap), "incomplete_coverage")
+			case hasAsync || hasDyn:
+				st.abstainReason(string(types.WorkflowGapRetryRecoveryGap), "async_or_dynamic_boundary")
+			case hasUnresolved || hasIface || hopTruncated:
+				st.abstainReason(string(types.WorkflowGapRetryRecoveryGap), "unresolved_or_interface_call")
+			default:
 				ref := discFormatCitation(ff.Path, httpSites[0].Line)
 				tier := types.EpistemicStronglySupported
 				if !ff.FromGoAST || len(closure) > 1 || st.staleFiles[ff.Path] {
 					tier = types.EpistemicInferred
 				}
+				bnd, unc := collectBoundariesForClosure(ff, closure, false, "external_service")
+				unc = append(unc, "static inspection cannot rule out injected HTTP transport deadlines, service-mesh timeouts, or retry middleware")
 				gid := fmt.Sprintf("wf:gap:retry_recovery_gap:%s:%d", ff.Path, httpSites[0].Line)
 				addGap(types.BusinessWorkflowGap{
-					ID:             gid,
-					Kind:           types.WorkflowGapRetryRecoveryGap,
-					Entity:         redactText(ff.Receiver),
-					Title:          fmt.Sprintf("Outbound external call %s in %s lacks request timeout and retry/recovery handling (%s)", httpSites[0].Name, ff.Name, ref),
-					Severity:       "medium",
-					EpistemicTier:  tier,
-					EvidenceRefs:   []string{ref},
-					RecommendedFix: fmt.Sprintf("Configure an explicit timeout/context deadline and bounded retry/circuit-breaker handling around %s in %s.", httpSites[0].Name, ff.Name),
+					ID:                gid,
+					Kind:              types.WorkflowGapRetryRecoveryGap,
+					WorkflowID:        wfID,
+					Entity:            redactText(ff.Receiver),
+					Title:             fmt.Sprintf("Outbound external call %s in %s lacks request timeout and retry/recovery handling (%s)", httpSites[0].Name, ff.Name, ref),
+					Severity:          "medium",
+					EpistemicTier:     tier,
+					EvidenceRefs:      []string{ref},
+					RecommendedFix:    fmt.Sprintf("Configure an explicit timeout/context deadline and bounded retry/circuit-breaker handling around %s in %s.", httpSites[0].Name, ff.Name),
+					Uncertainties:     unc,
+					BoundaryCrossings: bnd,
 				})
 			}
 		}
 
 		// Detector 7: operation_race_condition
 		if len(rmwSites) > 0 && !hasLockCAS && !hasTx {
-			// Also check whether an inspected caller already holds a lock/tx.
 			callerSync := st.hasSynchronizedCaller(ff)
 			if !callerSync {
-				if st.coverageIncomplete || hasUnresolved || (!ff.IsExported && !ff.IsHTTPHandler) {
-					st.abstain(string(types.WorkflowGapOperationRaceCondition))
-				} else {
+				switch {
+				case st.coverageIncomplete:
+					st.abstainReason(string(types.WorkflowGapOperationRaceCondition), "incomplete_coverage")
+				case hasAsync || hasDyn:
+					st.abstainReason(string(types.WorkflowGapOperationRaceCondition), "async_or_dynamic_boundary")
+				case hasUnresolved || hasIface || hopTruncated:
+					st.abstainReason(string(types.WorkflowGapOperationRaceCondition), "unresolved_or_interface_call")
+				case !ff.IsExported && !ff.IsHTTPHandler:
+					st.abstainReason(string(types.WorkflowGapOperationRaceCondition), "unexported_without_synchronized_caller")
+				default:
 					ref := discFormatCitation(ff.Path, rmwSites[0].Line)
 					tier := types.EpistemicStronglySupported
 					if !ff.FromGoAST || len(closure) > 1 || st.staleFiles[ff.Path] {
 						tier = types.EpistemicInferred
 					}
+					bnd, unc := collectBoundariesForClosure(ff, closure, false)
+					unc = append(unc, "static RMW detection cannot see runtime row/advisory locks or external distributed mutexes")
 					gid := fmt.Sprintf("wf:gap:operation_race_condition:%s:%s:%s", ff.Path, ff.Name, rmwSites[0].Target)
 					addGap(types.BusinessWorkflowGap{
-						ID:             gid,
-						Kind:           types.WorkflowGapOperationRaceCondition,
-						Entity:         redactText(ff.Receiver),
-						Title:          fmt.Sprintf("Unguarded read-modify-write on %s in %s lacks lock, CAS version check, or transaction (%s)", rmwSites[0].Target, ff.Name, ref),
-						Severity:       "high",
-						EpistemicTier:  tier,
-						EvidenceRefs:   []string{ref},
-						RecommendedFix: fmt.Sprintf("Protect the read-modify-write cycle on %s in %s with a mutex, optimistic expected_version CAS check, or DB transaction (FOR UPDATE).", rmwSites[0].Target, ff.Name),
+						ID:                gid,
+						Kind:              types.WorkflowGapOperationRaceCondition,
+						WorkflowID:        wfID,
+						Entity:            redactText(ff.Receiver),
+						Title:             fmt.Sprintf("Unguarded read-modify-write on %s in %s lacks lock, CAS version check, or transaction (%s)", rmwSites[0].Target, ff.Name, ref),
+						Severity:          "high",
+						EpistemicTier:     tier,
+						EvidenceRefs:      []string{ref},
+						RecommendedFix:    fmt.Sprintf("Protect the read-modify-write cycle on %s in %s with a mutex, optimistic expected_version CAS check, or DB transaction (FOR UPDATE).", rmwSites[0].Target, ff.Name),
+						Uncertainties:     unc,
+						BoundaryCrossings: bnd,
 					})
 				}
 			}
@@ -1321,9 +1934,9 @@ func classifyCallSiteExclusivity(a, b wfCallSite) (exclusive bool, unresolved bo
 	return false, sawUnresolved
 }
 
-func (st *wfWorkspaceState) collectExpandedWriteSites(root *wfFuncFact) (writes []wfCallSite, https []wfCallSite, hasAmbiguousFlow bool) {
+func (st *wfWorkspaceState) collectExpandedWriteSites(root *wfFuncFact) (writes []wfCallSite, https []wfCallSite, hasAmbiguousFlow bool, truncated bool) {
 	if root == nil {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	const maxExpandedVisits = 64
 	visits := 0
@@ -1338,6 +1951,7 @@ func (st *wfWorkspaceState) collectExpandedWriteSites(root *wfFuncFact) (writes 
 		visits++
 		if visits > maxExpandedVisits {
 			hasAmbiguousFlow = true
+			truncated = true
 			return
 		}
 		if cur.HasAmbiguousControlFlow {
@@ -1386,8 +2000,9 @@ func (st *wfWorkspaceState) collectExpandedWriteSites(root *wfFuncFact) (writes 
 			})
 		}
 		if hop >= maxWorkflowTraversalHops {
-			if len(cur.LocalCalleeSites) > 0 {
+			if len(cur.LocalCalleeSites) > 0 || len(cur.LocalCallees) > 0 {
 				hasAmbiguousFlow = true
+				truncated = true
 			}
 			return
 		}
@@ -1413,7 +2028,7 @@ func (st *wfWorkspaceState) collectExpandedWriteSites(root *wfFuncFact) (writes 
 		}
 	}
 	dfs(root, allocInvID(), nil, nil, 0)
-	return writes, https, hasAmbiguousFlow
+	return writes, https, hasAmbiguousFlow, truncated
 }
 
 func writeSitesShareLoopBranchAmbiguity(writes, https []wfCallSite) bool {

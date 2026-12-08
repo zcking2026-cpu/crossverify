@@ -353,7 +353,8 @@ git_policy:
 	// Unstage feat_wip.go so checkout works cleanly.
 	runGitTestCmd(t, repo, nil, "reset", "--hard", "HEAD")
 
-	// 2. Confirmed detached HEAD commit -> ALLOW (PreToolUse + pre-commit), merge on detached HEAD -> DENY!
+	// 2. Confirmed detached HEAD commit and local merge -> ALLOW (PreToolUse + pre-commit),
+	//    while shell-tainted/ambiguous detached branch hints still DENY!
 	runGitTestCmd(t, repo, nil, "checkout", "--detach", "HEAD")
 	if err := os.WriteFile(filepath.Join(repo, "detached.go"), []byte("package app\nfunc Det() {}\n"), 0o600); err != nil {
 		t.Fatalf("write detached.go: %v", err)
@@ -366,8 +367,11 @@ git_policy:
 	if code := RunGitPreCommitWithOptions(repo, &out, &errOut, opts); code != 0 {
 		t.Fatalf("protected mode RunGitPreCommit on confirmed detached HEAD expected exit 0, got %d (%q)", code, errOut.String())
 	}
-	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git merge other-feat`); dec != "deny" {
-		t.Fatalf("protected mode merge on detached HEAD expected deny, got %s", raw)
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git merge other-feat`); dec != "allow" {
+		t.Fatalf("protected mode merge on confirmed detached HEAD expected allow, got %s", raw)
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git checkout --detach && git merge other-feat`); dec != "deny" {
+		t.Fatalf("protected mode shell-detached merge expected deny, got %s", raw)
 	}
 	runGitTestCmd(t, repo, nil, "reset", "--hard", "HEAD")
 
@@ -1908,5 +1912,130 @@ func TestDefaultProtectedPolicyAllowsFeatureBranchCommitAndPush(t *testing.T) {
 	runGitTestCmd(t, repo, nil, "commit", "-m", "wip feature")
 	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git push origin feat/dev-work`); dec != "allow" {
 		t.Fatalf("expected ordinary feature-branch push to allow by default, got %s", raw)
+	}
+}
+
+func TestProtectedModeShouldGateMergeConsistentWithCommitOnDetachedHEAD(t *testing.T) {
+	clearPolicyEnv(t)
+
+	pol := EffectiveHookPolicy{
+		Mode:              config.GitPolicyModeProtected,
+		ProtectedBranches: []string{"main", "master"},
+	}
+
+	cases := []struct {
+		name     string
+		resolved *ResolvedGitTarget
+		wantGate bool
+	}{
+		{
+			name:     "nil_target_fails_closed",
+			resolved: nil,
+			wantGate: true,
+		},
+		{
+			name: "confirmed_detached_head_allowed",
+			resolved: &ResolvedGitTarget{
+				BranchState: BranchStateDetachedConfirmed,
+				BranchKnown: false,
+			},
+			wantGate: false,
+		},
+		{
+			name: "named_feature_branch_allowed",
+			resolved: &ResolvedGitTarget{
+				Branch:      "feat/collab",
+				BranchKnown: true,
+				BranchState: BranchStateNamed,
+			},
+			wantGate: false,
+		},
+		{
+			name: "named_protected_main_gated",
+			resolved: &ResolvedGitTarget{
+				Branch:      "main",
+				BranchKnown: true,
+				BranchState: BranchStateNamed,
+			},
+			wantGate: true,
+		},
+		{
+			name: "named_protected_master_gated",
+			resolved: &ResolvedGitTarget{
+				Branch:      "master",
+				BranchKnown: true,
+				BranchState: BranchStateNamed,
+			},
+			wantGate: true,
+		},
+		{
+			name: "unknown_or_ambiguous_branch_gated",
+			resolved: &ResolvedGitTarget{
+				BranchState: BranchStateUnknownOrAmbiguous,
+			},
+			wantGate: true,
+		},
+		{
+			name: "resolution_failed_gated",
+			resolved: &ResolvedGitTarget{
+				BranchState: BranchStateResolutionFailed,
+			},
+			wantGate: true,
+		},
+		{
+			name: "resolution_err_gated",
+			resolved: &ResolvedGitTarget{
+				BranchState:   BranchStateDetachedConfirmed,
+				ResolutionErr: "git resolution failed",
+			},
+			wantGate: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMerge := shouldGateMerge(pol, tc.resolved)
+			gotCommit := shouldGateCommit(pol, tc.resolved)
+			if gotMerge != tc.wantGate {
+				t.Fatalf("shouldGateMerge = %v, want %v", gotMerge, tc.wantGate)
+			}
+			if gotMerge != gotCommit {
+				t.Fatalf("shouldGateMerge (%v) != shouldGateCommit (%v) in protected mode", gotMerge, gotCommit)
+			}
+		})
+	}
+
+	// Legacy and strict modes still gate confirmed detached-HEAD merges.
+	for _, mode := range []string{config.GitPolicyModeLegacy, config.GitPolicyModeStrict} {
+		strictPol := EffectiveHookPolicy{
+			Mode:              mode,
+			ProtectedBranches: []string{"main", "master"},
+		}
+		det := &ResolvedGitTarget{BranchState: BranchStateDetachedConfirmed}
+		if !shouldGateMerge(strictPol, det) {
+			t.Fatalf("mode %s should still gate confirmed detached-HEAD merge", mode)
+		}
+	}
+
+	// End-to-end PreToolUse check on a real repo in confirmed detached HEAD vs protected branch.
+	repo := initTestRepo(t)
+	runGitTestCmd(t, repo, nil, "checkout", "-b", "other-feat")
+	if err := os.WriteFile(filepath.Join(repo, "other.go"), []byte("package app\nfunc Other() {}\n"), 0o600); err != nil {
+		t.Fatalf("write other.go: %v", err)
+	}
+	runGitTestCmd(t, repo, nil, "add", "other.go")
+	runGitTestCmd(t, repo, nil, "commit", "-m", "other feat")
+	runGitTestCmd(t, repo, nil, "checkout", "--detach", "main")
+
+	opts := HookOptions{
+		SessionsDir:      t.TempDir(),
+		PolicyConfigPath: filepath.Join(t.TempDir(), "absent-config.yaml"),
+	}
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git merge other-feat`); dec != "allow" {
+		t.Fatalf("protected mode confirmed detached-HEAD merge expected allow, got %s", raw)
+	}
+	runGitTestCmd(t, repo, nil, "checkout", "main")
+	if dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, `git merge other-feat`); dec != "deny" {
+		t.Fatalf("protected mode merge on main expected deny, got %s", raw)
 	}
 }

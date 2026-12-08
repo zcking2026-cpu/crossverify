@@ -31,6 +31,9 @@ type callKind uint8
 const (
 	callKindGeneric callKind = iota
 	callKindPrimary
+	callKindPeer
+	callKindDiscussion
+	callKindAdjudication
 	callKindRebuttal
 )
 
@@ -43,13 +46,16 @@ const (
 // so transient retries/failover by one primary worker cannot starve the second primary's
 // first attempt.
 type requestCallLimiter struct {
-	mu          sync.Mutex
-	limit       int64 // 0 = unlimited
-	used        atomic.Int64
-	slotBounded bool
-	primaryRem  int
-	rebuttalRem int
-	retryRem    int
+	mu              sync.Mutex
+	limit           int64 // 0 = unlimited
+	used            atomic.Int64
+	slotBounded     bool
+	primaryRem      int
+	peerRem         int
+	discussionRem   int
+	adjudicationRem int
+	rebuttalRem     int
+	retryRem        int
 }
 
 func newRequestCallLimiter(limit int) *requestCallLimiter {
@@ -89,6 +95,54 @@ func newRequestCallLimiterForPolicy(policy intel.ProjectReasoningPolicy, targetC
 	l.rebuttalRem = rSlots
 	l.retryRem = margin
 	l.adjustForTargetCountLocked(targetCount)
+	return l
+}
+
+// newDeepImproveCallLimiter partitions maxCalls into strictly non-overlapping Deep
+// Improvement Mode stage slots in deterministic priority order:
+//  1. primary_analysis (1 slot)
+//  2. peer_analysis (1 slot, ONLY when hasDistinctPeer)
+//  3. cross_model_discussion (1-2 slots when hasDistinctPeer)
+//  4. primary_adjudication (1 slot)
+//  5. retry_margin (any remaining headroom beyond initial stage slots)
+//
+// Initial stage slots NEVER compete with RetryMargin: failed/repaired turns consume
+// RetryMargin strictly and return ErrModelCallCapReached rather than starving later stages (F-011).
+func newDeepImproveCallLimiter(maxCalls int, hasDistinctPeer bool) *requestCallLimiter {
+	l := newRequestCallLimiter(maxCalls)
+	if maxCalls <= 0 {
+		return l
+	}
+	l.slotBounded = true
+	rem := maxCalls
+
+	// 1. primary_analysis (1 slot)
+	if rem > 0 {
+		l.primaryRem = 1
+		rem--
+	}
+	// 2. peer_analysis (1 slot if distinct peer family is available)
+	if hasDistinctPeer && rem > 0 {
+		l.peerRem = 1
+		rem--
+	}
+	// 3. cross_model_discussion (1 slot before adjudication; 2nd slot after adjudication is reserved)
+	if hasDistinctPeer && rem > 0 {
+		l.discussionRem = 1
+		rem--
+	}
+	// 4. primary_adjudication (1 slot)
+	if rem > 0 {
+		l.adjudicationRem = 1
+		rem--
+	}
+	// Extra discussion turn (2nd slot) before retry margin when peer exists and budget >= 5.
+	if hasDistinctPeer && rem > 0 {
+		l.discussionRem++
+		rem--
+	}
+	// 5. Remaining headroom becomes isolated RetryMargin.
+	l.retryRem = rem
 	return l
 }
 
@@ -215,6 +269,126 @@ func (l *requestCallLimiter) CanAcquireRebuttal() bool {
 		return true
 	}
 	return l.rebuttalRem > 0 || l.retryRem > 0
+}
+
+func (l *requestCallLimiter) TryAcquirePeer() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cur := l.used.Load()
+	if l.limit > 0 && cur >= l.limit {
+		return fmt.Errorf("%w: used %d/%d provider calls", engine.ErrModelCallCapReached, cur, l.limit)
+	}
+	if l.slotBounded {
+		if l.peerRem <= 0 {
+			return fmt.Errorf("%w: no remaining peer_analysis slot (used %d/%d)", engine.ErrModelCallCapReached, cur, l.limit)
+		}
+		l.peerRem--
+	}
+	l.used.Store(cur + 1)
+	return nil
+}
+
+func (l *requestCallLimiter) CanAcquirePeer() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limit > 0 && l.used.Load() >= l.limit {
+		return false
+	}
+	if !l.slotBounded {
+		return true
+	}
+	return l.peerRem > 0
+}
+
+func (l *requestCallLimiter) TryAcquireDiscussion() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cur := l.used.Load()
+	if l.limit > 0 && cur >= l.limit {
+		return fmt.Errorf("%w: used %d/%d provider calls", engine.ErrModelCallCapReached, cur, l.limit)
+	}
+	if l.slotBounded {
+		if l.discussionRem <= 0 {
+			return fmt.Errorf("%w: no remaining cross_model_discussion slot (used %d/%d)", engine.ErrModelCallCapReached, cur, l.limit)
+		}
+		l.discussionRem--
+	}
+	l.used.Store(cur + 1)
+	return nil
+}
+
+func (l *requestCallLimiter) CanAcquireDiscussion() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limit > 0 && l.used.Load() >= l.limit {
+		return false
+	}
+	if !l.slotBounded {
+		return true
+	}
+	return l.discussionRem > 0
+}
+
+func (l *requestCallLimiter) DiscussionSlotsRemaining() int {
+	if l == nil {
+		return 2
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limit > 0 && l.used.Load() >= l.limit {
+		return 0
+	}
+	if !l.slotBounded {
+		return 2
+	}
+	return l.discussionRem
+}
+
+func (l *requestCallLimiter) TryAcquireAdjudication() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cur := l.used.Load()
+	if l.limit > 0 && cur >= l.limit {
+		return fmt.Errorf("%w: used %d/%d provider calls", engine.ErrModelCallCapReached, cur, l.limit)
+	}
+	if l.slotBounded {
+		if l.adjudicationRem <= 0 {
+			return fmt.Errorf("%w: no remaining primary_adjudication slot (used %d/%d)", engine.ErrModelCallCapReached, cur, l.limit)
+		}
+		l.adjudicationRem--
+	}
+	l.used.Store(cur + 1)
+	return nil
+}
+
+func (l *requestCallLimiter) CanAcquireAdjudication() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limit > 0 && l.used.Load() >= l.limit {
+		return false
+	}
+	if !l.slotBounded {
+		return true
+	}
+	return l.adjudicationRem > 0
 }
 
 func (l *requestCallLimiter) Used() int {
@@ -626,6 +800,21 @@ func (ic *intelCoordinator) runSingleToolFreeTarget(
 			case callKindPrimary:
 				if isFirst {
 					return limiter.TryAcquirePrimary()
+				}
+				return limiter.TryAcquireRetry()
+			case callKindPeer:
+				if isFirst {
+					return limiter.TryAcquirePeer()
+				}
+				return limiter.TryAcquireRetry()
+			case callKindDiscussion:
+				if isFirst {
+					return limiter.TryAcquireDiscussion()
+				}
+				return limiter.TryAcquireRetry()
+			case callKindAdjudication:
+				if isFirst {
+					return limiter.TryAcquireAdjudication()
 				}
 				return limiter.TryAcquireRetry()
 			case callKindRebuttal:

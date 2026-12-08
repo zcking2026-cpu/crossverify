@@ -3416,13 +3416,14 @@ func Key() string { return "secret" }
 		t.Fatalf("SourcePaths = %v, want %v", n1.SourcePaths, wantPaths)
 	}
 	wantMeta := map[string]string{
-		"source_audit_id": "aud_001",
-		"decision_id":     "dec_auth_1",
-		"record_digest":   dec1.RecordDigest,
-		"digest_kind":     DigestKindStoredRecord,
-		"outcome":         "ACCEPT",
-		"recorded_at":     createdAt.UTC().Format(time.RFC3339),
-		"thread_id":       "thr_auth_1",
+		"source_audit_id":         "aud_001",
+		"decision_id":             "dec_auth_1",
+		"record_digest":           dec1.RecordDigest,
+		"digest_kind":             DigestKindStoredRecord,
+		"outcome":                 "ACCEPT",
+		"recorded_at":             createdAt.UTC().Format(time.RFC3339),
+		"thread_id":               "thr_auth_1",
+		"source_files_provenance": "unknown",
 	}
 	if !reflect.DeepEqual(n1.Metadata, wantMeta) {
 		t.Fatalf("Metadata = %+v, want %+v", n1.Metadata, wantMeta)

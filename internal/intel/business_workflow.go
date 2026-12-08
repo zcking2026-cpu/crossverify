@@ -54,20 +54,22 @@ type wfCalleeSite struct {
 }
 
 type wfDiscardedError struct {
-	Kind string // ignored_err | empty_catch | except_pass
-	Call string
-	Line int
+	Kind               string // ignored_err | empty_catch | except_pass
+	Call               string
+	Line               int
+	VerifiedExactError bool
 }
 
 type wfStatusMutation struct {
-	Entity      string
-	FieldName   string
-	FromState   string
-	ToState     string
-	IsDynamicTo bool
-	Line        int
-	Guarded     bool
-	GuardExpr   string
+	Entity          string
+	FieldName       string
+	FromState       string
+	ToState         string
+	IsDynamicTo     bool
+	EntityHeuristic bool
+	Line            int
+	Guarded         bool
+	GuardExpr       string
 }
 
 type wfRMWSite struct {
@@ -76,41 +78,50 @@ type wfRMWSite struct {
 }
 
 type wfFuncFact struct {
-	Key                 string
-	Name                string
-	Receiver            string
-	Module              string
-	Path                string
-	Line                int
-	EndLine             int
-	Lang                string
-	IsExported          bool
-	IsConstructor       bool
-	IsGetter            bool
-	IsHTTPHandler       bool
-	HTTPMethod          string
-	RoutePath           string
-	ReturnsError        bool
-	HasErrorProp        bool
-	HasTxBoundary       bool
-	HasRollbackOrComp   bool
-	HasIdempotencyGuard bool
-	HasLockOrCAS        bool
-	HasTimeout          bool
-	HasRetryOrRecovery  bool
-	StatusGuardExpr     string
-	StatusMutations     []wfStatusMutation
-	DiscardedErrors     []wfDiscardedError
-	WriteCalls          []wfCallSite
-	ReadCalls           []wfCallSite
-	OutboundHTTPCalls   []wfCallSite
-	RMWRaceMutations    []wfRMWSite
-	UncheckedAfterState []wfCallSite
+	Key                     string
+	Name                    string
+	Receiver                string
+	Module                  string
+	PkgKey                  string
+	Path                    string
+	Line                    int
+	EndLine                 int
+	Lang                    string
+	IsExported              bool
+	IsConstructor           bool
+	IsGetter                bool
+	IsHTTPHandler           bool
+	HTTPMethod              string
+	RoutePath               string
+	ParamTypes              []string
+	ReturnTypes             []string
+	ReturnsError            bool
+	HasErrorProp            bool
+	HasTxBoundary           bool
+	HasRollbackOrComp       bool
+	HasIdempotencyGuard     bool
+	HasLockOrCAS            bool
+	HasTimeout              bool
+	HasRetryOrRecovery      bool
+	StatusGuardExpr         string
+	StatusMutations         []wfStatusMutation
+	DiscardedErrors         []wfDiscardedError
+	WriteCalls              []wfCallSite
+	ReadCalls               []wfCallSite
+	OutboundHTTPCalls       []wfCallSite
+	ExternalServiceCalls    []wfCallSite
+	AsyncSites              []wfCallSite
+	RMWRaceMutations        []wfRMWSite
+	UncheckedAfterState     []wfCallSite
 	RawCalls                []string
 	LocalCallees            []string
 	LocalCalleeSites        []wfCalleeSite
 	HasUnresolvedCall       bool
 	HasInterfaceCall        bool
+	HasDynamicCall          bool
+	HasDynamicStateMutation bool
+	HasAsyncBoundary        bool
+	HasExternalServiceCall  bool
 	HasAmbiguousControlFlow bool
 	FromGoAST               bool
 	Stale                   bool
@@ -119,6 +130,7 @@ type wfFuncFact struct {
 type wfEnumFact struct {
 	Name         string
 	Module       string
+	PkgKey       string
 	Path         string
 	Line         int
 	Lang         string
@@ -130,6 +142,7 @@ type wfEnumFact struct {
 type wfEntityFact struct {
 	Name         string
 	Module       string
+	PkgKey       string
 	Path         string
 	Line         int
 	Lang         string
@@ -139,21 +152,69 @@ type wfEntityFact struct {
 	FromGoAST    bool
 }
 
+type goFuncSig struct {
+	params  []string
+	results []string
+}
+
+type goStructInfo struct {
+	fields   map[string]string
+	embedded []string
+}
+
+type goInterfaceInfo struct {
+	methods     map[string]goFuncSig
+	hasEmbedded bool
+}
+
+type goFileImport struct {
+	importPath    string
+	explicitAlias bool
+}
+
+type goPackageInfo struct {
+	pkgKey                    string
+	module                    string
+	pkgName                   string
+	interfaces                map[string]goInterfaceInfo
+	structs                   map[string]goStructInfo
+	funcs                     map[string]goFuncSig
+	methods                   map[string]goFuncSig // TypeName.MethodName -> sig
+	pkgVars                   map[string]string
+	pkgVarHasHTTPTimeout      map[string]bool
+	structFieldHasHTTPTimeout map[string]bool // StructType.FieldName -> true
+	definedTypes              map[string]bool
+	declaredIdents            map[string]bool
+}
+
 type wfWorkspaceState struct {
-	coverageIncomplete bool
-	scannedFiles       int
-	staleFiles         map[string]bool
-	fileLineCounts     map[string]int
-	funcsByKey         map[string]*wfFuncFact
-	funcsByName        map[string][]*wfFuncFact
-	funcsByModuleName  map[string][]*wfFuncFact
-	entities           []*wfEntityFact
-	enums              []*wfEnumFact
-	transitions        []wfTransitionFact
-	interfaceTypes     map[string]bool
-	abstained          map[string]bool
-	warnings           []string
-	nextBranchGroupID  int
+	coverageIncomplete      bool
+	scannedFiles            int
+	staleFiles              map[string]bool
+	fileLineCounts          map[string]int
+	funcsByKey              map[string]*wfFuncFact
+	funcsByName             map[string][]*wfFuncFact
+	funcsByModuleName       map[string][]*wfFuncFact
+	entities                []*wfEntityFact
+	enums                   []*wfEnumFact
+	transitions             []wfTransitionFact
+	interfaceTypes          map[string]bool
+	pkgInterfaces           map[string]map[string]bool
+	goPackages              map[string]*goPackageInfo
+	abstained               map[string]bool
+	abstainedReasons        map[string]string
+	warnings                []string
+	nextBranchGroupID       int
+	scannedByLanguage       map[string]int
+	parseFailuresTotal      int
+	parseFailuresByLang     map[string]int
+	unresolvedCallSiteCount int
+	interfaceCallCount      int
+	dynamicCallCount        int
+	asyncBoundaryCount      int
+	externalServiceCount    int
+	truncatedChainCount     int
+	outputTruncated         bool
 }
 
 func (st *wfWorkspaceState) allocBranchGroupID() int {
@@ -162,26 +223,78 @@ func (st *wfWorkspaceState) allocBranchGroupID() int {
 }
 
 type wfTransitionFact struct {
-	Entity        string
-	FieldName     string
-	FromState     string
-	ToState       string
-	IsDynamicTo   bool
-	TriggerSymbol string
-	GuardSummary  string
-	Module        string
-	Path          string
-	Line          int
-	Lang          string
-	Guarded       bool
-	FromGoAST     bool
+	Entity          string
+	FieldName       string
+	FromState       string
+	ToState         string
+	IsDynamicTo     bool
+	EntityHeuristic bool
+	FuncKey         string
+	TriggerSymbol   string
+	GuardSummary    string
+	Module          string
+	Path            string
+	Line            int
+	Lang            string
+	Guarded         bool
+	FromGoAST       bool
 }
 
 func (st *wfWorkspaceState) abstain(detector string) {
+	st.abstainReason(detector, "")
+}
+
+func (st *wfWorkspaceState) abstainReason(detector, reason string) {
 	if st.abstained == nil {
 		st.abstained = map[string]bool{}
 	}
 	st.abstained[detector] = true
+	if reason == "" {
+		return
+	}
+	if st.abstainedReasons == nil {
+		st.abstainedReasons = map[string]string{}
+	}
+	if existing, ok := st.abstainedReasons[detector]; !ok || existing == "" {
+		st.abstainedReasons[detector] = reason
+	}
+}
+
+func (st *wfWorkspaceState) recordParseFailure(lang string) {
+	st.coverageIncomplete = true
+	st.parseFailuresTotal++
+	if lang == "" {
+		lang = "unknown"
+	}
+	if st.parseFailuresByLang == nil {
+		st.parseFailuresByLang = map[string]int{}
+	}
+	st.parseFailuresByLang[lang]++
+}
+
+func (st *wfWorkspaceState) ensureGoPackage(pkgKey, modDir, pkgName string) *goPackageInfo {
+	if st.goPackages == nil {
+		st.goPackages = map[string]*goPackageInfo{}
+	}
+	if pkg, ok := st.goPackages[pkgKey]; ok {
+		return pkg
+	}
+	pkg := &goPackageInfo{
+		pkgKey:                    pkgKey,
+		module:                    modDir,
+		pkgName:                   pkgName,
+		interfaces:                map[string]goInterfaceInfo{},
+		structs:                   map[string]goStructInfo{},
+		funcs:                     map[string]goFuncSig{},
+		methods:                   map[string]goFuncSig{},
+		pkgVars:                   map[string]string{},
+		pkgVarHasHTTPTimeout:      map[string]bool{},
+		structFieldHasHTTPTimeout: map[string]bool{},
+		definedTypes:              map[string]bool{},
+		declaredIdents:            map[string]bool{},
+	}
+	st.goPackages[pkgKey] = pkg
+	return pkg
 }
 
 func isWorkflowCodeFile(relPath string) bool {
@@ -191,6 +304,39 @@ func isWorkflowCodeFile(relPath string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func isUnsupportedWorkflowCodeFile(relPath string) bool {
+	ext := strings.ToLower(path.Ext(normalizeSlashPath(relPath)))
+	switch ext {
+	case ".java", ".kt", ".kts", ".scala", ".groovy",
+		".rs", ".rb", ".cs", ".fs", ".vb", ".php",
+		".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+		".sql", ".proto", ".graphql", ".gql",
+		".ex", ".exs", ".erl", ".hrl", ".hs", ".clj", ".cljs",
+		".lua", ".r", ".jl", ".dart", ".zig", ".nim",
+		".pl", ".pm", ".sh", ".bash", ".zsh", ".ps1",
+		".vue", ".svelte", ".astro", ".sol":
+		return true
+	default:
+		return false
+	}
+}
+
+func workflowFileLanguage(relPath string) string {
+	ext := strings.ToLower(path.Ext(normalizeSlashPath(relPath)))
+	switch ext {
+	case ".go":
+		return "go"
+	case ".ts", ".tsx", ".mts", ".cts":
+		return "typescript"
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return "javascript"
+	case ".py":
+		return "python"
+	default:
+		return strings.TrimPrefix(ext, ".")
 	}
 }
 
@@ -232,30 +378,63 @@ func AnalyzeBusinessWorkflows(
 	g *types.ProjectKnowledgeGraph,
 	focusPaths []string,
 ) *types.BusinessWorkflowMap {
-	res := &types.BusinessWorkflowMap{}
+	cov := &types.WorkflowScanCoverage{}
+	res := &types.BusinessWorkflowMap{
+		ScanCoverage: cov,
+	}
 	if sb == nil || g == nil {
 		res.CoverageIncomplete = true
 		res.Warnings = []string{"sandbox or knowledge graph unavailable"}
 		return res
 	}
 
+	sensitiveFocusCount := 0
+	for _, raw := range focusPaths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		norm := normalizeSlashPath(trimmed)
+		if norm == "" || sb.IsSensitivePath(norm) || sb.IsSensitivePath(trimmed) {
+			sensitiveFocusCount++
+		}
+	}
 	safeFocus, hadSensitiveFocus := normalizeQueryTargetPaths(sb, focusPaths)
+	if hadSensitiveFocus && sensitiveFocusCount == 0 {
+		sensitiveFocusCount = 1
+	}
 	if hadSensitiveFocus {
 		res.Warnings = appendUniqueWarning(res.Warnings, "filtered sensitive focus path from business workflow analysis")
 	}
+
+	unpurgedSensitiveInGraph := 0
+	for gp := range g.Files {
+		norm := normalizeSlashPath(gp)
+		if norm != "" && sb.IsSensitivePath(norm) {
+			unpurgedSensitiveInGraph++
+		}
+	}
+
 	if len(focusPaths) > 0 && len(safeFocus) == 0 {
+		cov.SkippedByDenyCount = sensitiveFocusCount + g.PurgedDeniedCount + unpurgedSensitiveInGraph
+		res.CoverageIncomplete = true
 		res.Warnings = appendUniqueWarning(res.Warnings, "no valid non-sensitive focus paths remained after filtering")
 		return res
 	}
 
 	st := &wfWorkspaceState{
-		staleFiles:        map[string]bool{},
-		fileLineCounts:    map[string]int{},
-		funcsByKey:        map[string]*wfFuncFact{},
-		funcsByName:       map[string][]*wfFuncFact{},
-		funcsByModuleName: map[string][]*wfFuncFact{},
-		interfaceTypes:    map[string]bool{},
-		abstained:         map[string]bool{},
+		staleFiles:          map[string]bool{},
+		fileLineCounts:      map[string]int{},
+		funcsByKey:          map[string]*wfFuncFact{},
+		funcsByName:         map[string][]*wfFuncFact{},
+		funcsByModuleName:   map[string][]*wfFuncFact{},
+		interfaceTypes:      map[string]bool{},
+		pkgInterfaces:       map[string]map[string]bool{},
+		goPackages:          map[string]*goPackageInfo{},
+		abstained:           map[string]bool{},
+		abstainedReasons:    map[string]string{},
+		scannedByLanguage:   map[string]int{},
+		parseFailuresByLang: map[string]int{},
 	}
 
 	if !g.Complete || !g.AuthoritativeEnumeration || g.HintOnly || g.DenyPolicyDigest != sb.DenyPolicyDigest() {
@@ -267,7 +446,8 @@ func AnalyzeBusinessWorkflows(
 		}
 	}
 
-	entries, truncated, walkErr := sb.WalkWorkspaceFiles(maxWorkflowScanFiles)
+	entries, walkStats, walkErr := sb.WalkWorkspaceFilesWithStats(maxWorkflowScanFiles)
+	truncated := walkStats.TruncatedByBudget
 	if walkErr != nil {
 		st.coverageIncomplete = true
 		st.warnings = appendUniqueWarning(st.warnings, "live workspace walk failed during business workflow analysis")
@@ -277,12 +457,21 @@ func AnalyzeBusinessWorkflows(
 		st.warnings = appendUniqueWarning(st.warnings, "workspace file walk truncated at 250-file budget")
 	}
 
+	cov.SkippedByDenyCount = walkStats.ObservedDeniedCount + sensitiveFocusCount + g.PurgedDeniedCount + unpurgedSensitiveInGraph
+	cov.DeniedSubtreePruned = walkStats.DeniedSubtreePruned
+	if cov.SkippedByDenyCount > 0 || cov.DeniedSubtreePruned || g.PurgedDeniedCount > 0 {
+		st.coverageIncomplete = true
+		st.warnings = appendUniqueWarning(st.warnings, "workflow scan excluded sensitive file(s) or directory subtree(s) under active deny policy")
+	}
+
+	allCandidates := map[string]bool{}
 	walkCodeSet := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		norm := normalizeSlashPath(e.RelPath)
 		if norm == "" || norm == "." || sb.IsSensitivePath(norm) {
 			continue
 		}
+		allCandidates[norm] = true
 		if isWorkflowCodeFile(norm) {
 			walkCodeSet[norm] = true
 		}
@@ -290,16 +479,40 @@ func AnalyzeBusinessWorkflows(
 			st.coverageIncomplete = true
 		}
 	}
-	if !truncated && walkErr == nil {
-		for p, fs := range g.Files {
-			norm := normalizeSlashPath(p)
-			if norm == "" || sb.IsSensitivePath(norm) || !isWorkflowCodeFile(norm) {
+	for p := range g.Files {
+		norm := normalizeSlashPath(p)
+		if norm == "" || norm == "." || sb.IsSensitivePath(norm) {
+			continue
+		}
+		allCandidates[norm] = true
+		if !truncated && walkErr == nil && isWorkflowCodeFile(norm) && !walkCodeSet[norm] {
+			st.coverageIncomplete = true
+		}
+	}
+	for _, fp := range safeFocus {
+		norm := normalizeSlashPath(fp)
+		if norm != "" && norm != "." && !sb.IsSensitivePath(norm) && path.Ext(norm) != "" {
+			allCandidates[norm] = true
+		}
+	}
+
+	eligibleCode := map[string]bool{}
+	candKeys := make([]string, 0, len(allCandidates))
+	for p := range allCandidates {
+		candKeys = append(candKeys, p)
+	}
+	sort.Strings(candKeys)
+	for _, norm := range candKeys {
+		if isUnsupportedWorkflowCodeFile(norm) {
+			cov.UnsupportedLanguageFileCount++
+			continue
+		}
+		if isWorkflowCodeFile(norm) {
+			if isWorkflowTestFile(norm) {
+				cov.SkippedTestOrGeneratedCount++
 				continue
 			}
-			_ = fs
-			if !walkCodeSet[norm] {
-				st.coverageIncomplete = true
-			}
+			eligibleCode[norm] = true
 		}
 	}
 
@@ -362,11 +575,14 @@ func AnalyzeBusinessWorkflows(
 	for _, e := range entries {
 		addScanPath(e.RelPath)
 	}
-	for gp := range g.Files {
-		norm := normalizeSlashPath(gp)
-		if isWorkflowCodeFile(norm) && !isWorkflowTestFile(norm) && !sb.IsSensitivePath(norm) && !inScan[norm] {
+	for norm := range eligibleCode {
+		if !inScan[norm] {
+			cov.SkippedByBudgetCount++
 			st.coverageIncomplete = true
 		}
+	}
+	if truncated && cov.SkippedByBudgetCount == 0 {
+		cov.SkippedByBudgetCount = 1
 	}
 
 	type scannedPayload struct {
@@ -374,41 +590,59 @@ func AnalyzeBusinessWorkflows(
 		data []byte
 		sha  string
 	}
-	payloads := make([]scannedPayload, 0, len(scanList))
+	var goPayloads []wfGoSourcePayload
+	var otherPayloads []scannedPayload
 	for _, rel := range scanList {
 		data, sha, relSlash, tooLarge, rerr := sb.ReadWorkspaceBytesLimited(rel, maxWorkflowFileBytes)
 		if rerr != nil {
+			cov.SkippedUnreadableCount++
 			st.coverageIncomplete = true
 			st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("unreadable file %s skipped", rel))
 			continue
 		}
 		if tooLarge {
+			cov.SkippedBySizeCount++
 			st.coverageIncomplete = true
 			st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("skipped oversized file %s (>256KiB)", rel))
 			continue
 		}
 		norm := normalizeSlashPath(relSlash)
 		if isGeneratedWorkflowFile(norm, data) {
+			cov.SkippedTestOrGeneratedCount++
 			continue
 		}
 		fs, indexed := g.Files[norm]
 		if !indexed || !fs.ContentDigestVerified || fs.Stale || fs.HintReused || fs.ContentSHA256 == "" || fs.ContentSHA256 != sha {
 			st.coverageIncomplete = true
 			st.staleFiles[norm] = true
+			cov.StaleFileCount++
 		}
 		st.scannedFiles++
+		lang := workflowFileLanguage(norm)
+		st.scannedByLanguage[lang]++
 		st.fileLineCounts[norm] = 1 + strings.Count(string(data), "\n")
-		payloads = append(payloads, scannedPayload{path: norm, data: data, sha: sha})
+		if strings.EqualFold(path.Ext(norm), ".go") {
+			goPayloads = append(goPayloads, wfGoSourcePayload{
+				path:  norm,
+				data:  data,
+				stale: st.staleFiles[norm],
+			})
+		} else {
+			otherPayloads = append(otherPayloads, scannedPayload{path: norm, data: data, sha: sha})
+		}
 	}
 
-	// 3. Parse every scanned file cleanly into unified facts.
-	for _, p := range payloads {
+	// 3. Parse every scanned file cleanly into unified facts (2-pass Go AST for same-package visibility).
+	if len(goPayloads) > 0 {
+		st.extractAllGoWorkflowFacts(goPayloads)
+	}
+	for _, p := range otherPayloads {
 		ext := strings.ToLower(path.Ext(p.path))
 		switch ext {
-		case ".go":
-			st.extractGoWorkflowFacts(p.path, p.data, st.staleFiles[p.path])
-		case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
-			st.extractTSJSWorkflowFacts(p.path, p.data, st.staleFiles[p.path])
+		case ".ts", ".tsx", ".mts", ".cts":
+			st.extractTSJSWorkflowFacts(p.path, p.data, "typescript", st.staleFiles[p.path])
+		case ".js", ".jsx", ".mjs", ".cjs":
+			st.extractTSJSWorkflowFacts(p.path, p.data, "javascript", st.staleFiles[p.path])
 		case ".py":
 			st.extractPythonWorkflowFacts(p.path, p.data, st.staleFiles[p.path])
 		}
@@ -417,11 +651,55 @@ func AnalyzeBusinessWorkflows(
 	// Link resolved local calls across inspected functions.
 	st.resolveLocalCallees()
 
+	// Finalize completeness flags & warnings before gap detection so absence detectors respect all coverage gaps.
+	if cov.UnsupportedLanguageFileCount > 0 {
+		st.coverageIncomplete = true
+		st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("skipped %d unsupported-language source file(s); cross-language workflow paths may be incomplete", cov.UnsupportedLanguageFileCount))
+	}
+	if st.parseFailuresTotal > 0 {
+		st.coverageIncomplete = true
+		st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("encountered %d syntax/parse anomaly across scanned files; coverage is incomplete", st.parseFailuresTotal))
+	}
+	if cov.SkippedByBudgetCount > 0 {
+		st.coverageIncomplete = true
+		st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("workflow scan budget (%d files) skipped %d additional candidate file(s)", maxWorkflowScanFiles, cov.SkippedByBudgetCount))
+	}
+	if cov.SkippedByDenyCount > 0 || cov.DeniedSubtreePruned || g.PurgedDeniedCount > 0 ||
+		cov.UnsupportedLanguageFileCount > 0 || st.parseFailuresTotal > 0 ||
+		cov.SkippedByBudgetCount > 0 || cov.SkippedBySizeCount > 0 || cov.SkippedUnreadableCount > 0 {
+		st.coverageIncomplete = true
+	}
+
 	// 4. Assemble Entities, StateTransitions, Workflows, and 7 Gaps.
 	entities := st.buildBusinessEntities(safeFocus)
 	transitions := st.buildBusinessStateTransitions(safeFocus)
 	workflows := st.buildBusinessWorkflows(sb, g, safeFocus)
-	gaps := st.detectWorkflowGaps(sb, g, safeFocus)
+	gaps := st.detectWorkflowGaps(sb, g, safeFocus, workflows)
+
+	cov.ScannedFileCount = st.scannedFiles
+	if len(st.scannedByLanguage) > 0 {
+		cov.ScannedByLanguage = st.scannedByLanguage
+	}
+	cov.TotalCandidateFiles = cov.ScannedFileCount +
+		cov.SkippedTestOrGeneratedCount +
+		cov.SkippedByBudgetCount +
+		cov.SkippedBySizeCount +
+		cov.SkippedUnreadableCount +
+		cov.UnsupportedLanguageFileCount
+	cov.ParseFailuresTotal = st.parseFailuresTotal
+	if len(st.parseFailuresByLang) > 0 {
+		cov.ParseFailuresByLanguage = st.parseFailuresByLang
+	}
+	cov.UnresolvedCallSiteCount = st.unresolvedCallSiteCount
+	cov.InterfaceCallCount = st.interfaceCallCount
+	cov.DynamicCallCount = st.dynamicCallCount
+	cov.AsyncBoundaryCount = st.asyncBoundaryCount
+	cov.ExternalServiceCallCount = st.externalServiceCount
+	cov.TruncatedChainCount = st.truncatedChainCount
+	cov.OutputTruncated = st.outputTruncated
+	if len(st.abstainedReasons) > 0 {
+		cov.AbstainedByDetector = cloneStringMap(st.abstainedReasons)
+	}
 
 	res.Entities = entities
 	res.StateTransitions = transitions
@@ -468,7 +746,9 @@ var wfRecoveryStateTokens = []string{
 var wfPersistenceOrExternalCallNames = map[string]bool{
 	"save": true, "create": true, "insert": true, "update": true, "delete": true,
 	"exec": true, "execute": true, "execcontext": true, "writefile": true,
-	"publish": true, "charge": true, "refund": true, "transfer": true,
+	"publish": true, "publish_event": true, "produce": true, "enqueue": true,
+	"sendmessage": true, "send_message": true,
+	"charge": true, "refund": true, "transfer": true,
 	"persist": true, "debit": true, "credit": true, "upsert": true,
 	"post": true, "put": true,
 }
@@ -492,7 +772,7 @@ var wfKnownBenignCallPrefixes = map[string]bool{
 	"filepath": true, "json": true, "log": true, "slog": true, "context": true,
 	"unicode": true, "utf8": true, "regexp": true, "io": true, "http": true,
 	"console": true, "JSON": true, "Math": true, "Object": true, "Array": true,
-	"String": true, "Number": true, "Date": true, "Promise": true, "Map": true,
+	"String": true, "Number": true, "Date": true, "Map": true,
 	"Set": true, "Error": true, "TypeError": true, "ValueError": true,
 	"RuntimeError": true, "KeyError": true, "logging": true, "typing": true,
 	"dataclasses": true, "enum": true,
@@ -504,7 +784,7 @@ var wfKnownBenignCallNames = map[string]bool{
 	"println": true, "close": true, "str": true, "int": true, "float": true,
 	"bool": true, "list": true, "dict": true, "set": true, "tuple": true,
 	"sorted": true, "enumerate": true, "range": true, "isinstance": true,
-	"hasattr": true, "getattr": true, "setattr": true, "super": true,
+	"hasattr": true, "super": true,
 	"type": true, "parseint": true, "parsefloat": true, "trim": true,
 	"tolowercase": true, "touppercase": true, "push": true, "join": true,
 	"split": true, "slice": true, "map": true, "filter": true, "reduce": true,
@@ -652,7 +932,10 @@ func clearGetterFlagIfMutating(ff *wfFuncFact) {
 		if !strings.HasPrefix(lowOC, "http.get") &&
 			!strings.HasPrefix(lowOC, "requests.get") &&
 			!strings.HasPrefix(lowOC, "httpx.get") &&
-			!strings.HasPrefix(lowOC, "axios.get") {
+			!strings.HasPrefix(lowOC, "axios.get") &&
+			!strings.HasPrefix(lowOC, "got.get") &&
+			!strings.HasPrefix(lowOC, "resty.get") &&
+			!strings.HasPrefix(lowOC, "fasthttp.get") {
 			hasMutatingHTTP = true
 			break
 		}
@@ -778,21 +1061,26 @@ func isWriteSideEffectName(fullCall, leafName string) bool {
 	if lowLeaf == "encode" || lowLeaf == "marshal" || lowLeaf == "writestring" || lowLeaf == "writebyte" || lowLeaf == "writeheader" {
 		return false
 	}
-	if lowLeaf == "fetch" {
+	if lowLeaf == "fetch" || lowFull == "got" {
 		return true
 	}
-	if strings.HasPrefix(lowFull, "http.post") || strings.HasPrefix(lowFull, "http.do") ||
+	if strings.HasPrefix(lowFull, "http.post") || strings.HasPrefix(lowFull, "http.postform") || strings.HasPrefix(lowFull, "http.do") ||
 		strings.HasPrefix(lowFull, "requests.post") || strings.HasPrefix(lowFull, "requests.put") ||
-		strings.HasPrefix(lowFull, "httpx.post") || strings.HasPrefix(lowFull, "httpx.put") {
+		strings.HasPrefix(lowFull, "httpx.post") || strings.HasPrefix(lowFull, "httpx.put") ||
+		strings.HasPrefix(lowFull, "axios.post") || strings.HasPrefix(lowFull, "axios.put") ||
+		strings.HasPrefix(lowFull, "got.post") || strings.HasPrefix(lowFull, "got.put") ||
+		strings.HasPrefix(lowFull, "undici.request") || strings.HasPrefix(lowFull, "undici.fetch") ||
+		strings.HasPrefix(lowFull, "fasthttp.do") || strings.HasPrefix(lowFull, "fasthttp.post") ||
+		strings.HasPrefix(lowFull, "resty.") {
 		return true
 	}
 	if lowLeaf == "do" && hasDot {
-		return strings.Contains(lowFull, "http.") || strings.Contains(lowFull, "client.") || strings.Contains(lowFull, "gateway.") || strings.Contains(lowFull, "api.")
+		return strings.Contains(lowFull, "http.") || strings.Contains(lowFull, "client.") || strings.Contains(lowFull, "gateway.") || strings.Contains(lowFull, "api.") || strings.Contains(lowFull, "fasthttp.")
 	}
 	if hasDot && wfPersistenceOrExternalCallNames[lowLeaf] {
 		return true
 	}
-	for _, pref := range []string{"save", "insert", "update", "charge", "refund", "transfer", "publish", "upsert", "writefile"} {
+	for _, pref := range []string{"save", "insert", "update", "charge", "refund", "transfer", "publish", "upsert", "writefile", "produce", "enqueue", "sendmessage"} {
 		if strings.HasPrefix(lowLeaf, pref) && len(lowLeaf) > len(pref) {
 			return true
 		}
@@ -806,7 +1094,9 @@ func isWriteSideEffectName(fullCall, leafName string) bool {
 func isReadStoreCallName(fullCall, leafName string) bool {
 	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
 	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
-	if strings.HasPrefix(lowFull, "http.get") || strings.HasPrefix(lowFull, "requests.get") || strings.HasPrefix(lowFull, "httpx.get") {
+	if strings.HasPrefix(lowFull, "http.get") || strings.HasPrefix(lowFull, "requests.get") ||
+		strings.HasPrefix(lowFull, "httpx.get") || strings.HasPrefix(lowFull, "got.get") ||
+		strings.HasPrefix(lowFull, "fasthttp.get") || strings.HasPrefix(lowFull, "resty.get") {
 		return false
 	}
 	if strings.HasPrefix(lowFull, "r.header.") || strings.HasPrefix(lowFull, "os.getenv") || strings.HasPrefix(lowFull, "flags.") {
@@ -827,18 +1117,71 @@ func isReadStoreCallName(fullCall, leafName string) bool {
 func isOutboundHTTPClientCall(fullCall, leafName string) bool {
 	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
 	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
-	if lowLeaf == "fetch" {
+	if lowLeaf == "fetch" || lowFull == "got" {
 		return true
 	}
 	for _, pat := range []string{
-		"http.get", "http.post", "http.head", "http.do", "http.defaultclient",
+		"http.get", "http.post", "http.postform", "http.head", "http.do", "http.defaultclient",
 		"requests.get", "requests.post", "requests.put", "requests.delete", "requests.patch", "requests.request",
 		"httpx.get", "httpx.post", "httpx.put", "httpx.delete", "httpx.patch", "httpx.request",
 		"axios.get", "axios.post", "axios.put", "axios.delete", "axios.patch",
+		"got.get", "got.post", "got.put", "got.delete", "got.patch", "got.head", "got.extend",
+		"undici.request", "undici.fetch", "undici.stream",
+		"resty.new", "fasthttp.do", "fasthttp.dotimeout", "fasthttp.get", "fasthttp.post",
+		"aiohttp.clientsession",
 	} {
 		if strings.HasPrefix(lowFull, pat) {
 			return true
 		}
+	}
+	return false
+}
+
+func isExternalServiceSDKCall(fullCall, leafName, recvType string) bool {
+	if isOutboundHTTPClientCall(fullCall, leafName) {
+		return true
+	}
+	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
+	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
+	lowRecv := strings.ToLower(strings.TrimSpace(recvType))
+	if strings.HasPrefix(lowFull, "aws.") && (lowLeaf == "string" || lowLeaf == "int" || lowLeaf == "int64" || lowLeaf == "bool" || lowLeaf == "float64") {
+		return false
+	}
+	for _, sdk := range []string{
+		"grpc.", "kafka.", "nats.", "sqs.", "pubsub.", "redis.", "stripe.", "aws.",
+		"resty.", "fasthttp.", "undici.", "got.", "aiohttp.", "sarama.", "sqsclient.",
+		"stripeclient.", "rdb.", "nc.", "s3.", "sns.", "dynamodb.",
+	} {
+		if strings.HasPrefix(lowFull, sdk) {
+			return true
+		}
+	}
+	for _, tok := range []string{"grpc", "kafka", "nats", "sqs", "pubsub", "redis", "stripe", "aws", "resty", "fasthttp", "aiohttp"} {
+		if strings.Contains(lowRecv, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAsyncBoundaryCallName(fullCall, leafName string) bool {
+	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
+	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
+	switch lowFull {
+	case "promise.all", "promise.race", "promise.allsettled", "promise.any",
+		"settimeout", "setinterval", "setimmediate",
+		"asyncio.create_task", "asyncio.gather", "asyncio.ensure_future",
+		"threading.thread":
+		return true
+	}
+	if lowLeaf == "add_task" || lowLeaf == "apply_async" || lowLeaf == "delay" {
+		return strings.Contains(lowFull, ".")
+	}
+	if lowLeaf == "emit" && strings.Contains(lowFull, ".") {
+		return true
+	}
+	if strings.Contains(lowFull, "celery") || strings.Contains(lowFull, "backgroundtasks") || strings.Contains(lowFull, "eventemitter") {
+		return true
 	}
 	return false
 }
@@ -852,6 +1195,12 @@ func isStdHTTPOrCtxParam(rootIdent, paramType string) bool {
 }
 
 func isBenignOrHandledCall(fullCall, leafName string, paramNames map[string]bool) bool {
+	if isAsyncBoundaryCallName(fullCall, leafName) || isExternalServiceSDKCall(fullCall, leafName, "") {
+		return false
+	}
+	if strings.EqualFold(fullCall, "Promise.resolve") || strings.EqualFold(fullCall, "Promise.reject") {
+		return true
+	}
 	if dot := strings.IndexByte(fullCall, '.'); dot > 0 {
 		prefix := fullCall[:dot]
 		if wfKnownBenignCallPrefixes[prefix] || wfKnownBenignCallPrefixes[strings.ToLower(prefix)] {

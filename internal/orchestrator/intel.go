@@ -240,7 +240,7 @@ func (ic *intelCoordinator) ProjectWithHost(
 	case transport.ProjectActionImpact:
 		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, hostClientName, explicitReasoningDepth, adaptivePlan, onProgress)
 	case transport.ProjectActionImprove:
-		resp, rerr = ic.projectImprove(ctx, sb, pol, normReq)
+		resp, rerr = ic.projectImprove(ctx, sb, pol, normReq, hostClientName, onProgress)
 	default:
 		return nil, fmt.Errorf("unsupported project action %q", normReq.Action)
 	}
@@ -255,10 +255,13 @@ func (ic *intelCoordinator) ProjectWithHost(
 		switch normReq.Action {
 		case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact, transport.ProjectActionImprove:
 			resp.DeveloperSummary = buildProjectDeveloperSummary(resp)
+			if normReq.Action == transport.ProjectActionUnderstand && resp.Understanding != nil && resp.DeveloperSummary != nil {
+				applyUnderstandingTallyToDeveloperSummary(resp.DeveloperSummary, tallyUnderstandingClaims(*resp.Understanding))
+			}
 		}
 	}
 	if normReq.Detail == "compact" {
-		resp = compactProjectResponse(resp)
+		resp = CompactProjectResponse(resp)
 	}
 	return resp, nil
 }
@@ -918,7 +921,10 @@ func (ic *intelCoordinator) projectUnderstand(
 		if !policy.AllowDegrade || ctx.Err() != nil {
 			return nil, merr
 		}
-		degSummary, degLayers, degWarn := buildAdaptiveDegradedSummary(req, policy, staticDurMs, len(understanding.ConfirmedFacts), limiter.Used(), merr)
+		uTally := tallyUnderstandingClaims(understanding)
+		degSummary, degLayers, degWarn := buildAdaptiveDegradedSummary(req, policy, staticDurMs, uTally.staticConfirmedCount, limiter.Used(), merr)
+		degSummary.StaticFactCount = uTally.staticFactCount
+		degSummary.StaticInferredCount = uTally.staticInferredCount
 		resp.ModelReasoning = degSummary
 		resp.ReasoningTrace = degLayers
 		resp.Warnings = appendUniqueWarnings(resp.Warnings, modelWarns...)
@@ -1123,6 +1129,8 @@ func (ic *intelCoordinator) projectImprove(
 	sb *sandbox.Sandbox,
 	pol *config.ResolvedWorkspacePolicy,
 	req transport.ProjectRequest,
+	hostClientName string,
+	onProgress engine.ProgressCallback,
 ) (*transport.ProjectResponse, error) {
 	staticStart := time.Now()
 	// Strictly read-only: never persist graph or write locks/files on disk (F-010).
@@ -1134,7 +1142,7 @@ func (ic *intelCoordinator) projectImprove(
 	warnings = appendUniqueWarnings(warnings, csi.warnings...)
 	suppressInvalidAuthoritativeDecisionNodes(graph, csi.refs, csi.authoritativeDecisionNodeIDs, csi.authoritativeAuditIDs)
 
-	rep, err := intel.RunImprovementScan(sb, graph, intel.ImproveOptions{
+	opts := intel.ImproveOptions{
 		FocusPaths:          req.FocusPaths,
 		MaxItems:            req.MaxOpportunities,
 		MaxFiles:            req.MaxFiles,
@@ -1142,13 +1150,30 @@ func (ic *intelCoordinator) projectImprove(
 		RejectionMemory:     csi.rejectionMemory,
 		AcceptedMemory:      csi.acceptedMemory,
 		HistoricalTradeoffs: csi.historicalTradeoffs,
-	})
+	}
+	rep, err := intel.RunImprovementScan(sb, graph, opts)
 	if err != nil {
 		return nil, err
+	}
+	if csi.baselineDriftCount > 0 || len(csi.unimplementedBaselineReqs) > 0 || len(csi.baselineDriftItems) > 0 {
+		rep.KnowledgeQuality.BaselineDriftCount = csi.baselineDriftCount
+		rep.KnowledgeQuality.UnimplementedBaselineRequirements = types.CloneStringSlice(csi.unimplementedBaselineReqs)
+		rep = mergeAndFinalizeImprovementItems(sb, rep, csi.baselineDriftItems, opts)
 	}
 	staticDurMs := time.Since(staticStart).Milliseconds()
 	warnings = appendUniqueWarnings(warnings, rep.Warnings...)
 
+	explicitDisabled := req.DisableModel || req.IsUseModelExplicitFalse() || (req.AdaptiveReasoning != nil && !*req.AdaptiveReasoning)
+	explicitOptIn := req.DeepMode || req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning)
+	if explicitOptIn && !explicitDisabled {
+		return ic.runDeepImprovementMode(ctx, pol, sb, graph, csi, rep, req, hostClientName, staticDurMs, warnings, onProgress)
+	}
+
+	skipReason := "static_continuous_improvement_scan"
+	if explicitDisabled {
+		skipReason = "disabled_by_caller"
+	}
+	rep.DeepModeExecuted = false
 	summary := intel.SummarizeGraph(graph)
 	kq := rep.KnowledgeQuality
 	return &transport.ProjectResponse{
@@ -1160,7 +1185,7 @@ func (ic *intelCoordinator) projectImprove(
 		SuppressedRecommendations: rep.SuppressedRecommendations,
 		ReasoningTrace: []types.ReasoningLayerRecord{
 			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
-			{Layer: "model_reasoning", Status: "skipped", Reason: "static_continuous_improvement_scan"},
+			{Layer: "model_reasoning", Status: "skipped", Reason: skipReason},
 		},
 		Warnings:   warnings,
 		NextAction: "Review prioritized improvement candidates; create developer-controlled tasks via verify_tasks(action='create') or record decisions via verify_decide(action='record')",
@@ -1566,6 +1591,7 @@ func applyBackfillCollabToGraph(
 			existing.Metadata["record_digest"] == strings.TrimSpace(entry.record.RecordDigest) &&
 			existing.Metadata["digest_kind"] == intel.DigestKindStoredRecord &&
 			existing.Metadata["outcome"] == strings.TrimSpace(string(entry.record.Outcome)) &&
+			decisionNodeHasCompleteProvenance(existing, entry.record) &&
 			slices.Equal(sortedNormalizedDecisionPaths(existing.SourcePaths), safePaths) {
 			validDecisionNodeIDs[nodeID] = struct{}{}
 			continue
@@ -1691,9 +1717,33 @@ func missingBackfillDecisionsForGraph(
 		}
 		if wantDigest := strings.TrimSpace(entry.record.RecordDigest); wantDigest != "" && existing.Metadata["record_digest"] != wantDigest {
 			missing = append(missing, entry)
+			continue
+		}
+		if !decisionNodeHasCompleteProvenance(existing, entry.record) {
+			missing = append(missing, entry)
 		}
 	}
 	return missing
+}
+
+func decisionNodeHasCompleteProvenance(existing types.KnowledgeNode, rec types.DecisionRecord) bool {
+	if existing.Metadata == nil {
+		return false
+	}
+	prov := strings.TrimSpace(existing.Metadata["source_files_provenance"])
+	if prov == "" {
+		return false
+	}
+	if len(rec.ContractBaseline) > 0 {
+		if prov != "decision_contract_baseline" {
+			return false
+		}
+		if strings.TrimSpace(existing.Metadata["source_files_digest"]) == "" ||
+			strings.TrimSpace(existing.Metadata["source_files_digest_paths"]) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileDecisionsAfterFirstGraphPublish re-checks for decisions committed concurrently
@@ -1770,9 +1820,10 @@ func (ic *intelCoordinator) loadCrossSessionRefsWithAuthoritativeDecisionsArtifa
 	return csi.refs, csi.authoritativeDecisionNodeIDs, csi.authoritativeAuditIDs, csi.warnings
 }
 
-func summarizeTaskExecutionOutcomes(task types.ImprovementTask) (outcome string, rollbackCount int, lastAttemptID string) {
+func summarizeTaskExecutionOutcomes(sb *sandbox.Sandbox, task types.ImprovementTask) (outcome string, rollbackCount int, lastAttemptID string, lastFailureSummary string) {
 	seenAttempt := map[string]bool{}
 	var latest *types.TaskExecutionAttempt
+	var latestFailed *types.TaskExecutionAttempt
 	inspect := func(att types.TaskExecutionAttempt) {
 		if att.AttemptID != "" {
 			if seenAttempt[att.AttemptID] {
@@ -1788,6 +1839,12 @@ func summarizeTaskExecutionOutcomes(task types.ImprovementTask) (outcome string,
 			cp := att
 			latest = &cp
 		}
+		if attemptHasFailureDetail(att) {
+			if latestFailed == nil || att.UpdatedAt.After(latestFailed.UpdatedAt) || (att.UpdatedAt.Equal(latestFailed.UpdatedAt) && att.StartedAt.After(latestFailed.StartedAt)) {
+				cp := att
+				latestFailed = &cp
+			}
+		}
 	}
 	for _, h := range task.ExecutionHistory {
 		inspect(h)
@@ -1795,13 +1852,189 @@ func summarizeTaskExecutionOutcomes(task types.ImprovementTask) (outcome string,
 	if task.ActiveExecution != nil {
 		inspect(*task.ActiveExecution)
 	}
+	lastFailureSummary = extractTaskLastFailureSummary(sb, task, latestFailed, latest)
 	if task.ActiveExecution != nil && task.ActiveExecution.Status == types.TaskExecRollbackConflict {
-		return string(types.TaskExecRollbackConflict), rollbackCount, task.ActiveExecution.AttemptID
+		return string(types.TaskExecRollbackConflict), rollbackCount, task.ActiveExecution.AttemptID, lastFailureSummary
 	}
 	if latest != nil {
-		return string(latest.Status), rollbackCount, latest.AttemptID
+		return string(latest.Status), rollbackCount, latest.AttemptID, lastFailureSummary
 	}
-	return "", rollbackCount, ""
+	return "", rollbackCount, "", lastFailureSummary
+}
+
+func attemptHasFailureDetail(att types.TaskExecutionAttempt) bool {
+	if strings.TrimSpace(att.LastError) != "" {
+		return true
+	}
+	switch att.Status {
+	case types.TaskExecFailed, types.TaskExecRolledBack, types.TaskExecRollbackConflict, types.TaskExecPromotionInterrupted:
+		return true
+	}
+	for _, cr := range att.CommandResults {
+		if cr.Status != "executed" || cr.ExitCode != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTaskLastFailureSummary(
+	sb *sandbox.Sandbox,
+	task types.ImprovementTask,
+	latestFailed *types.TaskExecutionAttempt,
+	latest *types.TaskExecutionAttempt,
+) string {
+	var parts []string
+	att := latestFailed
+	if att == nil {
+		att = latest
+	}
+	if att != nil {
+		if msg := sanitizeCrossSessionTextArtifactFree(sb, att.LastError, 180); msg != "" {
+			parts = append(parts, msg)
+		}
+		for i := len(att.CommandResults) - 1; i >= 0; i-- {
+			cr := att.CommandResults[i]
+			if cr.Status != "executed" || cr.ExitCode != 0 {
+				cmdDesc := strings.TrimSpace(cr.CommandID)
+				if cmdDesc == "" {
+					cmdDesc = "command"
+				}
+				detail := strings.TrimSpace(cr.Reason)
+				if detail == "" {
+					detail = strings.TrimSpace(cr.Output)
+				}
+				if detail != "" {
+					if len(detail) > 120 {
+						detail = detail[len(detail)-120:]
+					}
+					detail = sanitizeCrossSessionTextArtifactFree(sb, detail, 120)
+				}
+				if detail != "" {
+					parts = append(parts, fmt.Sprintf("%s failed (exit=%d): %s", cmdDesc, cr.ExitCode, detail))
+				} else {
+					parts = append(parts, fmt.Sprintf("%s failed (status=%s, exit=%d)", cmdDesc, cr.Status, cr.ExitCode))
+				}
+				break
+			}
+		}
+	}
+	if len(parts) == 0 {
+		if dr := sanitizeCrossSessionTextArtifactFree(sb, task.DriftReason, 180); dr != "" {
+			parts = append(parts, dr)
+		} else {
+			for i := len(task.History) - 1; i >= 0; i-- {
+				tr := task.History[i]
+				if tr.ToStatus == types.TaskRegressed || tr.ToStatus == types.TaskReReviewPending {
+					if r := sanitizeCrossSessionTextArtifactFree(sb, tr.Reason, 180); r != "" {
+						parts = append(parts, r)
+						break
+					}
+				}
+			}
+		}
+	}
+	return sanitizeCrossSessionTextArtifactFree(sb, strings.Join(parts, "; "), 240)
+}
+
+func sanitizeCrossSessionTextArtifactFree(sb *sandbox.Sandbox, raw string, maxLen int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	redacted, _ := sandbox.RedactSecrets(trimmed)
+	if sb != nil && textMentionsDeniedPath(sb, redacted, nil) {
+		return ""
+	}
+	fields := strings.Fields(redacted)
+	if len(fields) == 0 {
+		return ""
+	}
+	out := strings.Join(fields, " ")
+	if maxLen > 0 && len(out) > maxLen {
+		if maxLen > 3 {
+			return out[:maxLen-3] + "..."
+		}
+		return out[:maxLen]
+	}
+	return out
+}
+
+func sanitizeStringMapArtifactFree(sb *sandbox.Sandbox, m map[string]string, maxValLen int) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		sk := sanitizeCrossSessionTextArtifactFree(sb, k, 200)
+		sv := sanitizeCrossSessionTextArtifactFree(sb, m[k], maxValLen)
+		if sk != "" && sv != "" {
+			out[sk] = sv
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func lookupAcceptedRecommendationReasonArtifactFree(
+	sb *sandbox.Sandbox,
+	reasons map[string]string,
+	solKey string,
+	acceptedRecs []string,
+) string {
+	if len(reasons) == 0 {
+		return ""
+	}
+	normKey := func(s string) string {
+		fields := strings.Fields(strings.ToLower(strings.TrimSpace(s)))
+		return strings.TrimRight(strings.Join(fields, " "), ".:;")
+	}
+	tryKey := func(target string) string {
+		t := strings.TrimSpace(target)
+		if t == "" {
+			return ""
+		}
+		if direct := strings.TrimSpace(reasons[t]); direct != "" {
+			return sanitizeCrossSessionTextArtifactFree(sb, direct, 240)
+		}
+		keys := make([]string, 0, len(reasons))
+		for k := range reasons {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		nt := normKey(t)
+		for _, k := range keys {
+			if strings.EqualFold(strings.TrimSpace(k), t) || (nt != "" && normKey(k) == nt) {
+				if v := sanitizeCrossSessionTextArtifactFree(sb, reasons[k], 240); v != "" {
+					return v
+				}
+			}
+		}
+		return ""
+	}
+	if got := tryKey(solKey); got != "" {
+		return got
+	}
+	for _, alt := range acceptedRecs {
+		if got := tryKey(alt); got != "" {
+			return got
+		}
+	}
+	if len(reasons) == 1 && len(acceptedRecs) == 1 {
+		for _, v := range reasons {
+			if got := sanitizeCrossSessionTextArtifactFree(sb, v, 240); got != "" {
+				return got
+			}
+		}
+	}
+	return ""
 }
 
 type pendingCrossDecision struct {
@@ -1815,11 +2048,21 @@ type taskWithAudit struct {
 	task    types.ImprovementTask
 }
 
+type baselineDriftProjection struct {
+	driftCount          int
+	unimplementedItems  []string
+	improvementItems    []types.ImprovementItem
+	warnings            []string
+}
+
 type crossSessionIntelligence struct {
 	refs                         []types.CrossSessionRef
 	rejectionMemory              []types.RejectionMemoryEntry
 	acceptedMemory               []types.AcceptedMemoryEntry
 	historicalTradeoffs          []types.HistoricalTradeoffSummary
+	baselineDriftCount           int
+	unimplementedBaselineReqs    []string
+	baselineDriftItems           []types.ImprovementItem
 	authoritativeDecisionNodeIDs map[string]struct{}
 	authoritativeAuditIDs        map[string]struct{}
 	warnings                     []string
@@ -2512,6 +2755,8 @@ func buildAcceptedMemoryEntryForSolution(
 		Outcome:                 string(dec.Outcome),
 		SafePaths:               safePaths,
 		AcceptedRecommendations: []string{solKey},
+		Rationale:               sanitizeCrossSessionTextArtifactFree(sb, dec.Rationale, 320),
+		AcceptanceReason:        lookupAcceptedRecommendationReasonArtifactFree(sb, dec.AcceptedRecommendationReasons, solKey, dec.AcceptedRecommendations),
 		TaskIDs:                 taskIDs,
 		LatestTaskStatus:        latestTaskStatus,
 		Reverted:                reverted,
@@ -2534,13 +2779,10 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 	}
 
 	auditIDs, err := ic.store.ListAuditIDsArtifactFree()
+	var listWarns []string
 	if err != nil {
-		return crossSessionIntelligence{
-			warnings: []string{fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err)},
-		}
-	}
-	if len(auditIDs) == 0 {
-		return crossSessionIntelligence{}
+		listWarns = append(listWarns, fmt.Sprintf("failed to list prior audit sessions artifact-free: %v", err))
+		auditIDs = nil
 	}
 
 	liveFPv2 := ""
@@ -2570,6 +2812,7 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 	var pendingDecisions []pendingCrossDecision
 	var allVerifiedDecisions []types.DecisionRecord
 	var allTasks []taskWithAudit
+	var embeddedBaselines []types.AnalysisBaseline
 	authoritativeDecisionNodeIDs := map[string]struct{}{}
 	authoritativeAuditIDs := map[string]struct{}{}
 	for _, aid := range auditIDs {
@@ -2587,6 +2830,9 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 			continue
 		}
 		authoritativeAuditIDs[aid] = struct{}{}
+		for _, eb := range cs.Baselines {
+			embeddedBaselines = append(embeddedBaselines, types.CloneAnalysisBaseline(eb))
+		}
 
 		evByID, evPathsByFinding := buildCollabEvidenceLookup(cs)
 		sessLocByFindingID := collectSessionFindingLocations(sess)
@@ -2631,6 +2877,8 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 				recordedAt = sess.UpdatedAt
 			}
 			revSnap := fmt.Sprintf("r%d:%s", enr.Lineage.SourceRound, strings.TrimSpace(enr.ValidationSnapshotSHA))
+			enrCopy := types.CloneFindingEnrichment(enr)
+			enrCopy.RootCause = sanitizeCrossSessionTextArtifactFree(sb, enrCopy.RootCause, 240)
 			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
 				Kind:               "finding",
 				SourceAuditID:      aid,
@@ -2639,6 +2887,9 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 				Severity:           string(enr.Severity),
 				RawPaths:           paths,
 				RevisionOrSnapshot: revSnap,
+				Finding:            &enrCopy,
+				RootCause:          enrCopy.RootCause,
+				FindingCategory:    strings.TrimSpace(string(enr.Category)),
 				RecordedAt:         recordedAt,
 			})
 		}
@@ -2688,7 +2939,7 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 			if ts.IsZero() {
 				ts = task.CreatedAt
 			}
-			execOutcome, rollbackCnt, lastAttID := summarizeTaskExecutionOutcomes(task)
+			execOutcome, rollbackCnt, lastAttID, lastFailSummary := summarizeTaskExecutionOutcomes(sb, task)
 			rawRecords = append(rawRecords, intel.RawCrossSessionRecord{
 				Kind:               "task",
 				SourceAuditID:      aid,
@@ -2696,6 +2947,7 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 				StatusOrOutcome:    string(task.Status),
 				RawPaths:           taskPaths,
 				RevisionOrSnapshot: fmt.Sprintf("rev:%d:%s", task.Revision, snap),
+				LastFailureSummary: lastFailSummary,
 				ExecutionOutcome:   execOutcome,
 				RollbackCount:      rollbackCnt,
 				LastAttemptID:      lastAttID,
@@ -2771,9 +3023,12 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 		historicalTradeoffs = append(historicalTradeoffs, types.HistoricalTradeoffSummary{
 			DecisionID:              dec.ID,
 			Outcome:                 string(dec.Outcome),
+			Rationale:               sanitizeCrossSessionTextArtifactFree(sb, dec.Rationale, 320),
 			SafePaths:               types.CloneStringSlice(ref.SafePaths),
 			AcceptedRecommendations: types.CloneStringSlice(acceptedRecs),
+			AcceptanceReasons:       sanitizeStringMapArtifactFree(sb, dec.AcceptedRecommendationReasons, 240),
 			RejectedAlternatives:    types.CloneStringSlice(dec.RejectedAlternatives),
+			RejectionReasons:        sanitizeStringMapArtifactFree(sb, dec.RejectedAlternativeReasons, 240),
 			Stale:                   fresh.Stale,
 			StaleReason:             fresh.StaleReason,
 			ContractChanged:         fresh.ContractChanged,
@@ -2787,7 +3042,7 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 				Outcome:                    string(dec.Outcome),
 				SafePaths:                  types.CloneStringSlice(ref.SafePaths),
 				RejectedAlternatives:       types.CloneStringSlice(dec.RejectedAlternatives),
-				RejectedAlternativeReasons: types.CloneStringMap(dec.RejectedAlternativeReasons),
+				RejectedAlternativeReasons: sanitizeStringMapArtifactFree(sb, dec.RejectedAlternativeReasons, 240),
 				Stale:                      fresh.Stale,
 				StaleReason:                fresh.StaleReason,
 				SupersededBy:               fresh.SupersededBy,
@@ -2816,14 +3071,211 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 			}
 		}
 	}
+
+	driftProj := ic.projectVerifiedBaselinesArtifactFree(sb, canonicalWorkspace, embeddedBaselines)
+	allWarns := append([]string(nil), listWarns...)
+	allWarns = appendUniqueWarnings(allWarns, driftProj.warnings...)
+
 	return crossSessionIntelligence{
 		refs:                         refs,
 		rejectionMemory:              rejMemory,
 		acceptedMemory:               accMemory,
 		historicalTradeoffs:          historicalTradeoffs,
+		baselineDriftCount:           driftProj.driftCount,
+		unimplementedBaselineReqs:    driftProj.unimplementedItems,
+		baselineDriftItems:           driftProj.improvementItems,
 		authoritativeDecisionNodeIDs: authoritativeDecisionNodeIDs,
 		authoritativeAuditIDs:        authoritativeAuditIDs,
+		warnings:                     allWarns,
 	}
+}
+
+func (ic *intelCoordinator) projectVerifiedBaselinesArtifactFree(
+	sb *sandbox.Sandbox,
+	canonicalWorkspace string,
+	embedded []types.AnalysisBaseline,
+) baselineDriftProjection {
+	var out baselineDriftProjection
+	if ic == nil || sb == nil {
+		return out
+	}
+
+	byID := map[string]types.AnalysisBaseline{}
+	bs := session.NewBaselineStore(ic.effectiveSessionsDir())
+	if bs != nil {
+		recs, err := bs.ListReadOnlyArtifactFree()
+		if err != nil {
+			out.warnings = append(out.warnings, fmt.Sprintf("failed to list standalone baselines artifact-free: %v", err))
+		} else {
+			for _, rec := range recs {
+				if rec == nil {
+					continue
+				}
+				b := rec.Baseline
+				bWS := canonicalizeSessionWorkspacePath(b.NormalizedWorkspacePath)
+				if bWS != "" && !sameCanonicalWorkspace(bWS, canonicalWorkspace) {
+					continue
+				}
+				if bWS == "" {
+					continue
+				}
+				if verr := collab.VerifyBaselineDigest(b); verr != nil {
+					out.warnings = append(out.warnings, fmt.Sprintf("skipped baseline %s with unverified digest: %v", b.ID, verr))
+					continue
+				}
+				if _, exists := byID[b.ID]; !exists {
+					byID[b.ID] = types.CloneAnalysisBaseline(b)
+				}
+			}
+		}
+	}
+	for _, b := range embedded {
+		bWS := canonicalizeSessionWorkspacePath(b.NormalizedWorkspacePath)
+		if bWS != "" && !sameCanonicalWorkspace(bWS, canonicalWorkspace) {
+			continue
+		}
+		if verr := collab.VerifyBaselineDigest(b); verr != nil {
+			out.warnings = append(out.warnings, fmt.Sprintf("skipped embedded baseline %s with unverified digest: %v", b.ID, verr))
+			continue
+		}
+		if _, exists := byID[b.ID]; !exists {
+			byID[b.ID] = types.CloneAnalysisBaseline(b)
+		}
+	}
+	if len(byID) == 0 {
+		return out
+	}
+
+	baselines := make([]types.AnalysisBaseline, 0, len(byID))
+	for _, b := range byID {
+		baselines = append(baselines, b)
+	}
+	sort.Slice(baselines, func(i, j int) bool {
+		if !baselines[i].CreatedAt.Equal(baselines[j].CreatedAt) {
+			return baselines[i].CreatedAt.After(baselines[j].CreatedAt)
+		}
+		return baselines[i].ID < baselines[j].ID
+	})
+
+	scanCache := map[string]BaselineCoverageScan{}
+	seenUnimpl := map[string]bool{}
+	for _, b := range baselines {
+		reqSrc := strings.TrimSpace(b.RequirementsSource)
+		scan, ok := scanCache[reqSrc]
+		if !ok {
+			scan = CollectBaselineCoverageScan(sb, reqSrc, 0)
+			scanCache[reqSrc] = scan
+		}
+		if scan.Incomplete && scan.IncompleteReason != "" {
+			out.warnings = appendUniqueWarnings(out.warnings, scan.IncompleteReason)
+		}
+		for _, item := range b.Items {
+			evalRes := EvaluateBaselineItemCoverage(item, scan)
+			if evalRes.Outcome == BaselineCoverageImplemented {
+				continue
+			}
+
+			isOptional := item.Class == types.ReqOptional
+			reqLabel := sanitizeCrossSessionTextArtifactFree(sb, fmt.Sprintf("%s:%s [%s] %s", b.ID, item.ID, evalRes.Outcome, item.Title), 220)
+			if !isOptional && reqLabel != "" && !seenUnimpl[reqLabel] {
+				seenUnimpl[reqLabel] = true
+				out.unimplementedItems = append(out.unimplementedItems, reqLabel)
+				out.driftCount++
+			}
+
+			cat := "missing_requirement"
+			bucket := types.BucketValuableImprovement
+			tier := types.ActionTierOptionalImprovement
+			epistemic := types.EpistemicInferred
+			prio := 76.0
+
+			switch evalRes.Outcome {
+			case BaselineCoverageCandidateMatchOnly:
+				cat = "baseline_drift"
+				if item.Class == types.ReqExplicit || item.Class == "" {
+					bucket = types.BucketMandatoryCorrection
+					tier = types.ActionTierMandatoryCorrection
+					epistemic = types.EpistemicStronglySupported
+					prio = 93.0
+				} else if item.Class == types.ReqImplied {
+					bucket = types.BucketMandatoryCorrection
+					tier = types.ActionTierMandatoryCorrection
+					epistemic = types.EpistemicInferred
+					prio = 88.0
+				} else if isOptional {
+					cat = "missing_requirement"
+					bucket = types.BucketProductOpportunity
+					tier = types.ActionTierOptionalImprovement
+					epistemic = types.EpistemicSpeculative
+					prio = 55.0
+				}
+			case BaselineCoverageInsufficientCoverage:
+				cat = "baseline_drift"
+				bucket = types.BucketValuableImprovement
+				tier = types.ActionTierOptionalImprovement
+				epistemic = types.EpistemicInferred
+				prio = 74.0
+			default: // BaselineCoverageNoQualifyingMatch
+				cat = "missing_requirement"
+				if isOptional {
+					bucket = types.BucketProductOpportunity
+					tier = types.ActionTierOptionalImprovement
+					epistemic = types.EpistemicSpeculative
+					prio = 50.0
+				} else if item.Class == types.ReqExplicit || item.Class == "" {
+					bucket = types.BucketMandatoryCorrection
+					tier = types.ActionTierMandatoryCorrection
+					epistemic = types.EpistemicInferred
+					prio = 87.0
+				}
+			}
+
+			refs := types.CloneStringSlice(evalRes.MatchedLiveFiles)
+			if len(refs) == 0 && reqSrc != "" && !strings.EqualFold(reqSrc, "inline") && !strings.HasPrefix(strings.ToLower(reqSrc), "inline+") && !sb.IsSensitivePath(reqSrc) {
+				refs = []string{reqSrc}
+			}
+
+			critSummary := strings.Join(evalRes.MissingCriteria, "; ")
+			if critSummary == "" {
+				critSummary = strings.Join(item.AcceptanceCriteria, "; ")
+			}
+			safeTitle := sanitizeCrossSessionTextArtifactFree(sb, item.Title, 160)
+			if safeTitle == "" {
+				safeTitle = item.ID
+			}
+			safeRationale := sanitizeCrossSessionTextArtifactFree(sb, evalRes.Rationale, 320)
+			actionText := fmt.Sprintf("Implement live non-stub code satisfying all acceptance criteria for %s (%s): %s", item.ID, safeTitle, sanitizeCrossSessionTextArtifactFree(sb, critSummary, 200))
+			if len(evalRes.MissingCriteria) == 0 && len(evalRes.MatchedLiveFiles) > 0 {
+				actionText = fmt.Sprintf("Extend live handler(s) in %s to fulfill all criteria for %s (%s)", strings.Join(evalRes.MatchedLiveFiles, ", "), item.ID, safeTitle)
+			}
+
+			out.improvementItems = append(out.improvementItems, types.ImprovementItem{
+				ID:                 fmt.Sprintf("improve:%s:%s:%s", cat, b.ID, item.ID),
+				Category:           cat,
+				Title:              fmt.Sprintf("[%s] %s: %s (%s)", evalRes.Outcome, item.ID, safeTitle, item.Class),
+				ActionTier:         tier,
+				Bucket:             bucket,
+				SourceKind:         "baseline_projection",
+				EpistemicTier:      epistemic,
+				Summary:            safeRationale,
+				Problem:            safeRationale,
+				ImpactScope:        fmt.Sprintf("Baseline %s requirement %s (%s)", b.ID, item.ID, item.Class),
+				WhyWorthHandling:   sanitizeCrossSessionTextArtifactFree(sb, item.DerivationRationale, 240),
+				EvidenceRefs:       refs,
+				RecommendedAction:  sanitizeCrossSessionTextArtifactFree(sb, actionText, 260),
+				Alternatives:       []string{fmt.Sprintf("Implement missing acceptance criteria for %s cleanly", item.ID), fmt.Sprintf("Verify coverage via verify_baseline(action='compare', baseline_id='%s')", b.ID)},
+				ImplementationCost: 3,
+				EstimatedCost:      "Medium (implement missing requirement criteria + unit tests)",
+				PotentialSideEffects: []string{
+					"Adding missing lifecycle/cleanup criteria may alter existing handler error/return semantics",
+				},
+				VerificationMethod: fmt.Sprintf("Re-run verify_baseline(action='compare', baseline_id='%s') and verify `go test -race ./...` passes", b.ID),
+				RelatedIDs:         []string{b.ID, item.ID},
+				PriorityScore:      prio,
+			})
+		}
+	}
+	return out
 }
 
 func collectSessionFindingLocations(sess *persistence.Session) map[string]string {
@@ -2866,185 +3318,497 @@ func collectSessionFindingLocations(sess *persistence.Session) map[string]string
 }
 
 const (
-	compactMaxModulePaths    = 5
-	compactMaxModuleImports  = 5
-	compactMaxClaimsPerTier  = 8
-	compactMaxEvidenceRefs   = 1
-	compactMaxDiscoveryItems = 10
-	compactMaxAssumptions    = 2
-	compactMaxImpactItems    = 5
-	compactMaxImpactLists    = 5
-	compactMaxQueryItems     = 25
+	compactMaxModulePaths                   = 5
+	compactMaxModuleImports                 = 5
+	compactMaxClaimsPerTier                 = 8
+	compactMaxEvidenceRefs                  = 3
+	compactMaxDiscoveryItems                = 10
+	compactMaxAssumptions                   = 2
+	compactMaxImpactItems                   = 5
+	compactMaxImpactLists                   = 5
+	compactMaxQueryItems                    = 25
+	compactMaxSolutionChars                 = 240
+	compactMaxVerificationChar              = 200
+	compactBusinessWorkflowTruncationNotice = `compact mode truncated business_workflows output; re-run with detail="full" for complete entities, transitions, workflows, and gaps`
 )
 
-func compactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectResponse {
+// CompactProjectResponse is the single shared compact-mode projector used by both
+// orchestrator services and MCP handlers. It returns a fresh compacted copy without
+// mutating resp, trimming CostLedger.Entries, GraphSummary.DenyPolicyDigest, and
+// ModelReasoning.NoveltyKey while preserving bounded BusinessWorkflows and top-level
+// summary/telemetry fields (KnowledgeQuality, SuppressedRecommendations, ReasoningTrace,
+// EstimatedCostUSD, Warnings).
+func CompactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectResponse {
 	if resp == nil {
 		return nil
+	}
+	out := *resp
+	truncated := false
+	if resp.GraphSummary != nil {
+		gs := *resp.GraphSummary
+		if gs.DenyPolicyDigest != "" {
+			gs.DenyPolicyDigest = ""
+			truncated = true
+		}
+		out.GraphSummary = &gs
+	}
+	if resp.CostLedger != nil {
+		cl := *resp.CostLedger
+		if len(cl.Entries) > 0 {
+			cl.Entries = nil
+			truncated = true
+		}
+		out.CostLedger = &cl
 	}
 	if resp.Understanding != nil {
 		u := types.CloneProjectUnderstanding(*resp.Understanding)
 		for i := range u.Modules {
 			if len(u.Modules[i].SourcePaths) > compactMaxModulePaths {
 				u.Modules[i].SourcePaths = u.Modules[i].SourcePaths[:compactMaxModulePaths]
+				truncated = true
 			}
 			if len(u.Modules[i].Imports) > compactMaxModuleImports {
 				u.Modules[i].Imports = u.Modules[i].Imports[:compactMaxModuleImports]
+				truncated = true
 			}
 		}
+		if len(u.APIs) > compactMaxDiscoveryItems {
+			truncated = true
+		}
 		u.APIs = compactKnowledgeNodes(u.APIs, compactMaxDiscoveryItems)
+		if len(u.DataModels) > compactMaxDiscoveryItems {
+			truncated = true
+		}
 		u.DataModels = compactKnowledgeNodes(u.DataModels, compactMaxDiscoveryItems)
-		u.ConfirmedFacts = compactUnderstandingClaims(u.ConfirmedFacts)
-		u.DocumentedRequirements = compactUnderstandingClaims(u.DocumentedRequirements)
-		u.InferredRequirements = compactUnderstandingClaims(u.InferredRequirements)
-		u.UnverifiedAssumptions = compactUnderstandingClaims(u.UnverifiedAssumptions)
-		u.KnownGaps = compactUnderstandingClaims(u.KnownGaps)
+		u.ConfirmedFacts, _ = compactUnderstandingClaimsWithFlag(u.ConfirmedFacts, &truncated)
+		u.DocumentedRequirements, _ = compactUnderstandingClaimsWithFlag(u.DocumentedRequirements, &truncated)
+		u.InferredRequirements, _ = compactUnderstandingClaimsWithFlag(u.InferredRequirements, &truncated)
+		u.UnverifiedAssumptions, _ = compactUnderstandingClaimsWithFlag(u.UnverifiedAssumptions, &truncated)
+		u.KnownGaps, _ = compactUnderstandingClaimsWithFlag(u.KnownGaps, &truncated)
+		if u.BusinessWorkflows != nil {
+			var bwTrunc bool
+			u.BusinessWorkflows, bwTrunc = compactBusinessWorkflowMap(u.BusinessWorkflows)
+			if bwTrunc {
+				truncated = true
+			}
+		}
 		if len(u.HistoricalDecisions) > compactMaxQueryItems {
 			u.HistoricalDecisions = u.HistoricalDecisions[:compactMaxQueryItems]
+			truncated = true
 		}
-		resp.Understanding = &u
+		out.Understanding = &u
 	}
 	if len(resp.Opportunities) > 0 {
-		resp.Opportunities = compactDiscoveryItems(resp.Opportunities)
+		var oppTrunc bool
+		out.Opportunities, oppTrunc = compactDiscoveryItemsWithFlag(resp.Opportunities)
+		if oppTrunc {
+			truncated = true
+		}
 	}
 	if len(resp.EvolutionRisks) > 0 {
-		resp.EvolutionRisks = compactDiscoveryItems(resp.EvolutionRisks)
+		var riskTrunc bool
+		out.EvolutionRisks, riskTrunc = compactDiscoveryItemsWithFlag(resp.EvolutionRisks)
+		if riskTrunc {
+			truncated = true
+		}
 	}
 	if resp.Impact != nil {
 		imp := types.CloneSystemImpactReport(*resp.Impact)
-		imp.RelatedModules = compactImpactDimension(imp.RelatedModules)
-		imp.PublicInterfaces = compactImpactDimension(imp.PublicInterfaces)
-		imp.ExistingBehavior = compactImpactDimension(imp.ExistingBehavior)
-		imp.DataStructures = compactImpactDimension(imp.DataStructures)
-		imp.Dependencies = compactImpactDimension(imp.Dependencies)
-		imp.AffectedTests = compactImpactDimension(imp.AffectedTests)
-		imp.Performance = compactImpactDimension(imp.Performance)
-		imp.UserExperience = compactImpactDimension(imp.UserExperience)
-		imp.BackwardCompatibility = compactImpactDimension(imp.BackwardCompatibility)
+		imp.RelatedModules = compactImpactDimensionWithFlag(imp.RelatedModules, &truncated)
+		imp.PublicInterfaces = compactImpactDimensionWithFlag(imp.PublicInterfaces, &truncated)
+		imp.ExistingBehavior = compactImpactDimensionWithFlag(imp.ExistingBehavior, &truncated)
+		imp.DataStructures = compactImpactDimensionWithFlag(imp.DataStructures, &truncated)
+		imp.Dependencies = compactImpactDimensionWithFlag(imp.Dependencies, &truncated)
+		imp.AffectedTests = compactImpactDimensionWithFlag(imp.AffectedTests, &truncated)
+		imp.Performance = compactImpactDimensionWithFlag(imp.Performance, &truncated)
+		imp.UserExperience = compactImpactDimensionWithFlag(imp.UserExperience, &truncated)
+		imp.BackwardCompatibility = compactImpactDimensionWithFlag(imp.BackwardCompatibility, &truncated)
 		if len(imp.RequirementConflicts) > compactMaxImpactLists {
 			imp.RequirementConflicts = imp.RequirementConflicts[:compactMaxImpactLists]
+			truncated = true
 		}
 		for i := range imp.RequirementConflicts {
 			if len(imp.RequirementConflicts[i].EvidenceRefs) > compactMaxEvidenceRefs {
 				imp.RequirementConflicts[i].EvidenceRefs = imp.RequirementConflicts[i].EvidenceRefs[:compactMaxEvidenceRefs]
+				truncated = true
 			}
 		}
 		if len(imp.SimplificationOpportunities) > compactMaxImpactLists {
 			imp.SimplificationOpportunities = imp.SimplificationOpportunities[:compactMaxImpactLists]
+			truncated = true
 		}
 		for i := range imp.SimplificationOpportunities {
 			if len(imp.SimplificationOpportunities[i].AffectedPaths) > compactMaxImpactItems {
 				imp.SimplificationOpportunities[i].AffectedPaths = imp.SimplificationOpportunities[i].AffectedPaths[:compactMaxImpactItems]
+				truncated = true
 			}
 		}
 		if len(imp.CrossSessionRefs) > compactMaxDiscoveryItems {
 			imp.CrossSessionRefs = imp.CrossSessionRefs[:compactMaxDiscoveryItems]
+			truncated = true
 		}
-		resp.Impact = &imp
+		out.Impact = &imp
 	}
 	if resp.QueryResult != nil {
 		q := types.CloneGraphQueryResult(*resp.QueryResult)
+		if len(q.Nodes) > compactMaxQueryItems || len(q.Edges) > compactMaxQueryItems {
+			truncated = true
+		}
 		q.Nodes = compactKnowledgeNodes(q.Nodes, compactMaxQueryItems)
 		q.Edges = compactKnowledgeEdges(q.Edges, compactMaxQueryItems)
 		if len(q.CrossSessionRefs) > compactMaxQueryItems {
 			q.CrossSessionRefs = q.CrossSessionRefs[:compactMaxQueryItems]
+			truncated = true
 		}
-		resp.QueryResult = &q
+		out.QueryResult = &q
 	}
 	if resp.ModelReasoning != nil {
 		mr := types.CloneModelReasoningSummary(resp.ModelReasoning)
+		if mr.NoveltyKey != "" {
+			mr.NoveltyKey = ""
+			truncated = true
+		}
 		if len(mr.IndependentAnalyses) > 3 {
 			mr.IndependentAnalyses = mr.IndependentAnalyses[:3]
+			truncated = true
 		}
 		if len(mr.Rebuttals) > 5 {
 			mr.Rebuttals = mr.Rebuttals[:5]
+			truncated = true
 		}
-		resp.ModelReasoning = mr
+		if len(mr.Disagreements) > 5 {
+			mr.Disagreements = mr.Disagreements[:5]
+			truncated = true
+		}
+		if len(mr.Adjudications) > 8 {
+			mr.Adjudications = mr.Adjudications[:8]
+			truncated = true
+		}
+		out.ModelReasoning = mr
 	}
 	if len(resp.SuppressedRecommendations) > 5 {
-		resp.SuppressedRecommendations = resp.SuppressedRecommendations[:5]
+		out.SuppressedRecommendations = append([]types.SuppressedRecommendation(nil), resp.SuppressedRecommendations[:5]...)
+		truncated = true
+	} else if resp.SuppressedRecommendations != nil {
+		out.SuppressedRecommendations = append([]types.SuppressedRecommendation(nil), resp.SuppressedRecommendations...)
 	}
 	if resp.Improvement != nil {
 		imp := *resp.Improvement
 		if len(imp.Items) > compactMaxDiscoveryItems {
 			imp.Items = imp.Items[:compactMaxDiscoveryItems]
+			truncated = true
+		}
+		compItems := make([]types.ImprovementItem, len(imp.Items))
+		for i, it := range imp.Items {
+			compItems[i] = compactOneImprovementItem(it, &truncated)
+		}
+		imp.Items = compItems
+		if len(imp.ModelDisagreements) > 5 {
+			imp.ModelDisagreements = imp.ModelDisagreements[:5]
+			truncated = true
+		}
+		if len(imp.ModelDisagreements) > 0 {
+			compDis := make([]types.ModelDisagreement, len(imp.ModelDisagreements))
+			for i, d := range imp.ModelDisagreements {
+				compDis[i] = d
+				if len(compDis[i].EvidenceRefs) > compactMaxEvidenceRefs {
+					compDis[i].EvidenceRefs = types.CloneStringSlice(compDis[i].EvidenceRefs[:compactMaxEvidenceRefs])
+					truncated = true
+				}
+			}
+			imp.ModelDisagreements = compDis
+		}
+		if len(imp.PrimaryAdjudications) > 8 {
+			imp.PrimaryAdjudications = imp.PrimaryAdjudications[:8]
+			truncated = true
+		}
+		if len(imp.PrimaryAdjudications) > 0 {
+			compAdj := make([]types.ProposalAdjudication, len(imp.PrimaryAdjudications))
+			for i, a := range imp.PrimaryAdjudications {
+				compAdj[i] = a
+				if len(compAdj[i].EvidenceRefs) > compactMaxEvidenceRefs {
+					compAdj[i].EvidenceRefs = types.CloneStringSlice(compAdj[i].EvidenceRefs[:compactMaxEvidenceRefs])
+					truncated = true
+				}
+			}
+			imp.PrimaryAdjudications = compAdj
 		}
 		if len(imp.SuggestedTasks) > 5 {
-			imp.SuggestedTasks = imp.SuggestedTasks[:5]
+			imp.SuggestedTasks = append([]types.SuggestedImprovementTask(nil), imp.SuggestedTasks[:5]...)
+			truncated = true
+		} else if imp.SuggestedTasks != nil {
+			imp.SuggestedTasks = append([]types.SuggestedImprovementTask(nil), imp.SuggestedTasks...)
 		}
 		if len(imp.SuppressedRecommendations) > 5 {
-			imp.SuppressedRecommendations = imp.SuppressedRecommendations[:5]
+			imp.SuppressedRecommendations = append([]types.SuppressedRecommendation(nil), imp.SuppressedRecommendations[:5]...)
+			truncated = true
+		} else if imp.SuppressedRecommendations != nil {
+			imp.SuppressedRecommendations = append([]types.SuppressedRecommendation(nil), imp.SuppressedRecommendations...)
 		}
-		resp.Improvement = &imp
+		out.Improvement = &imp
 	}
 	if resp.DeveloperSummary != nil {
 		ds := types.CloneEngineeringSummary(resp.DeveloperSummary)
 		if len(ds.Discovered) > 3 {
 			ds.Discovered = ds.Discovered[:3]
+			truncated = true
 		}
 		if len(ds.Recommendations) > 3 {
 			ds.Recommendations = ds.Recommendations[:3]
+			truncated = true
 		}
 		for i := range ds.Recommendations {
 			if len(ds.Recommendations[i].EvidenceRefs) > compactMaxEvidenceRefs {
 				ds.Recommendations[i].EvidenceRefs = ds.Recommendations[i].EvidenceRefs[:compactMaxEvidenceRefs]
+				truncated = true
 			}
 		}
 		if len(ds.Uncertainties) > 3 {
 			ds.Uncertainties = ds.Uncertainties[:3]
+			truncated = true
 		}
 		if len(ds.NextExecutableTasks) > 2 {
 			ds.NextExecutableTasks = ds.NextExecutableTasks[:2]
+			truncated = true
 		}
-		resp.DeveloperSummary = ds
+		out.DeveloperSummary = ds
 	}
-	return resp
+	if resp.Warnings != nil {
+		out.Warnings = types.CloneStringSlice(resp.Warnings)
+	}
+	if truncated && !strings.Contains(out.NextAction, `detail="full"`) {
+		hint := `Pass detail="full" for uncompacted results.`
+		if strings.TrimSpace(out.NextAction) == "" {
+			out.NextAction = hint
+		} else {
+			out.NextAction = strings.TrimSpace(out.NextAction) + " " + hint
+		}
+	}
+	return &out
 }
 
-func compactUnderstandingClaims(claims []types.UnderstandingClaim) []types.UnderstandingClaim {
-	if len(claims) == 0 {
-		return claims
+func compactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectResponse {
+	return CompactProjectResponse(resp)
+}
+
+func truncateCompactText(s string, maxLen int, truncated *bool) string {
+	t := strings.TrimSpace(s)
+	if maxLen <= 0 || len(t) <= maxLen {
+		return t
 	}
+	if truncated != nil {
+		*truncated = true
+	}
+	if maxLen > 3 {
+		return strings.TrimSpace(t[:maxLen-3]) + "..."
+	}
+	return t[:maxLen]
+}
+
+func compactOneImprovementItem(it types.ImprovementItem, truncated *bool) types.ImprovementItem {
+	cp := it
+	if len(cp.EvidenceRefs) > compactMaxEvidenceRefs {
+		cp.EvidenceRefs = types.CloneStringSlice(cp.EvidenceRefs[:compactMaxEvidenceRefs])
+		if truncated != nil {
+			*truncated = true
+		}
+	} else {
+		cp.EvidenceRefs = types.CloneStringSlice(cp.EvidenceRefs)
+	}
+	cp.RecommendedAction = truncateCompactText(cp.RecommendedAction, compactMaxSolutionChars, truncated)
+	cp.VerificationMethod = truncateCompactText(cp.VerificationMethod, compactMaxVerificationChar, truncated)
+	cp.Problem = truncateCompactText(cp.Problem, compactMaxSolutionChars, truncated)
+	cp.WhyWorthHandling = truncateCompactText(cp.WhyWorthHandling, compactMaxSolutionChars, truncated)
+	if len(cp.Alternatives) > 2 {
+		cp.Alternatives = types.CloneStringSlice(cp.Alternatives[:2])
+		if truncated != nil {
+			*truncated = true
+		}
+	} else {
+		cp.Alternatives = types.CloneStringSlice(cp.Alternatives)
+	}
+	if len(cp.PotentialSideEffects) > 2 {
+		cp.PotentialSideEffects = types.CloneStringSlice(cp.PotentialSideEffects[:2])
+		if truncated != nil {
+			*truncated = true
+		}
+	} else {
+		cp.PotentialSideEffects = types.CloneStringSlice(cp.PotentialSideEffects)
+	}
+	return cp
+}
+
+func compactBusinessWorkflowMap(bw *types.BusinessWorkflowMap) (*types.BusinessWorkflowMap, bool) {
+	if bw == nil {
+		return nil, false
+	}
+	out := types.CloneBusinessWorkflowMap(bw)
+	truncated := false
+	if len(out.Entities) > 5 {
+		out.Entities = out.Entities[:5:5]
+		truncated = true
+	}
+	for i := range out.Entities {
+		e := &out.Entities[i]
+		if len(e.Fields) > 5 {
+			e.Fields = types.CloneStringSlice(e.Fields[:5])
+			truncated = true
+		}
+		if len(e.StatusFields) > 4 {
+			e.StatusFields = types.CloneStringSlice(e.StatusFields[:4])
+			truncated = true
+		}
+		if len(e.LifecycleOps) > 4 {
+			e.LifecycleOps = types.CloneStringSlice(e.LifecycleOps[:4])
+			truncated = true
+		}
+		if len(e.EvidenceRefs) > compactMaxEvidenceRefs {
+			e.EvidenceRefs = types.CloneStringSlice(e.EvidenceRefs[:compactMaxEvidenceRefs])
+			truncated = true
+		}
+	}
+	if len(out.StateTransitions) > 5 {
+		out.StateTransitions = out.StateTransitions[:5:5]
+		truncated = true
+	}
+	if len(out.Workflows) > 4 {
+		out.Workflows = out.Workflows[:4:4]
+		truncated = true
+	}
+	for i := range out.Workflows {
+		w := &out.Workflows[i]
+		if len(w.Steps) > 6 {
+			w.Steps = w.Steps[:6:6]
+			truncated = true
+		}
+		if len(w.Entities) > 4 {
+			w.Entities = types.CloneStringSlice(w.Entities[:4])
+			truncated = true
+		}
+		if len(w.CrossModulePath) > 0 || len(w.ErrorAndCompensationPaths) > 0 || len(w.RelevantTests) > 0 {
+			truncated = true
+		}
+		w.CrossModulePath = nil
+		w.ErrorAndCompensationPaths = nil
+		w.RelevantTests = nil
+		if len(w.StateTransitions) > 3 {
+			w.StateTransitions = w.StateTransitions[:3:3]
+			truncated = true
+		}
+	}
+	if len(out.Gaps) > 5 {
+		out.Gaps = out.Gaps[:5:5]
+		truncated = true
+	}
+	for i := range out.Gaps {
+		g := &out.Gaps[i]
+		if len(g.EvidenceRefs) > compactMaxEvidenceRefs {
+			g.EvidenceRefs = types.CloneStringSlice(g.EvidenceRefs[:compactMaxEvidenceRefs])
+			truncated = true
+		}
+		g.RecommendedFix = truncateCompactText(g.RecommendedFix, 180, &truncated)
+	}
+	if truncated {
+		alreadyWarned := false
+		for _, w := range out.Warnings {
+			if w == compactBusinessWorkflowTruncationNotice {
+				alreadyWarned = true
+				break
+			}
+		}
+		if !alreadyWarned {
+			out.Warnings = append(out.Warnings, compactBusinessWorkflowTruncationNotice)
+		}
+	}
+	return out, truncated
+}
+
+func compactUnderstandingClaimsWithFlag(claims []types.UnderstandingClaim, truncated *bool) ([]types.UnderstandingClaim, bool) {
+	if len(claims) == 0 {
+		return claims, false
+	}
+	didTrunc := false
 	if len(claims) > compactMaxClaimsPerTier {
 		claims = claims[:compactMaxClaimsPerTier]
+		didTrunc = true
 	}
 	for i := range claims {
 		if len(claims[i].EvidenceRefs) > compactMaxEvidenceRefs {
 			claims[i].EvidenceRefs = claims[i].EvidenceRefs[:compactMaxEvidenceRefs]
+			didTrunc = true
 		}
 	}
-	return claims
+	if didTrunc && truncated != nil {
+		*truncated = true
+	}
+	return claims, didTrunc
 }
 
-func compactDiscoveryItems(items []types.DiscoveryOpportunity) []types.DiscoveryOpportunity {
+func compactUnderstandingClaims(claims []types.UnderstandingClaim) []types.UnderstandingClaim {
+	out, _ := compactUnderstandingClaimsWithFlag(claims, nil)
+	return out
+}
+
+func compactDiscoveryItemsWithFlag(items []types.DiscoveryOpportunity) ([]types.DiscoveryOpportunity, bool) {
 	if len(items) == 0 {
-		return items
+		return items, false
 	}
+	truncated := false
 	limit := len(items)
 	if limit > compactMaxDiscoveryItems {
 		limit = compactMaxDiscoveryItems
+		truncated = true
 	}
 	out := make([]types.DiscoveryOpportunity, limit)
 	for i := 0; i < limit; i++ {
 		cp := types.CloneDiscoveryOpportunity(items[i])
-		cp.EvidenceRefs = nil
-		cp.ConsequenceIfUnresolved = ""
-		cp.RecommendedSolution = ""
-		if len(cp.Assumptions) > compactMaxAssumptions {
-			cp.Assumptions = cp.Assumptions[:compactMaxAssumptions]
+		if len(cp.EvidenceRefs) > compactMaxEvidenceRefs {
+			cp.EvidenceRefs = types.CloneStringSlice(cp.EvidenceRefs[:compactMaxEvidenceRefs])
+			truncated = true
+		}
+		cp.Problem = truncateCompactText(cp.Problem, compactMaxVerificationChar, &truncated)
+		cp.ImpactScope = truncateCompactText(cp.ImpactScope, 160, &truncated)
+		cp.RecommendedSolution = truncateCompactText(cp.RecommendedSolution, compactMaxSolutionChars, &truncated)
+		cp.VerificationMethod = truncateCompactText(cp.VerificationMethod, compactMaxVerificationChar, &truncated)
+		if cp.ConsequenceIfUnresolved != "" || cp.ExpectedBenefit != "" || cp.WhyItMatters != "" || cp.WhyWorthHandling != "" ||
+			len(cp.Alternatives) > 0 || len(cp.PotentialSideEffects) > 0 || len(cp.Assumptions) > 0 {
+			cp.ConsequenceIfUnresolved = ""
+			cp.ExpectedBenefit = ""
+			cp.WhyItMatters = ""
+			cp.WhyWorthHandling = ""
+			cp.Alternatives = nil
+			cp.PotentialSideEffects = nil
+			cp.Assumptions = nil
+			truncated = true
 		}
 		out[i] = cp
 	}
+	return out, truncated
+}
+
+func compactDiscoveryItems(items []types.DiscoveryOpportunity) []types.DiscoveryOpportunity {
+	out, _ := compactDiscoveryItemsWithFlag(items)
 	return out
 }
 
-func compactImpactDimension(d types.ImpactDimensionDetail) types.ImpactDimensionDetail {
+func compactImpactDimensionWithFlag(d types.ImpactDimensionDetail, truncated *bool) types.ImpactDimensionDetail {
 	if len(d.EvidenceRefs) > compactMaxEvidenceRefs {
 		d.EvidenceRefs = d.EvidenceRefs[:compactMaxEvidenceRefs]
+		if truncated != nil {
+			*truncated = true
+		}
 	}
 	if len(d.AffectedItems) > compactMaxImpactItems {
 		d.AffectedItems = d.AffectedItems[:compactMaxImpactItems]
+		if truncated != nil {
+			*truncated = true
+		}
 	}
 	return d
+}
+
+func compactImpactDimension(d types.ImpactDimensionDetail) types.ImpactDimensionDetail {
+	return compactImpactDimensionWithFlag(d, nil)
 }
 
 func compactKnowledgeNodes(nodes []types.KnowledgeNode, maxItems int) []types.KnowledgeNode {

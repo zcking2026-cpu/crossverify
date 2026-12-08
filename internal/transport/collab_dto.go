@@ -58,10 +58,11 @@ type DecideRequest struct {
 	ProposalDispositions       map[string]string            `json:"proposal_dispositions,omitempty"`
 	Outcome                    types.DecisionOutcome        `json:"outcome,omitempty"`
 	Rationale                  string                       `json:"rationale,omitempty"`
-	AcceptedRisks              []string                     `json:"accepted_risks,omitempty"`
-	AcceptedRecommendations    []string                     `json:"accepted_recommendations,omitempty"`
-	RejectedAlternatives       []string                     `json:"rejected_alternatives,omitempty"`
-	RejectedAlternativeReasons map[string]string            `json:"rejected_alternative_reasons,omitempty"`
+	AcceptedRisks                 []string                     `json:"accepted_risks,omitempty"`
+	AcceptedRecommendations       []string                     `json:"accepted_recommendations,omitempty"`
+	AcceptedRecommendationReasons map[string]string            `json:"accepted_recommendation_reasons,omitempty"`
+	RejectedAlternatives          []string                     `json:"rejected_alternatives,omitempty"`
+	RejectedAlternativeReasons    map[string]string            `json:"rejected_alternative_reasons,omitempty"`
 	Evaluation                 *types.AlternativeEvaluation `json:"evaluation,omitempty"`
 	SupersedesDecisionID       string                       `json:"supersedes_decision_id,omitempty"`
 	Author                     string                       `json:"author,omitempty"`
@@ -180,8 +181,11 @@ type TasksResponse struct {
 	NextAction           string                         `json:"next_action,omitempty"`
 	PermissionSummary    string                         `json:"permission_summary,omitempty"`
 	Warnings             []string                       `json:"warnings,omitempty"`
-	ExecutionPlan        *types.TaskExecutionPlan       `json:"execution_plan,omitempty"`
-	ActiveExecution      *types.TaskExecutionAttempt    `json:"active_execution,omitempty"`
-	ConfirmationRequired bool                           `json:"confirmation_required,omitempty"`
-	RecoveryEntries      []types.PromotionRecoveryEntry `json:"recovery_entries,omitempty"`
+	ExecutionPlan        *types.TaskExecutionPlan        `json:"execution_plan,omitempty"`
+	ActiveExecution      *types.TaskExecutionAttempt     `json:"active_execution,omitempty"`
+	ConfirmationRequired bool                            `json:"confirmation_required,omitempty"`
+	RecoveryEntries      []types.PromotionRecoveryEntry  `json:"recovery_entries,omitempty"`
+	WorkflowCoordination *types.TaskWorkflowCoordination `json:"workflow_coordination,omitempty"`
+	CommandResults       []types.ExecutedCommandResult   `json:"command_results,omitempty"`
+	DiagnosisSummary     string                          `json:"diagnosis_summary,omitempty"`
 }

@@ -53,12 +53,9 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 		t.Fatalf("walk %s: %v", indDir, err)
 	}
 
-	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, repoRoot)
-	if err != nil {
-		t.Fatalf("RunIndependentIntelligenceBenchmark: %v", err)
-	}
-	if report == nil || len(report.Projects) < 7 {
-		t.Fatalf("expected at least 7 independent benchmark projects (5 multi-language/multi-module fixtures + 2 live Go production slices), got %+v", report)
+	report := sharedPhase7IndependentReport(t)
+	if report == nil || len(report.Projects) != 12 {
+		t.Fatalf("expected 12 independent benchmark projects (5 synthetic + 5 pinned external MIT/BSD OSS + 2 live Go production slices), got %d (%+v)", len(report.Projects), report)
 	}
 
 	gotIDs := map[string]bool{}
@@ -106,6 +103,11 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 		"05_polyglot_workspace_analytics",
 		"06_live_crossverify_core_packages",
 		"07_live_crossverify_intel_collab_packages",
+		"08_ext_go_chi",
+		"09_ext_ts_hono",
+		"10_ext_py_starlette",
+		"11_ext_go_asynq",
+		"12_ext_py_httpx",
 	} {
 		if !gotIDs[wantID] {
 			t.Fatalf("expected independent report to include project %q, got %v", wantID, gotIDs)
@@ -173,6 +175,12 @@ func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
 		if !strings.Contains(joinedLims, wantSub) {
 			t.Fatalf("expected Limitations to disclose %q, got:\n%s", wantSub, joinedLims)
 		}
+	}
+	if report.WorkflowAccuracy == nil || report.WorkflowAccuracy.Aggregate.ExternalOSSSlicesEvaluated != 5 || report.WorkflowAccuracy.Aggregate.AbsenceConfirmedViolations != 0 {
+		t.Fatalf("unexpected WorkflowAccuracy in independent report: %+v", report.WorkflowAccuracy)
+	}
+	if report.CodingTaskQuality == nil || report.CodingTaskQuality.TasksEvaluated != 2 || !report.CodingTaskQuality.NegativeControlCaught {
+		t.Fatalf("unexpected CodingTaskQuality in independent report: %+v", report.CodingTaskQuality)
 	}
 }
 
@@ -477,8 +485,8 @@ func TestIndependentPropagatesLiveGoError(t *testing.T) {
 	}
 	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
 
-	// 1. A directory that is NOT a Go module (no go.mod) is cleanly skipped (8 fixture projects:
-	// 5 curated synthetic + 3 pinned external MIT/BSD OSS slices, no error, and neither internal Go slice).
+	// 1. A directory that is NOT a Go module (no go.mod) is cleanly skipped (10 fixture projects:
+	// 5 curated synthetic + 5 pinned external MIT/BSD OSS slices, no error, and neither internal Go slice).
 	emptyLive := t.TempDir()
 	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, emptyLive)
 	if err != nil {
@@ -493,9 +501,11 @@ func TestIndependentPropagatesLiveGoError(t *testing.T) {
 		"08_ext_go_chi",
 		"09_ext_ts_hono",
 		"10_ext_py_starlette",
+		"11_ext_go_asynq",
+		"12_ext_py_httpx",
 	}
 	if len(report.Projects) != len(wantFixtureIDs) {
-		t.Fatalf("expected %d fixture projects (5 synthetic + 3 pinned external OSS slices) when liveRepoDir is not a Go repo, got %d", len(wantFixtureIDs), len(report.Projects))
+		t.Fatalf("expected %d fixture projects (5 synthetic + 5 pinned external OSS slices) when liveRepoDir is not a Go repo, got %d", len(wantFixtureIDs), len(report.Projects))
 	}
 	gotIDs := make(map[string]bool, len(report.Projects))
 	for _, p := range report.Projects {

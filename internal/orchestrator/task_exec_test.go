@@ -2147,23 +2147,61 @@ func TestPhase4RecoverOnStartupPromotionCrashSides(t *testing.T) {
 
 func TestPhase4EmptyAffectedFilesTriggersScopeExpansionConfirmation(t *testing.T) {
 	ctx := context.Background()
+	// Phase 8: intentionally empty declaredAffectedFiles must NOT trigger false
+	// scope_expansion_beyond_affected_files for routine in-workspace edits,
+	// while outside-workspace paths and edits outside non-empty declaredAffectedFiles still do.
 	r := detectConsequentialOperations(
 		[]types.FileEditOp{{Path: "app.go", Action: "modify", Content: "package app\n"}},
 		[]string{"app.go"},
 		nil,
 		[]string{},
 	)
-	if !slices.Contains(r, consequentialReasonScopeExpansion) {
-		t.Fatalf("expected %s when declaredAffectedFiles is empty, got %v", consequentialReasonScopeExpansion, r)
+	if slices.Contains(r, consequentialReasonScopeExpansion) {
+		t.Fatalf("did not expect %s for routine in-workspace edit when declaredAffectedFiles is empty, got %v", consequentialReasonScopeExpansion, r)
+	}
+	rOut := detectConsequentialOperations(
+		[]types.FileEditOp{{Path: "../outside.go", Action: "modify", Content: "package app\n"}},
+		[]string{"../outside.go"},
+		nil,
+		[]string{},
+	)
+	if !slices.Contains(rOut, consequentialReasonScopeExpansion) {
+		t.Fatalf("expected %s for outside-workspace edit even when declaredAffectedFiles is empty, got %v", consequentialReasonScopeExpansion, rOut)
 	}
 
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
 	cfg.Autonomy.AllowWrites = true
-	cfg.Autonomy.RequireConfirmationFor = []string{} // scope expansion must STILL trigger even when list is empty!
+	cfg.Autonomy.RequireConfirmationFor = []string{} // scope expansion must STILL trigger for undeclared files even when list is empty!
 
-	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+	// Case 1: Empty task.AffectedFiles executes routine in-workspace edit without false confirmation.
+	svcEmpty, _, _, wsEmpty, auditEmpty, taskEmpty, _ := setupPhase4AuditAndTask(
 		t, cfg, nil, nil, nil, types.TaskVerifyIndependentReviewOnly,
+	)
+	emptyResp, err := svcEmpty.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditEmpty,
+		TaskID:           taskEmpty.ID,
+		ExpectedRevision: taskEmpty.Revision,
+		Edits: []types.FileEditOp{
+			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Tasks(execute empty AffectedFiles): %v", err)
+	}
+	if emptyResp.ConfirmationRequired || emptyResp.ActiveExecution == nil ||
+		emptyResp.ActiveExecution.Status != types.TaskExecPromoted {
+		t.Fatalf("expected routine edit with empty task.AffectedFiles to promote without false scope expansion confirmation, got %+v", emptyResp)
+	}
+	updatedApp, _ := os.ReadFile(filepath.Join(wsEmpty, "app.go"))
+	if !strings.Contains(string(updatedApp), "fixed_v2") {
+		t.Fatalf("expected workspace edit promoted for empty task.AffectedFiles, got %q", string(updatedApp))
+	}
+
+	// Case 2: Non-empty task.AffectedFiles strictly gates undeclared file edits.
+	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
+		t, cfg, []string{"declared_only.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
 	)
 	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
 		Action:           "execute",
@@ -2175,12 +2213,12 @@ func TestPhase4EmptyAffectedFilesTriggersScopeExpansionConfirmation(t *testing.T
 		},
 	})
 	if err != nil {
-		t.Fatalf("Tasks(execute empty AffectedFiles): %v", err)
+		t.Fatalf("Tasks(execute undeclared file): %v", err)
 	}
 	if !execResp.ConfirmationRequired || execResp.ActiveExecution == nil ||
 		execResp.ActiveExecution.Status != types.TaskExecAwaitingConfirmation ||
 		!slices.Contains(execResp.ActiveExecution.ConsequentialReasons, consequentialReasonScopeExpansion) {
-		t.Fatalf("expected AWAITING_CONFIRMATION with %s when task.AffectedFiles is empty, got %+v", consequentialReasonScopeExpansion, execResp)
+		t.Fatalf("expected AWAITING_CONFIRMATION with %s when editing undeclared file, got %+v", consequentialReasonScopeExpansion, execResp)
 	}
 	origApp, _ := os.ReadFile(filepath.Join(ws, "app.go"))
 	if !strings.Contains(string(origApp), "bug_v1") {

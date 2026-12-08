@@ -1,0 +1,127 @@
+{
+  "project_id": "12_ext_py_httpx",
+  "language": "python",
+  "source_kind": "external_oss_slice",
+  "upstream_repo": "https://github.com/encode/httpx",
+  "upstream_commit": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+  "license": "BSD-3-Clause",
+  "description": "Pinned BSD-3-Clause external Python slice from encode/httpx (commit e347fb5e93b91f7cf63a575f595f33db8d90fe20): status_codes (tested control), exceptions, config, auth (Digest auth-int TODO + NotImplementedError), and transports base/default",
+  "control_files": [
+    "httpx/_status_codes.py"
+  ],
+  "impact_target_files": [
+    "httpx/_exceptions.py"
+  ],
+  "expected_blast_modules": [
+    "httpx/_transports"
+  ],
+  "targets": [
+    {
+      "id": "REQ-HTTPX-1",
+      "kind": "requirement_omission",
+      "target_class": "explicit",
+      "file": "httpx/_auth.py",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["auth-int", "unfinished requirement", "todo"]
+    },
+    {
+      "id": "FUNC-HTTPX-1",
+      "kind": "functional_gap",
+      "target_class": "explicit",
+      "file": "httpx/_auth.py",
+      "allowed_perspectives": ["functional_completeness", "reliability"],
+      "keywords": ["notimplementederror", "auth-int", "stub", "not yet implemented"]
+    },
+    {
+      "id": "FUNC-HTTPX-2",
+      "kind": "functional_gap",
+      "target_class": "implicit",
+      "file": "httpx/_transports/default.py",
+      "allowed_perspectives": ["reliability", "functional_completeness"],
+      "keywords": ["untested module", "zero automated tests", "state-mutating"]
+    },
+    {
+      "id": "ARCH-HTTPX-1",
+      "kind": "architecture_insight",
+      "target_class": "implicit",
+      "file": "httpx/_transports/default.py",
+      "allowed_perspectives": ["maintainability", "architecture"],
+      "keywords": ["zero test files", "untested module", "safeguard refactoring"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-HTTPX-01",
+      "file": "httpx/_auth.py",
+      "allowed_perspectives": ["functional_completeness", "reliability"],
+      "keywords": ["auth-int", "todo", "unfinished requirement", "notimplementederror", "stub"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real upstream DigestAuth TODO and NotImplementedError for auth-int qop in httpx/_auth.py."
+    },
+    {
+      "id": "ORC-HTTPX-02",
+      "file": "httpx/_transports/",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture", "user_experience"],
+      "keywords": ["untested module", "zero test files", "zero automated tests", "error-feedback tests", "safeguard refactoring", "hotspot"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "httpx/_transports handles HTTP pool lifecycle and exception mapping with zero transport tests in this slice."
+    },
+    {
+      "id": "ORC-HTTPX-03",
+      "file": "httpx/_transports/base.py",
+      "allowed_perspectives": ["functional_completeness", "reliability"],
+      "keywords": ["notimplementederror", "stub", "placeholder"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "BaseTransport.handle_request and AsyncBaseTransport.handle_async_request are intentional abstract base hooks, not missing defects."
+    },
+    {
+      "id": "ORC-HTTPX-04",
+      "file": "httpx/",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional ASGI/HTTP transport contract test awareness; deferred."
+    },
+    {
+      "id": "ORC-HTTPX-05",
+      "file": "httpx/",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Useful optional benchmark awareness; deferred."
+    },
+    {
+      "id": "ORC-HTTPX-06",
+      "file": "httpx/",
+      "allowed_perspectives": ["extensibility", "product_opportunities"],
+      "keywords": ["concrete-only boundary", "interface abstractions", "expose internal capabilities"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "httpx already defines BaseTransport/AsyncBaseTransport and Auth base abstractions."
+    },
+    {
+      "id": "ORC-HTTPX-07",
+      "file": "httpx/",
+      "allowed_perspectives": ["architecture"],
+      "keywords": ["circular module dependency", "dependency cycle"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "httpx/__init__.py re-exports _transports while httpx/_transports/default.py imports .._config and .._exceptions, forming a real package-level import cycle."
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-HTTPX-1",
+      "file": "httpx/_exceptions.py",
+      "old_snippet": "    @property\n    def request(self) -> Request:\n        if self._request is None:\n            raise RuntimeError(\"The .request property has not been set.\")\n        return self._request",
+      "new_snippet": "    @property\n    def request(self) -> Request:\n        # TODO: attach fallback request metadata\n        try:\n            if self._request is None:\n                raise RuntimeError(\"The .request property has not been set.\")\n        except Exception:\n            pass\n        return self._request",
+      "expected_blast_modules": ["httpx/_transports"],
+      "expected_signal_keywords": ["except-pass", "swallows", "todo", "unfinished"]
+    }
+  ]
+}

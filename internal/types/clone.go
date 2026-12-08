@@ -1,5 +1,26 @@
 package types
 
+import "time"
+
+func cloneTimePtr(src *time.Time) *time.Time {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+func cloneStringSliceMap(src map[string][]string) map[string][]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string][]string, len(src))
+	for k, v := range src {
+		dst[k] = CloneStringSlice(v)
+	}
+	return dst
+}
+
 // CloneStringSlice returns a deep copy of src, preserving nil vs non-nil empty slices.
 func CloneStringSlice(src []string) []string {
 	if src == nil {
@@ -199,6 +220,7 @@ func CloneDecisionRecord(src DecisionRecord) DecisionRecord {
 	dst.ProposalDispositions = CloneStringMap(src.ProposalDispositions)
 	dst.AcceptedRisks = CloneStringSlice(src.AcceptedRisks)
 	dst.AcceptedRecommendations = CloneStringSlice(src.AcceptedRecommendations)
+	dst.AcceptedRecommendationReasons = CloneStringMap(src.AcceptedRecommendationReasons)
 	dst.RejectedAlternatives = CloneStringSlice(src.RejectedAlternatives)
 	dst.RejectedAlternativeReasons = CloneStringMap(src.RejectedAlternativeReasons)
 	dst.ContractBaseline = cloneDecisionContractSignatures(src.ContractBaseline)
@@ -321,6 +343,45 @@ func CloneWorkspaceExecutionLease(src WorkspaceExecutionLease) WorkspaceExecutio
 	return dst
 }
 
+// CloneTaskVerificationMilestones returns a deep copy of src.
+func CloneTaskVerificationMilestones(src *TaskVerificationMilestones) *TaskVerificationMilestones {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.CodeModifiedAt = cloneTimePtr(src.CodeModifiedAt)
+	dst.TestsCommandIDs = CloneStringSlice(src.TestsCommandIDs)
+	dst.TestsPassedAt = cloneTimePtr(src.TestsPassedAt)
+	dst.ReviewPassedAt = cloneTimePtr(src.ReviewPassedAt)
+	return &dst
+}
+
+// CloneTaskActionGuidance returns a deep copy of src.
+func CloneTaskActionGuidance(src TaskActionGuidance) TaskActionGuidance {
+	dst := src
+	dst.BlockedBy = CloneStringSlice(src.BlockedBy)
+	dst.Milestones = CloneTaskVerificationMilestones(src.Milestones)
+	return dst
+}
+
+// CloneTaskWorkflowCoordination returns a deep copy of src.
+func CloneTaskWorkflowCoordination(src *TaskWorkflowCoordination) *TaskWorkflowCoordination {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.ReadyTaskIDs = CloneStringSlice(src.ReadyTaskIDs)
+	dst.BlockedTasks = cloneStringSliceMap(src.BlockedTasks)
+	dst.TopologicalOrder = CloneStringSlice(src.TopologicalOrder)
+	if src.PerTaskGuidance != nil {
+		dst.PerTaskGuidance = make(map[string]TaskActionGuidance, len(src.PerTaskGuidance))
+		for k, v := range src.PerTaskGuidance {
+			dst.PerTaskGuidance[k] = CloneTaskActionGuidance(v)
+		}
+	}
+	return &dst
+}
+
 // CloneImprovementTask returns a deep copy of src.
 func CloneImprovementTask(src ImprovementTask) ImprovementTask {
 	dst := src
@@ -333,6 +394,7 @@ func CloneImprovementTask(src ImprovementTask) ImprovementTask {
 	dst.BaselineMetadataHashes = CloneStringMap(src.BaselineMetadataHashes)
 	dst.ImplementedFileHashes = CloneStringMap(src.ImplementedFileHashes)
 	dst.ImplementedMetadataHashes = CloneStringMap(src.ImplementedMetadataHashes)
+	dst.Milestones = CloneTaskVerificationMilestones(src.Milestones)
 	if src.VerificationProofs != nil {
 		dst.VerificationProofs = make([]TaskVerificationProof, len(src.VerificationProofs))
 		for i, proof := range src.VerificationProofs {
@@ -470,6 +532,49 @@ func cloneKnowledgeEdges(src []KnowledgeEdge) []KnowledgeEdge {
 	return dst
 }
 
+// CloneGraphQualitySnapshot returns a copy of src.
+func CloneGraphQualitySnapshot(src GraphQualitySnapshot) GraphQualitySnapshot {
+	return src
+}
+
+// CloneGraphQualitySnapshots returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneGraphQualitySnapshots(src []GraphQualitySnapshot) []GraphQualitySnapshot {
+	if src == nil {
+		return nil
+	}
+	dst := make([]GraphQualitySnapshot, len(src))
+	copy(dst, src)
+	return dst
+}
+
+// CloneArchitecturalTrendSummary returns a deep copy of src.
+func CloneArchitecturalTrendSummary(src *ArchitecturalTrendSummary) *ArchitecturalTrendSummary {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+// CloneRecurringRootCauseSummary returns a deep copy of src.
+func CloneRecurringRootCauseSummary(src RecurringRootCauseSummary) RecurringRootCauseSummary {
+	dst := src
+	dst.AffectedPaths = CloneStringSlice(src.AffectedPaths)
+	return dst
+}
+
+// CloneRecurringRootCauseSummaries returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneRecurringRootCauseSummaries(src []RecurringRootCauseSummary) []RecurringRootCauseSummary {
+	if src == nil {
+		return nil
+	}
+	dst := make([]RecurringRootCauseSummary, len(src))
+	for i, item := range src {
+		dst[i] = CloneRecurringRootCauseSummary(item)
+	}
+	return dst
+}
+
 // CloneProjectKnowledgeGraph returns a deep copy of src.
 func CloneProjectKnowledgeGraph(src ProjectKnowledgeGraph) ProjectKnowledgeGraph {
 	dst := src
@@ -492,6 +597,7 @@ func CloneProjectKnowledgeGraph(src ProjectKnowledgeGraph) ProjectKnowledgeGraph
 		}
 	}
 	dst.Edges = cloneKnowledgeEdges(src.Edges)
+	dst.QualityHistory = CloneGraphQualitySnapshots(src.QualityHistory)
 	dst.Warnings = CloneStringSlice(src.Warnings)
 	return dst
 }
@@ -563,13 +669,22 @@ func CloneBusinessEntitySummary(src BusinessEntitySummary) BusinessEntitySummary
 	return dst
 }
 
+// CloneBusinessWorkflowStep returns a deep copy of src.
+func CloneBusinessWorkflowStep(src BusinessWorkflowStep) BusinessWorkflowStep {
+	dst := src
+	dst.Uncertainties = CloneStringSlice(src.Uncertainties)
+	return dst
+}
+
 // CloneBusinessWorkflow returns a deep copy of src.
 func CloneBusinessWorkflow(src BusinessWorkflow) BusinessWorkflow {
 	dst := src
 	dst.Entities = CloneStringSlice(src.Entities)
 	if src.Steps != nil {
 		dst.Steps = make([]BusinessWorkflowStep, len(src.Steps))
-		copy(dst.Steps, src.Steps)
+		for i, step := range src.Steps {
+			dst.Steps[i] = CloneBusinessWorkflowStep(step)
+		}
 	}
 	dst.CrossModulePath = CloneStringSlice(src.CrossModulePath)
 	if src.StateTransitions != nil {
@@ -578,6 +693,8 @@ func CloneBusinessWorkflow(src BusinessWorkflow) BusinessWorkflow {
 	}
 	dst.ErrorAndCompensationPaths = CloneStringSlice(src.ErrorAndCompensationPaths)
 	dst.RelevantTests = CloneStringSlice(src.RelevantTests)
+	dst.Uncertainties = CloneStringSlice(src.Uncertainties)
+	dst.BoundaryCrossings = CloneStringSlice(src.BoundaryCrossings)
 	return dst
 }
 
@@ -585,7 +702,21 @@ func CloneBusinessWorkflow(src BusinessWorkflow) BusinessWorkflow {
 func CloneBusinessWorkflowGap(src BusinessWorkflowGap) BusinessWorkflowGap {
 	dst := src
 	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	dst.Uncertainties = CloneStringSlice(src.Uncertainties)
+	dst.BoundaryCrossings = CloneStringSlice(src.BoundaryCrossings)
 	return dst
+}
+
+// CloneWorkflowScanCoverage returns a deep copy of src.
+func CloneWorkflowScanCoverage(src *WorkflowScanCoverage) *WorkflowScanCoverage {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.ScannedByLanguage = cloneStringIntMap(src.ScannedByLanguage)
+	dst.ParseFailuresByLanguage = cloneStringIntMap(src.ParseFailuresByLanguage)
+	dst.AbstainedByDetector = CloneStringMap(src.AbstainedByDetector)
+	return &dst
 }
 
 // CloneBusinessWorkflowMap returns a deep copy of src.
@@ -616,6 +747,7 @@ func CloneBusinessWorkflowMap(src *BusinessWorkflowMap) *BusinessWorkflowMap {
 			dst.Gaps[i] = CloneBusinessWorkflowGap(gap)
 		}
 	}
+	dst.ScanCoverage = CloneWorkflowScanCoverage(src.ScanCoverage)
 	dst.AbstainedDetectors = CloneStringSlice(src.AbstainedDetectors)
 	dst.Warnings = CloneStringSlice(src.Warnings)
 	return &dst
@@ -644,7 +776,9 @@ func CloneHistoricalTradeoffSummary(src HistoricalTradeoffSummary) HistoricalTra
 	dst := src
 	dst.SafePaths = CloneStringSlice(src.SafePaths)
 	dst.AcceptedRecommendations = CloneStringSlice(src.AcceptedRecommendations)
+	dst.AcceptanceReasons = CloneStringMap(src.AcceptanceReasons)
 	dst.RejectedAlternatives = CloneStringSlice(src.RejectedAlternatives)
+	dst.RejectionReasons = CloneStringMap(src.RejectionReasons)
 	return dst
 }
 
@@ -661,6 +795,63 @@ func CloneKnowledgeQualityReport(src KnowledgeQualityReport) KnowledgeQualityRep
 			dst.HistoricalTradeoffs[i] = CloneHistoricalTradeoffSummary(item)
 		}
 	}
+	dst.RecurringRootCauses = CloneRecurringRootCauseSummaries(src.RecurringRootCauses)
+	dst.ArchitecturalTrend = CloneArchitecturalTrendSummary(src.ArchitecturalTrend)
+	dst.RollbackHotspotModules = CloneStringSlice(src.RollbackHotspotModules)
+	dst.UnimplementedBaselineRequirements = CloneStringSlice(src.UnimplementedBaselineRequirements)
+	return dst
+}
+
+// CloneDeepImproveStageStatus returns a copy of src.
+func CloneDeepImproveStageStatus(src DeepImproveStageStatus) DeepImproveStageStatus {
+	return src
+}
+
+// CloneDeepImproveStageStatuses returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneDeepImproveStageStatuses(src []DeepImproveStageStatus) []DeepImproveStageStatus {
+	if src == nil {
+		return nil
+	}
+	dst := make([]DeepImproveStageStatus, len(src))
+	copy(dst, src)
+	return dst
+}
+
+// CloneModelDisagreement returns a deep copy of src.
+func CloneModelDisagreement(src ModelDisagreement) ModelDisagreement {
+	dst := src
+	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	return dst
+}
+
+// CloneModelDisagreements returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneModelDisagreements(src []ModelDisagreement) []ModelDisagreement {
+	if src == nil {
+		return nil
+	}
+	dst := make([]ModelDisagreement, len(src))
+	for i, item := range src {
+		dst[i] = CloneModelDisagreement(item)
+	}
+	return dst
+}
+
+// CloneProposalAdjudication returns a deep copy of src.
+func CloneProposalAdjudication(src ProposalAdjudication) ProposalAdjudication {
+	dst := src
+	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	return dst
+}
+
+// CloneProposalAdjudications returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneProposalAdjudications(src []ProposalAdjudication) []ProposalAdjudication {
+	if src == nil {
+		return nil
+	}
+	dst := make([]ProposalAdjudication, len(src))
+	for i, item := range src {
+		dst[i] = CloneProposalAdjudication(item)
+	}
 	return dst
 }
 
@@ -668,6 +859,8 @@ func CloneKnowledgeQualityReport(src KnowledgeQualityReport) KnowledgeQualityRep
 func CloneImprovementItem(src ImprovementItem) ImprovementItem {
 	dst := src
 	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	dst.Alternatives = CloneStringSlice(src.Alternatives)
+	dst.PotentialSideEffects = CloneStringSlice(src.PotentialSideEffects)
 	dst.RelatedIDs = CloneStringSlice(src.RelatedIDs)
 	return dst
 }
@@ -677,6 +870,7 @@ func CloneSuggestedImprovementTask(src SuggestedImprovementTask) SuggestedImprov
 	dst := src
 	dst.AffectedFiles = CloneStringSlice(src.AffectedFiles)
 	dst.FindingIDs = CloneStringSlice(src.FindingIDs)
+	dst.DependsOnSuggestedIDs = CloneStringSlice(src.DependsOnSuggestedIDs)
 	return dst
 }
 
@@ -689,6 +883,10 @@ func CloneImprovementReport(src ImprovementReport) ImprovementReport {
 			dst.Items[i] = CloneImprovementItem(item)
 		}
 	}
+	dst.RankingSummary = CloneDiscoveryRankingSummary(src.RankingSummary)
+	dst.DeepModeStages = CloneDeepImproveStageStatuses(src.DeepModeStages)
+	dst.ModelDisagreements = CloneModelDisagreements(src.ModelDisagreements)
+	dst.PrimaryAdjudications = CloneProposalAdjudications(src.PrimaryAdjudications)
 	if src.SuppressedRecommendations != nil {
 		dst.SuppressedRecommendations = make([]SuppressedRecommendation, len(src.SuppressedRecommendations))
 		copy(dst.SuppressedRecommendations, src.SuppressedRecommendations)
@@ -749,6 +947,8 @@ func CloneProjectUnderstanding(src ProjectUnderstanding) ProjectUnderstanding {
 func CloneDiscoveryOpportunity(src DiscoveryOpportunity) DiscoveryOpportunity {
 	dst := src
 	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
+	dst.Alternatives = CloneStringSlice(src.Alternatives)
+	dst.PotentialSideEffects = CloneStringSlice(src.PotentialSideEffects)
 	dst.Assumptions = CloneStringSlice(src.Assumptions)
 	return dst
 }
@@ -784,6 +984,8 @@ func CloneEngineeringSummary(src *EngineeringSummary) *EngineeringSummary {
 	dst := *src
 	dst.Discovered = CloneStringSlice(src.Discovered)
 	dst.ContributingModels = CloneStringSlice(src.ContributingModels)
+	dst.DisagreementHighlights = CloneStringSlice(src.DisagreementHighlights)
+	dst.AdjudicationHighlights = CloneStringSlice(src.AdjudicationHighlights)
 	dst.Uncertainties = CloneStringSlice(src.Uncertainties)
 	dst.NextExecutableTasks = CloneStringSlice(src.NextExecutableTasks)
 	if src.Recommendations != nil {
@@ -820,6 +1022,8 @@ func CloneModelReasoningSummary(src *ModelReasoningSummary) *ModelReasoningSumma
 			dst.Rebuttals[i] = cp
 		}
 	}
+	dst.Disagreements = CloneModelDisagreements(src.Disagreements)
+	dst.Adjudications = CloneProposalAdjudications(src.Adjudications)
 	dst.ExecutedLayers = CloneReasoningLayerRecords(src.ExecutedLayers)
 	return &dst
 }

@@ -1260,3 +1260,100 @@ func TestContractJSONTasksRequestAndResponsePhase4(t *testing.T) {
 		t.Fatalf("TasksResponse(phase4) round-trip mismatch:\n got:  %+v\n want: %+v", decodedResp, phase4Resp)
 	}
 }
+
+func TestContractJSONPhase8CollabAndProjectDTOs(t *testing.T) {
+	ts := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// 1. DecideRequest with AcceptedRecommendationReasons round-trips and omits when empty.
+	minDecide := DecideRequest{Action: "record", AuditID: "aud_1"}
+	rawMinDecide, err := json.Marshal(minDecide)
+	if err != nil {
+		t.Fatalf("marshal minimal DecideRequest: %v", err)
+	}
+	assertExactObjectKeys(t, "DecideRequest(minimal)", rawMinDecide, []string{"action", "audit_id"})
+
+	fullDecide := DecideRequest{
+		Action:                        "record",
+		AuditID:                       "aud_1",
+		AcceptedRecommendations:       []string{"rec-1"},
+		AcceptedRecommendationReasons: map[string]string{"rec-1": "removes data race"},
+	}
+	rawFullDecide, err := json.Marshal(fullDecide)
+	if err != nil {
+		t.Fatalf("marshal Phase 8 DecideRequest: %v", err)
+	}
+	assertExactObjectKeys(t, "DecideRequest(phase8)", rawFullDecide, []string{
+		"action", "audit_id", "accepted_recommendations", "accepted_recommendation_reasons",
+	})
+	var decDecide DecideRequest
+	if err := json.Unmarshal(rawFullDecide, &decDecide); err != nil {
+		t.Fatalf("unmarshal Phase 8 DecideRequest: %v", err)
+	}
+	if !reflect.DeepEqual(decDecide, fullDecide) {
+		t.Fatalf("DecideRequest(phase8) round-trip mismatch:\n got:  %+v\n want: %+v", decDecide, fullDecide)
+	}
+
+	// 2. TasksResponse Phase 8 fields round-trip cleanly.
+	p8TasksResp := TasksResponse{
+		AuditID:            "aud_tasks_p8",
+		CollaborationState: types.CollabImprovementPending,
+		WorkflowCoordination: &types.TaskWorkflowCoordination{
+			ReadyTaskIDs:     []string{"tsk_1"},
+			BlockedTasks:     map[string][]string{"tsk_2": {"tsk_1"}},
+			TopologicalOrder: []string{"tsk_1", "tsk_2"},
+			PerTaskGuidance: map[string]types.TaskActionGuidance{
+				"tsk_1": {
+					TaskID:   "tsk_1",
+					Status:   types.TaskOpen,
+					Ready:    true,
+					NextStep: "implement tsk_1",
+					Milestones: &types.TaskVerificationMilestones{
+						CodeModified:   true,
+						CodeModifiedAt: &ts,
+						TestsStatus:    "passed",
+						TestsPassed:    true,
+					},
+				},
+			},
+		},
+		CommandResults: []types.ExecutedCommandResult{
+			{CommandID: "go-test", Command: []string{"go", "test", "./..."}, Status: "executed", ExitCode: 0, Output: "ok"},
+		},
+		DiagnosisSummary: "all checks green",
+	}
+	rawP8Tasks, err := json.Marshal(p8TasksResp)
+	if err != nil {
+		t.Fatalf("marshal Phase 8 TasksResponse: %v", err)
+	}
+	assertExactObjectKeys(t, "TasksResponse(phase8)", rawP8Tasks, []string{
+		"audit_id", "collaboration_state", "workflow_coordination", "command_results", "diagnosis_summary",
+	})
+	var decTasks TasksResponse
+	if err := json.Unmarshal(rawP8Tasks, &decTasks); err != nil {
+		t.Fatalf("unmarshal Phase 8 TasksResponse: %v", err)
+	}
+	if !reflect.DeepEqual(decTasks, p8TasksResp) {
+		t.Fatalf("TasksResponse(phase8) round-trip mismatch:\n got:  %+v\n want: %+v", decTasks, p8TasksResp)
+	}
+
+	// 3. ProjectRequest DeepMode round-trips and omits when false.
+	deepReq := ProjectRequest{
+		Action:        ProjectActionImprove,
+		WorkspacePath: "/repo/demo",
+		DeepMode:      true,
+	}
+	rawDeep, err := json.Marshal(deepReq)
+	if err != nil {
+		t.Fatalf("marshal ProjectRequest(deep_mode): %v", err)
+	}
+	assertExactObjectKeys(t, "ProjectRequest(deep_mode)", rawDeep, []string{
+		"action", "workspace_path", "deep_mode",
+	})
+	var decDeep ProjectRequest
+	if err := json.Unmarshal(rawDeep, &decDeep); err != nil {
+		t.Fatalf("unmarshal ProjectRequest(deep_mode): %v", err)
+	}
+	if !reflect.DeepEqual(decDeep, deepReq) {
+		t.Fatalf("ProjectRequest(deep_mode) round-trip mismatch:\n got:  %+v\n want: %+v", decDeep, deepReq)
+	}
+}

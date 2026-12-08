@@ -1,6 +1,9 @@
 package types
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // TaskType classifies the engineering task so workflow orchestration can choose
 // appropriate understanding depth, discovery passes, impact checks, and roles.
@@ -312,6 +315,38 @@ type KnowledgeEdge struct {
 	Metadata    map[string]string `json:"metadata,omitempty"`
 }
 
+// GraphQualitySnapshot records longitudinal structural quality metrics captured at graph sync time.
+type GraphQualitySnapshot struct {
+	SyncedAt                      time.Time `json:"synced_at"`
+	FileCount                     int       `json:"file_count"`
+	OversizedFileCount            int       `json:"oversized_file_count"`
+	MaxFileLines                  int       `json:"max_file_lines"`
+	HighCouplingModuleCount       int       `json:"high_coupling_module_count"`
+	UntestedModuleRatio           float64   `json:"untested_module_ratio"`
+	SemanticEdgeDensity           float64   `json:"semantic_edge_density"`
+	UnresolvedInternalImportRatio float64   `json:"unresolved_internal_import_ratio"`
+}
+
+// ArchitecturalTrendSummary summarizes longitudinal structural quality trends across graph snapshots.
+type ArchitecturalTrendSummary struct {
+	Status                   string  `json:"status"` // "improving" | "stable" | "degrading" | "insufficient_history"
+	SnapshotsCompared        int     `json:"snapshots_compared"`
+	OversizedFileDelta       int     `json:"oversized_file_delta,omitempty"`
+	HighCouplingModuleDelta  int     `json:"high_coupling_module_delta,omitempty"`
+	UntestedModuleRatioDelta float64 `json:"untested_module_ratio_delta,omitempty"`
+	UnresolvedImportDelta    float64 `json:"unresolved_import_delta,omitempty"`
+	Summary                  string  `json:"summary,omitempty"`
+}
+
+// RecurringRootCauseSummary aggregates repeated defect root causes across sessions and paths.
+type RecurringRootCauseSummary struct {
+	RootCause     string   `json:"root_cause"`
+	Category      string   `json:"category,omitempty"`
+	Occurrences   int      `json:"occurrences"`
+	AffectedPaths []string `json:"affected_paths,omitempty"`
+	Module        string   `json:"module,omitempty"`
+}
+
 // ProjectKnowledgeGraph stores the workspace-scoped, deny-policy-filtered structural graph.
 type ProjectKnowledgeGraph struct {
 	WorkspaceHash             string                        `json:"workspace_hash"`
@@ -327,6 +362,7 @@ type ProjectKnowledgeGraph struct {
 	Files                    map[string]KnowledgeFileState `json:"files,omitempty"`
 	Nodes                    map[string]KnowledgeNode      `json:"nodes,omitempty"`
 	Edges                    []KnowledgeEdge               `json:"edges,omitempty"`
+	QualityHistory           []GraphQualitySnapshot        `json:"quality_history,omitempty"`
 	PurgedDeniedCount        int                           `json:"purged_denied_count,omitempty"`
 	Warnings                 []string                      `json:"warnings,omitempty"`
 	SyncedAt                 time.Time                     `json:"synced_at"`
@@ -370,6 +406,9 @@ type CrossSessionRef struct {
 	ExecutionOutcome   string    `json:"execution_outcome,omitempty"` // PROMOTED | ROLLED_BACK | ROLLBACK_CONFLICT | FAILED | PAUSED
 	RollbackCount      int       `json:"rollback_count,omitempty"`
 	LastAttemptID      string    `json:"last_attempt_id,omitempty"`
+	RootCause          string    `json:"root_cause,omitempty"`
+	FindingCategory    string    `json:"finding_category,omitempty"`
+	LastFailureSummary string    `json:"last_failure_summary,omitempty"`
 	RecordedAt         time.Time `json:"recorded_at"`
 }
 
@@ -401,6 +440,7 @@ type SuppressedRecommendation struct {
 	Reason                 string `json:"reason"`
 	RejectedAlternative    string `json:"rejected_alternative,omitempty"`
 	RejectionReason        string `json:"rejection_reason,omitempty"`
+	AcceptanceReason       string `json:"acceptance_reason,omitempty"`
 }
 
 // AcceptedMemoryEntry is an in-memory orchestrator projection of a digest-verified acceptance
@@ -410,6 +450,8 @@ type AcceptedMemoryEntry struct {
 	Outcome                 string   `json:"outcome,omitempty"`
 	SafePaths               []string `json:"safe_paths,omitempty"`
 	AcceptedRecommendations []string `json:"accepted_recommendations,omitempty"`
+	Rationale               string   `json:"rationale,omitempty"`
+	AcceptanceReason        string   `json:"acceptance_reason,omitempty"`
 	TaskIDs                 []string `json:"task_ids,omitempty"`
 	LatestTaskStatus        string   `json:"latest_task_status,omitempty"`
 	Reverted                bool     `json:"reverted,omitempty"`
@@ -425,65 +467,125 @@ type AcceptedMemoryEntry struct {
 // HistoricalTradeoffSummary captures a compact, digest-verified summary of past accepted and
 // rejected trade-offs along with staleness and drift status.
 type HistoricalTradeoffSummary struct {
-	DecisionID              string   `json:"decision_id"`
-	Outcome                 string   `json:"outcome"`
-	SafePaths               []string `json:"safe_paths,omitempty"`
-	AcceptedRecommendations []string `json:"accepted_recommendations,omitempty"`
-	RejectedAlternatives    []string `json:"rejected_alternatives,omitempty"`
-	Stale                   bool     `json:"stale,omitempty"`
-	StaleReason             string   `json:"stale_reason,omitempty"`
-	ContractChanged         bool     `json:"contract_changed,omitempty"`
-	RequirementsChanged     bool     `json:"requirements_changed,omitempty"`
+	DecisionID              string            `json:"decision_id"`
+	Outcome                 string            `json:"outcome"`
+	Rationale               string            `json:"rationale,omitempty"`
+	SafePaths               []string          `json:"safe_paths,omitempty"`
+	AcceptedRecommendations []string          `json:"accepted_recommendations,omitempty"`
+	AcceptanceReasons       map[string]string `json:"acceptance_reasons,omitempty"`
+	RejectedAlternatives    []string          `json:"rejected_alternatives,omitempty"`
+	RejectionReasons        map[string]string `json:"rejection_reasons,omitempty"`
+	Stale                   bool              `json:"stale,omitempty"`
+	StaleReason             string            `json:"stale_reason,omitempty"`
+	ContractChanged         bool              `json:"contract_changed,omitempty"`
+	RequirementsChanged     bool              `json:"requirements_changed,omitempty"`
 }
 
 // KnowledgeQualityReport surfaces structural quality, staleness, defect recurrence, rollback
 // history, and contract-drift health of the workspace Knowledge Graph.
 type KnowledgeQualityReport struct {
-	ExtractorDistribution            map[string]int              `json:"extractor_distribution,omitempty"`
-	SemanticEdgeCount                int                         `json:"semantic_edge_count"`
-	SemanticEdgeDensity              float64                     `json:"semantic_edge_density"`
-	UnresolvedInternalImportRatio    float64                     `json:"unresolved_internal_import_ratio"`
-	TotalDecisions                   int                         `json:"total_decisions"`
-	StaleDecisionCount               int                         `json:"stale_decision_count"`
-	UnknownFreshnessDecisionCount    int                         `json:"unknown_freshness_decision_count"`
-	SupersededDecisionCount          int                         `json:"superseded_decision_count"`
-	RepeatedDefectClusterCount       int                         `json:"repeated_defect_cluster_count"`
-	RolledBackTaskCount              int                         `json:"rolled_back_task_count"`
-	RollbackConflictCount            int                         `json:"rollback_conflict_count"`
-	RegressedTaskCount               int                         `json:"regressed_task_count,omitempty"`
-	RequirementsDriftedDecisionCount int                         `json:"requirements_drifted_decision_count,omitempty"`
-	ContractDriftWarnings            []string                    `json:"contract_drift_warnings,omitempty"`
-	RequirementDriftWarnings         []string                    `json:"requirement_drift_warnings,omitempty"`
-	DefectHotspotModules             []string                    `json:"defect_hotspot_modules,omitempty"`
-	HistoricalTradeoffs              []HistoricalTradeoffSummary `json:"historical_tradeoffs,omitempty"`
+	ExtractorDistribution             map[string]int              `json:"extractor_distribution,omitempty"`
+	SemanticEdgeCount                 int                         `json:"semantic_edge_count"`
+	SemanticEdgeDensity               float64                     `json:"semantic_edge_density"`
+	UnresolvedInternalImportRatio     float64                     `json:"unresolved_internal_import_ratio"`
+	TotalDecisions                    int                         `json:"total_decisions"`
+	StaleDecisionCount                int                         `json:"stale_decision_count"`
+	UnknownFreshnessDecisionCount     int                         `json:"unknown_freshness_decision_count"`
+	SupersededDecisionCount           int                         `json:"superseded_decision_count"`
+	RepeatedDefectClusterCount        int                         `json:"repeated_defect_cluster_count"`
+	RolledBackTaskCount               int                         `json:"rolled_back_task_count"`
+	RollbackConflictCount             int                         `json:"rollback_conflict_count"`
+	RegressedTaskCount                int                         `json:"regressed_task_count,omitempty"`
+	RequirementsDriftedDecisionCount  int                         `json:"requirements_drifted_decision_count,omitempty"`
+	ContractDriftWarnings             []string                    `json:"contract_drift_warnings,omitempty"`
+	RequirementDriftWarnings          []string                    `json:"requirement_drift_warnings,omitempty"`
+	DefectHotspotModules              []string                    `json:"defect_hotspot_modules,omitempty"`
+	HistoricalTradeoffs               []HistoricalTradeoffSummary `json:"historical_tradeoffs,omitempty"`
+	RecurringRootCauses               []RecurringRootCauseSummary `json:"recurring_root_causes,omitempty"`
+	ArchitecturalTrend                *ArchitecturalTrendSummary  `json:"architectural_trend,omitempty"`
+	RepeatedRollbackTaskCount         int                         `json:"repeated_rollback_task_count,omitempty"`
+	RollbackHotspotModules            []string                    `json:"rollback_hotspot_modules,omitempty"`
+	BaselineDriftCount                int                         `json:"baseline_drift_count,omitempty"`
+	UnimplementedBaselineRequirements []string                    `json:"unimplemented_baseline_requirements,omitempty"`
+}
+
+// DeepImproveStageStatus records the execution status of one stage in Deep Improvement Mode.
+type DeepImproveStageStatus struct {
+	Stage         string `json:"stage"`  // "primary_analysis" | "peer_analysis" | "cross_model_discussion" | "primary_adjudication"
+	Status        string `json:"status"` // "executed" | "skipped_budget" | "skipped_cap" | "skipped_no_peer" | "skipped_no_novelty" | "failed"
+	ModelAlias    string `json:"model_alias,omitempty"`
+	ModelFamily   string `json:"model_family,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	ItemsProduced int    `json:"items_produced,omitempty"`
+}
+
+// ModelDisagreement records a structured cross-model disagreement or challenge between primary and peer models.
+type ModelDisagreement struct {
+	ID              string   `json:"id"`
+	Topic           string   `json:"topic"`
+	TargetID        string   `json:"target_id,omitempty"`
+	Stance          string   `json:"stance"` // "CORROBORATE" | "CHALLENGE" | "REFINE"
+	PrimaryModel    string   `json:"primary_model,omitempty"`
+	PeerModel       string   `json:"peer_model,omitempty"`
+	PrimaryPosition string   `json:"primary_position"`
+	PeerPosition    string   `json:"peer_position"`
+	EvidenceRefs    []string `json:"evidence_refs,omitempty"`
+	Resolution      string   `json:"resolution,omitempty"`
+}
+
+// ProposalAdjudication records the primary model's evidence-verified adjudication of a candidate proposal.
+type ProposalAdjudication struct {
+	ProposalID             string               `json:"proposal_id"`
+	Title                  string               `json:"title,omitempty"`
+	ProposedBy             string               `json:"proposed_by,omitempty"`
+	Disposition            string               `json:"disposition"` // "accepted" | "refined" | "rejected" | "deferred"
+	Rationale              string               `json:"rationale"`
+	EvidenceVerified       bool                 `json:"evidence_verified"`
+	EvidenceRefs           []string             `json:"evidence_refs,omitempty"`
+	ResolvedDisagreementID string               `json:"resolved_disagreement_id,omitempty"`
+	Bucket                 RecommendationBucket `json:"recommendation_bucket,omitempty"`
+	ActionTier             DiscoveryActionTier  `json:"action_tier,omitempty"`
 }
 
 // ImprovementItem describes one prioritized, strictly advisory continuous-improvement finding.
 type ImprovementItem struct {
-	ID                       string              `json:"id"`
-	Category                 string              `json:"category"` // repeated_defect | regressed_or_rolled_back_task | unfinished_task | architectural_degradation | missing_tests | stale_decision | simplification | recent_change_gap
-	Title                    string              `json:"title"`
-	ActionTier               DiscoveryActionTier `json:"action_tier"`
-	EpistemicTier            EpistemicTier       `json:"epistemic_tier"`
-	Summary                  string              `json:"summary"`
-	EvidenceRefs             []string            `json:"evidence_refs,omitempty"`
-	RecommendedAction        string              `json:"recommended_action,omitempty"`
-	RelatedIDs               []string            `json:"related_ids,omitempty"`
-	PriorityScore            float64             `json:"priority_score"`
-	ReconsiderationJustified bool                `json:"reconsideration_justified,omitempty"`
-	ReconsiderationReason    string              `json:"reconsideration_reason,omitempty"`
+	ID                       string               `json:"id"`
+	Category                 string               `json:"category"` // repeated_defect | regressed_or_rolled_back_task | unfinished_task | architectural_degradation | missing_tests | stale_decision | simplification | recent_change_gap
+	Title                    string               `json:"title"`
+	ActionTier               DiscoveryActionTier  `json:"action_tier"`
+	Bucket                   RecommendationBucket `json:"recommendation_bucket,omitempty"`
+	SourceKind               string               `json:"source_kind,omitempty"`
+	EpistemicTier            EpistemicTier        `json:"epistemic_tier"`
+	Summary                  string               `json:"summary"`
+	Problem                  string               `json:"problem,omitempty"`
+	ImpactScope              string               `json:"impact_scope,omitempty"`
+	WhyWorthHandling         string               `json:"why_worth_handling,omitempty"`
+	EvidenceRefs             []string             `json:"evidence_refs,omitempty"`
+	RecommendedAction        string               `json:"recommended_action,omitempty"`
+	Alternatives             []string             `json:"alternatives,omitempty"`
+	ImplementationCost       int                  `json:"implementation_cost,omitempty"`
+	EstimatedCost            string               `json:"estimated_cost,omitempty"`
+	PotentialSideEffects     []string             `json:"potential_side_effects,omitempty"`
+	VerificationMethod       string               `json:"verification_method,omitempty"`
+	RelatedIDs               []string             `json:"related_ids,omitempty"`
+	PriorityScore            float64              `json:"priority_score"`
+	ReconsiderationJustified bool                 `json:"reconsideration_justified,omitempty"`
+	ReconsiderationReason    string               `json:"reconsideration_reason,omitempty"`
 }
 
 // SuggestedImprovementTask is an optional, developer-controlled task DAG candidate produced by
 // continuous improvement analysis for explicit creation via verify_tasks(action="create").
 type SuggestedImprovementTask struct {
-	Title         string              `json:"title"`
-	Description   string              `json:"description"`
-	AffectedFiles []string            `json:"affected_files,omitempty"`
-	FindingIDs    []string            `json:"finding_ids,omitempty"`
-	DecisionID    string              `json:"decision_id,omitempty"`
-	PriorityScore float64             `json:"priority_score"`
-	ActionTier    DiscoveryActionTier `json:"action_tier"`
+	Title                 string               `json:"title"`
+	Description           string               `json:"description"`
+	AffectedFiles         []string             `json:"affected_files,omitempty"`
+	FindingIDs            []string             `json:"finding_ids,omitempty"`
+	DecisionID            string               `json:"decision_id,omitempty"`
+	PriorityScore         float64              `json:"priority_score"`
+	ActionTier            DiscoveryActionTier  `json:"action_tier"`
+	Bucket                RecommendationBucket `json:"recommendation_bucket,omitempty"`
+	VerificationMethod    string               `json:"verification_method,omitempty"`
+	DependsOnSuggestedIDs []string             `json:"depends_on_suggested_ids,omitempty"`
 }
 
 // ImprovementReport is returned by verify_project(action="improve") and CLI `crossverify project improve`.
@@ -493,6 +595,11 @@ type ImprovementReport struct {
 	ReadOnly                  bool                       `json:"read_only"`
 	AdvisoryOnly              bool                       `json:"advisory_only"`
 	Items                     []ImprovementItem          `json:"items,omitempty"`
+	RankingSummary            *DiscoveryRankingSummary   `json:"ranking_summary,omitempty"`
+	DeepModeExecuted          bool                       `json:"deep_mode_executed,omitempty"`
+	DeepModeStages            []DeepImproveStageStatus   `json:"deep_mode_stages,omitempty"`
+	ModelDisagreements        []ModelDisagreement        `json:"model_disagreements,omitempty"`
+	PrimaryAdjudications      []ProposalAdjudication     `json:"primary_adjudications,omitempty"`
 	SuppressedRecommendations []SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
 	SuggestedTasks            []SuggestedImprovementTask `json:"suggested_tasks,omitempty"`
 	KnowledgeQuality          KnowledgeQualityReport     `json:"knowledge_quality"`
@@ -650,10 +757,13 @@ type BusinessStateTransition struct {
 
 // BusinessWorkflowStep represents one ordered step in a traced business workflow.
 type BusinessWorkflowStep struct {
-	Symbol      string `json:"symbol"`
-	Module      string `json:"module,omitempty"`
-	Kind        string `json:"kind"` // api_entry | validation | business_logic | state_write | external_call | compensation | persistence
-	EvidenceRef string `json:"evidence_ref,omitempty"`
+	Symbol        string        `json:"symbol"`
+	Module        string        `json:"module,omitempty"`
+	Kind          string        `json:"kind"` // api_entry | validation | business_logic | state_write | external_call | compensation | persistence
+	EvidenceRef   string        `json:"evidence_ref,omitempty"`
+	EpistemicTier EpistemicTier `json:"epistemic_tier,omitempty"`
+	BoundaryKind  string        `json:"boundary_kind,omitempty"` // "" | cross_module | cross_language | external_service | async | dynamic
+	Uncertainties []string      `json:"uncertainties,omitempty"`
 }
 
 // BusinessWorkflow summarizes an end-to-end domain workflow, state transitions, and test coverage.
@@ -669,19 +779,50 @@ type BusinessWorkflow struct {
 	RelevantTests             []string                  `json:"relevant_tests,omitempty"`
 	EpistemicTier             EpistemicTier             `json:"epistemic_tier"`
 	Stale                     bool                      `json:"stale,omitempty"`
+	Uncertainties             []string                  `json:"uncertainties,omitempty"`
+	BoundaryCrossings         []string                  `json:"boundary_crossings,omitempty"`
+	ChainTruncated            bool                      `json:"chain_truncated,omitempty"`
 }
 
 // BusinessWorkflowGap flags a detected gap or risk across extracted business workflows.
 type BusinessWorkflowGap struct {
-	ID             string                  `json:"id"`
-	Kind           BusinessWorkflowGapKind `json:"kind"`
-	WorkflowID     string                  `json:"workflow_id,omitempty"`
-	Entity         string                  `json:"entity,omitempty"`
-	Title          string                  `json:"title"`
-	Severity       string                  `json:"severity"` // high | medium | low
-	EpistemicTier  EpistemicTier           `json:"epistemic_tier"`
-	EvidenceRefs   []string                `json:"evidence_refs,omitempty"`
-	RecommendedFix string                  `json:"recommended_fix,omitempty"`
+	ID                string                  `json:"id"`
+	Kind              BusinessWorkflowGapKind `json:"kind"`
+	WorkflowID        string                  `json:"workflow_id,omitempty"`
+	Entity            string                  `json:"entity,omitempty"`
+	Title             string                  `json:"title"`
+	Severity          string                  `json:"severity"` // high | medium | low
+	EpistemicTier     EpistemicTier           `json:"epistemic_tier"`
+	EvidenceRefs      []string                `json:"evidence_refs,omitempty"`
+	RecommendedFix    string                  `json:"recommended_fix,omitempty"`
+	Uncertainties     []string                `json:"uncertainties,omitempty"`
+	BoundaryCrossings []string                `json:"boundary_crossings,omitempty"`
+}
+
+// WorkflowScanCoverage transparently reports file scanning, exclusion counts, parse failures,
+// unresolved/dynamic/async/external boundaries, and detector abstention reasons.
+type WorkflowScanCoverage struct {
+	TotalCandidateFiles          int               `json:"total_candidate_files"`
+	ScannedFileCount             int               `json:"scanned_file_count"`
+	ScannedByLanguage            map[string]int    `json:"scanned_by_language,omitempty"`
+	UnsupportedLanguageFileCount int               `json:"unsupported_language_file_count"`
+	SkippedTestOrGeneratedCount  int               `json:"skipped_test_or_generated_count"`
+	SkippedByBudgetCount         int               `json:"skipped_by_budget_count"`
+	SkippedBySizeCount           int               `json:"skipped_by_size_count"`
+	SkippedByDenyCount           int               `json:"skipped_by_deny_count"` // observed exclusions; lower bound when DeniedSubtreePruned is true
+	DeniedSubtreePruned          bool              `json:"denied_subtree_pruned,omitempty"`
+	SkippedUnreadableCount       int               `json:"skipped_unreadable_count"`
+	StaleFileCount               int               `json:"stale_file_count"`
+	ParseFailuresTotal           int               `json:"parse_failures_total"`
+	ParseFailuresByLanguage      map[string]int    `json:"parse_failures_by_language,omitempty"`
+	UnresolvedCallSiteCount      int               `json:"unresolved_call_site_count"`
+	InterfaceCallCount           int               `json:"interface_call_count"`
+	DynamicCallCount             int               `json:"dynamic_call_count"`
+	AsyncBoundaryCount           int               `json:"async_boundary_count"`
+	ExternalServiceCallCount     int               `json:"external_service_call_count"`
+	TruncatedChainCount          int               `json:"truncated_chain_count"`
+	OutputTruncated              bool              `json:"output_truncated,omitempty"`
+	AbstainedByDetector          map[string]string `json:"abstained_by_detector,omitempty"`
 }
 
 // BusinessWorkflowMap aggregates extracted entities, transitions, workflows, and workflow gaps.
@@ -692,6 +833,7 @@ type BusinessWorkflowMap struct {
 	Gaps               []BusinessWorkflowGap     `json:"gaps,omitempty"`
 	CoverageIncomplete bool                      `json:"coverage_incomplete,omitempty"`
 	ScannedFileCount   int                       `json:"scanned_file_count,omitempty"`
+	ScanCoverage       *WorkflowScanCoverage     `json:"scan_coverage,omitempty"`
 	AbstainedDetectors []string                  `json:"abstained_detectors,omitempty"`
 	Warnings           []string                  `json:"warnings,omitempty"`
 }
@@ -901,10 +1043,70 @@ func (t DiscoveryActionTier) IsValid() bool {
 	}
 }
 
+// RecommendationBucket classifies proactive recommendations into 4 explicit buckets
+// while preserving 100% compatibility with the 3-tier DiscoveryActionTier taxonomy.
+type RecommendationBucket string
+
+const (
+	BucketMandatoryCorrection RecommendationBucket = "mandatory_correction"
+	BucketValuableImprovement RecommendationBucket = "valuable_improvement"
+	BucketProductOpportunity  RecommendationBucket = "product_opportunity"
+	BucketSpeculativeIdea     RecommendationBucket = "speculative_idea"
+)
+
+// AllRecommendationBuckets returns all 4 supported RecommendationBucket values in canonical order.
+func AllRecommendationBuckets() []RecommendationBucket {
+	return []RecommendationBucket{
+		BucketMandatoryCorrection,
+		BucketValuableImprovement,
+		BucketProductOpportunity,
+		BucketSpeculativeIdea,
+	}
+}
+
+// IsValid reports whether b is a recognized RecommendationBucket.
+func (b RecommendationBucket) IsValid() bool {
+	return IsValidRecommendationBucket(b)
+}
+
+// IsValidRecommendationBucket reports whether b is one of the 4 canonical RecommendationBucket values.
+func IsValidRecommendationBucket(b RecommendationBucket) bool {
+	switch b {
+	case BucketMandatoryCorrection, BucketValuableImprovement, BucketProductOpportunity, BucketSpeculativeIdea:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeRecommendationBucket normalizes raw bucket strings (including common aliases and
+// legacy DiscoveryActionTier literals) into a canonical RecommendationBucket, returning ""
+// when unrecognized.
+func NormalizeRecommendationBucket(raw string) RecommendationBucket {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.ReplaceAll(norm, "-", "_")
+	norm = strings.ReplaceAll(norm, " ", "_")
+	switch norm {
+	case string(BucketMandatoryCorrection), "mandatory", "required_fix", "must_fix":
+		return BucketMandatoryCorrection
+	case string(BucketValuableImprovement), "optional_improvement", "improvement", "engineering_improvement":
+		return BucketValuableImprovement
+	case string(BucketProductOpportunity), "product", "product_idea", "feature_opportunity":
+		return BucketProductOpportunity
+	case string(BucketSpeculativeIdea), "speculative", "speculative_future_idea":
+		return BucketSpeculativeIdea
+	default:
+		return ""
+	}
+}
+
 // DiscoveryRankingSummary summarizes opportunity tier counts and low-value noise pruning.
+// OptionalImprovements == ValuableImprovements + ProductOpportunities for 100% legacy compatibility.
 type DiscoveryRankingSummary struct {
 	MandatoryCorrections int `json:"mandatory_corrections"`
 	OptionalImprovements int `json:"optional_improvements"`
+	ValuableImprovements int `json:"valuable_improvements"`
+	ProductOpportunities int `json:"product_opportunities"`
 	SpeculativeIdeas     int `json:"speculative_ideas"`
 	PrunedLowValueCount  int `json:"pruned_low_value_count,omitempty"`
 }
@@ -916,17 +1118,24 @@ type DiscoveryOpportunity struct {
 	Perspective                DiscoveryPerspective    `json:"perspective"`
 	Classification             DiscoveryClassification `json:"classification,omitempty"`
 	ActionTier                 DiscoveryActionTier     `json:"action_tier,omitempty"`
+	Bucket                     RecommendationBucket    `json:"recommendation_bucket,omitempty"`
 	SourceKind                 string                  `json:"source_kind,omitempty"` // static_analysis | model_inference
 	EvolutionCategory          EvolutionRiskCategory   `json:"evolution_category,omitempty"`
 	EpistemicTier              EpistemicTier           `json:"epistemic_tier"`
 	WhatIsMissing              string                  `json:"what_is_missing"`
 	WhyItMatters               string                  `json:"why_it_matters"`
+	Problem                    string                  `json:"problem,omitempty"`
+	ImpactScope                string                  `json:"impact_scope,omitempty"`
+	WhyWorthHandling           string                  `json:"why_worth_handling,omitempty"`
 	AffectedWorkflow           string                  `json:"affected_workflow,omitempty"`
 	EvidenceRefs               []string                `json:"evidence_refs,omitempty"`
 	ConsequenceIfUnresolved    string                  `json:"consequence_if_unresolved,omitempty"`
 	RecommendedSolution        string                  `json:"recommended_solution,omitempty"`
+	Alternatives               []string                `json:"alternatives,omitempty"`
 	EstimatedCost              string                  `json:"estimated_cost,omitempty"`
 	ExpectedBenefit            string                  `json:"expected_benefit,omitempty"`
+	PotentialSideEffects       []string                `json:"potential_side_effects,omitempty"`
+	VerificationMethod         string                  `json:"verification_method,omitempty"`
 	Assumptions                []string                `json:"assumptions,omitempty"`
 	UserValue                  int                     `json:"user_value"`
 	EngineeringImpact          int                     `json:"engineering_impact"`
@@ -986,14 +1195,18 @@ type ActionableRecommendation struct {
 // discovered, recommended, which models contributed, what is verified vs uncertain,
 // and concrete optional next executable tasks.
 type EngineeringSummary struct {
-	Understood          string                     `json:"understood"`
-	Discovered          []string                   `json:"discovered,omitempty"`
-	Recommendations     []ActionableRecommendation `json:"recommendations,omitempty"`
-	ContributingModels  []string                   `json:"contributing_models,omitempty"`
-	VerifiedCount       int                        `json:"verified_count"`
-	InferredCount       int                        `json:"inferred_count"`
-	Uncertainties       []string                   `json:"uncertainties,omitempty"`
-	NextExecutableTasks []string                   `json:"next_executable_tasks,omitempty"`
+	Understood             string                     `json:"understood"`
+	Discovered             []string                   `json:"discovered,omitempty"`
+	Recommendations        []ActionableRecommendation `json:"recommendations,omitempty"`
+	ContributingModels     []string                   `json:"contributing_models,omitempty"`
+	VerifiedCount          int                        `json:"verified_count"`
+	StronglySupportedCount int                        `json:"strongly_supported_count,omitempty"`
+	InferredCount          int                        `json:"inferred_count"`
+	SpeculativeCount       int                        `json:"speculative_count,omitempty"`
+	DisagreementHighlights []string                   `json:"disagreement_highlights,omitempty"`
+	AdjudicationHighlights []string                   `json:"adjudication_highlights,omitempty"`
+	Uncertainties          []string                   `json:"uncertainties,omitempty"`
+	NextExecutableTasks    []string                   `json:"next_executable_tasks,omitempty"`
 }
 
 // ModelReasoningSummary separates deterministic static facts from model-assisted inference,
@@ -1011,9 +1224,13 @@ type ModelReasoningSummary struct {
 	CallsUsed              int                        `json:"calls_used,omitempty"`
 	MaxModelCalls          int                        `json:"max_model_calls,omitempty"`
 	StaticConfirmedCount   int                        `json:"static_confirmed_count"`
+	StaticFactCount        int                        `json:"static_fact_count,omitempty"`
+	StaticInferredCount    int                        `json:"static_inferred_count,omitempty"`
 	ModelInferredCount     int                        `json:"model_inferred_count"`
 	IndependentAnalyses    []ModelIndependentAnalysis `json:"independent_analyses,omitempty"`
 	Rebuttals              []ModelRebuttalNote        `json:"rebuttals,omitempty"`
+	Disagreements          []ModelDisagreement        `json:"disagreements,omitempty"`
+	Adjudications          []ProposalAdjudication     `json:"adjudications,omitempty"`
 	RebuttalStoppedNoNovel bool                       `json:"rebuttal_stopped_no_novelty,omitempty"`
 	ExecutedLayers         []ReasoningLayerRecord     `json:"executed_layers,omitempty"`
 	SynthesisGuidance      string                     `json:"synthesis_guidance,omitempty"`

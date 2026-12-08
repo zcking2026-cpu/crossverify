@@ -72,8 +72,12 @@ type RawCrossSessionRecord struct {
 	Severity           string
 	RawPaths           []string
 	RevisionOrSnapshot string
-	RecordDigest       string                // stored DecisionRecord digest when Kind == "decision"
-	Decision           *types.DecisionRecord // required when Kind == "decision" for canonical digest verification
+	RecordDigest       string                   // stored DecisionRecord digest when Kind == "decision"
+	Decision           *types.DecisionRecord    // required when Kind == "decision" for canonical digest verification
+	Finding            *types.FindingEnrichment // optional structured enrichment when Kind == "finding"
+	RootCause          string
+	FindingCategory    string
+	LastFailureSummary string
 	Stale              bool
 	StaleReason        string
 	SupersededBy       string
@@ -272,6 +276,17 @@ func BuildCrossSessionRefs(sb *sandbox.Sandbox, rawRefs []RawCrossSessionRecord)
 			recordedAt = recordedAt.UTC().Round(0)
 		}
 
+		rawRootCause := strings.TrimSpace(raw.RootCause)
+		rawFindingCat := strings.TrimSpace(raw.FindingCategory)
+		if kind == "finding" && raw.Finding != nil {
+			if rawRootCause == "" {
+				rawRootCause = strings.TrimSpace(raw.Finding.RootCause)
+			}
+			if rawFindingCat == "" {
+				rawFindingCat = strings.TrimSpace(string(raw.Finding.Category))
+			}
+		}
+
 		out = append(out, types.CrossSessionRef{
 			Kind:               kind,
 			SourceAuditID:      auditID,
@@ -292,6 +307,9 @@ func BuildCrossSessionRefs(sb *sandbox.Sandbox, rawRefs []RawCrossSessionRecord)
 			ExecutionOutcome:   strings.TrimSpace(raw.ExecutionOutcome),
 			RollbackCount:      raw.RollbackCount,
 			LastAttemptID:      strings.TrimSpace(raw.LastAttemptID),
+			RootCause:          sanitizeText(rawRootCause, 200),
+			FindingCategory:    sanitizeText(rawFindingCat, 80),
+			LastFailureSummary: sanitizeText(strings.TrimSpace(raw.LastFailureSummary), 240),
 			RecordedAt:         recordedAt,
 		})
 	}
@@ -358,6 +376,9 @@ func filterSafeCrossSessionRefsLive(sb *sandbox.Sandbox, refs []types.CrossSessi
 		cp.RecordDigest = digest
 		cp.ProjectionBasis = projectionBasis
 		cp.SafePaths = safePaths
+		cp.RootCause = sanitizeText(cp.RootCause, 200)
+		cp.FindingCategory = sanitizeText(cp.FindingCategory, 80)
+		cp.LastFailureSummary = sanitizeText(cp.LastFailureSummary, 240)
 		out = append(out, cp)
 	}
 	if len(out) == 0 {
@@ -476,6 +497,13 @@ func isSafeGraphNode(sb *sandbox.Sandbox, n types.KnowledgeNode) bool {
 	}
 	if isSensitiveEdgeEndpoint(sb, n.ID) {
 		return false
+	}
+	if rawList := n.Metadata["source_files_digest_paths"]; rawList != "" {
+		for _, p := range parseSourceFilesDigestPaths(rawList) {
+			if isSensitiveMetadataPathValue(sb, p) || isSensitiveModule(sb, p) {
+				return false
+			}
+		}
 	}
 	return !pathListHasSensitive(sb, n.SourcePaths)
 }

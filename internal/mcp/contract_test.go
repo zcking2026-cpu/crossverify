@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -29,6 +30,7 @@ import (
 	"crossverify/internal/orchestrator"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
+	"crossverify/internal/sandbox"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -992,6 +994,10 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 			t.Fatalf("verify_decide.properties.%s.items = %+v, want {type: string}", field, arrProp["items"])
 		}
 	}
+	accReasonsProp := assertPropType(t, decideProps, "accepted_recommendation_reasons", "object", "verify_decide.properties")
+	if accAddl, _ := accReasonsProp["additionalProperties"].(map[string]any); accAddl == nil || accAddl["type"] != "string" {
+		t.Fatalf("verify_decide.properties.accepted_recommendation_reasons.additionalProperties = %+v, want {type: string}", accReasonsProp["additionalProperties"])
+	}
 	rejReasonsProp := assertPropType(t, decideProps, "rejected_alternative_reasons", "object", "verify_decide.properties")
 	if rejAddl, _ := rejReasonsProp["additionalProperties"].(map[string]any); rejAddl == nil || rejAddl["type"] != "string" {
 		t.Fatalf("verify_decide.properties.rejected_alternative_reasons.additionalProperties = %+v, want {type: string}", rejReasonsProp["additionalProperties"])
@@ -1089,7 +1095,7 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	for _, field := range []string{"action", "workspace_path", "query_kind", "target", "proposed_change", "detail"} {
 		assertPropType(t, projectProps, field, "string", "verify_project.properties")
 	}
-	for _, field := range []string{"verify_content", "force_full", "include_evolution_risks", "auto_sync", "use_model"} {
+	for _, field := range []string{"verify_content", "force_full", "include_evolution_risks", "auto_sync", "use_model", "deep_mode", "disable_model", "adaptive_reasoning"} {
 		assertPropType(t, projectProps, field, "boolean", "verify_project.properties")
 	}
 	for _, field := range []string{"max_files", "max_opportunities", "max_depth"} {
@@ -1133,8 +1139,30 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		"disabled_by_caller",
 		"cost_budget_usd",
 		"atomically",
+		"deep_mode=true",
+	})
+	tasksDesc, _ := byName["verify_tasks"]["description"].(string)
+	assertDescContains("verify_tasks.description", tasksDesc, []string{
+		"CodeModified",
+		"TestsPassed/TestsStatus",
+		"IndependentReviewPassed",
+		"workflow_coordination",
+		"ready_task_ids",
+		"blocked_tasks",
+		"re_review_plan_text",
+		"pause/resume/cancel",
+		"allow_writes=false",
 	})
 	for propName, wants := range map[string][]string{
+		"action": {
+			"sync/invalidate/query are strictly static-only",
+			"deep_mode/use_model",
+		},
+		"deep_mode": {
+			"Deep Improvement Mode",
+			"action='improve'",
+			"$0 static read-only",
+		},
 		"adaptive_reasoning": {
 			"defaults.adaptive_project_reasoning",
 			"$0.25",
@@ -1142,17 +1170,23 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 			"read-only",
 			"use_model=true",
 			"disabled_by_caller",
+			"strictly static-only sync/invalidate/query",
 		},
 		"use_model": {
 			"use_model=false",
 			"adaptive_reasoning=false",
 			"precedence over use_model=true",
 			"disabled_by_caller",
+			"strictly static-only sync/invalidate/query",
 		},
 		"disable_model": {
 			"$0 static-only",
 			"disabled_by_caller",
 			"defaults.adaptive_project_reasoning=true",
+			"deep_mode=true",
+		},
+		"max_model_calls": {
+			"strictly static-only sync/invalidate/query",
 		},
 		"cost_budget_usd": {
 			"durable workspace",
@@ -2180,5 +2214,377 @@ func TestMCPDeadPIDRecoveryViaStatusAndReverify(t *testing.T) {
 	revResp := parseAuditResp(t, revMsg)
 	if revResp.Status != types.JobCompleted || revResp.Verdict != types.VerdictPass {
 		t.Fatalf("expected verify_reverify recovery to complete PASS, got %+v", revResp)
+	}
+}
+
+func TestPhase8MCPUnifiedCompactionSchemaAndRedaction(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	// 1. Direct MCP compactProjectResponse + marshalAndRedactResult retains F-014 and F-007 fields
+	//    without double-stripping established metadata, while preserving detail="full" truncation hints.
+	entities := make([]types.BusinessEntitySummary, 12)
+	for i := range entities {
+		entities[i] = types.BusinessEntitySummary{
+			ID:            fmt.Sprintf("ent_%02d", i),
+			Name:          fmt.Sprintf("Order%02d", i),
+			Module:        "internal/orders",
+			States:        []string{"NEW", "PAID"},
+			EpistemicTier: types.EpistemicStronglySupported,
+		}
+	}
+	cost := 0.042
+	fullResp := &transport.ProjectResponse{
+		Action:        transport.ProjectActionDiscover,
+		WorkspaceHash: "ws_phase8_mcp_compact",
+		GraphSummary: &types.KnowledgeGraphSummary{
+			WorkspaceHash:            "ws_phase8_mcp_compact",
+			Generation:               3,
+			DenyPolicyDigest:         "sha256:denypolicydigest123",
+			Complete:                 true,
+			AuthoritativeEnumeration: true,
+			FileCount:                12,
+			NodeCount:                40,
+			EdgeCount:                28,
+		},
+		Understanding: &types.ProjectUnderstanding{
+			WorkspaceHash: "ws_phase8_mcp_compact",
+			BusinessWorkflows: &types.BusinessWorkflowMap{
+				Entities:         entities,
+				ScannedFileCount: 12,
+				ScanCoverage: &types.WorkflowScanCoverage{
+					TotalCandidateFiles: 15,
+					ScannedFileCount:    12,
+					SkippedByDenyCount:  3,
+					DeniedSubtreePruned: true,
+				},
+			},
+		},
+		DiscoverySummary: &types.DiscoveryRankingSummary{
+			MandatoryCorrections: 1,
+			OptionalImprovements: 2,
+			ValuableImprovements: 1,
+			ProductOpportunities: 1,
+			SpeculativeIdeas:     0,
+		},
+		Opportunities: []types.DiscoveryOpportunity{
+			{
+				ID:                  "opp_val_1",
+				Title:               "Add unit tests for internal/api",
+				Perspective:         types.PerspectiveReliability,
+				ActionTier:          types.ActionTierOptionalImprovement,
+				Bucket:              types.BucketValuableImprovement,
+				EpistemicTier:       types.EpistemicConfirmed,
+				WhatIsMissing:       "Unit tests missing",
+				WhyItMatters:        "Prevents regressions",
+				EvidenceRefs:        []string{"internal/api/handler.go:10"},
+				RecommendedSolution: "Add deterministic unit tests in internal/api.",
+				VerificationMethod:  "go test -race ./internal/api/...",
+				PriorityScore:       88.5,
+			},
+			{
+				ID:                  "opp_prod_1",
+				Title:               "Expose bulk export API",
+				Perspective:         types.PerspectiveProductOpportunities,
+				ActionTier:          types.ActionTierOptionalImprovement,
+				Bucket:              types.BucketProductOpportunity,
+				EpistemicTier:       types.EpistemicInferred,
+				WhatIsMissing:       "Batch export endpoint",
+				WhyItMatters:        "Improves developer ergonomics",
+				EvidenceRefs:        []string{"internal/api/handler.go:25"},
+				RecommendedSolution: "Add POST /export endpoint with pagination.",
+				VerificationMethod:  "Add handler integration test for batch export.",
+				PriorityScore:       72.0,
+			},
+		},
+		ModelReasoning: &types.ModelReasoningSummary{
+			Mode:                 "independent_multi_model",
+			NoveltyKey:           "nov_sha256_phase8_keep",
+			StaticConfirmedCount: 1,
+			ModelInferredCount:   1,
+			CallsUsed:            2,
+		},
+		CostLedger: &types.CostLedgerSnapshot{
+			BudgetUSD: 0.25,
+			SpentUSD:  0.042,
+			Entries: []types.CostEntry{
+				{
+					AttemptID:   "att_1",
+					Provider:    "openai",
+					Model:       "gpt-5.4",
+					ActualUSD:   0.042,
+					ReservedUSD: 0.05,
+				},
+			},
+		},
+		EstimatedCostUSD:          &cost,
+		KnowledgeQuality:          &types.KnowledgeQualityReport{SemanticEdgeCount: 14},
+		SuppressedRecommendations: []types.SuppressedRecommendation{{OpportunityID: "sup_1", Title: "Suppressed item", Reason: "suppressed_by_accepted_decision"}},
+		ReasoningTrace:            []types.ReasoningLayerRecord{{Layer: "static_graph", Status: "executed"}},
+		Warnings:                  []string{"advisory_warning"},
+	}
+
+	// Shared single orchestrator compaction path used by both service and MCP (F-003).
+	compacted := orchestrator.CompactProjectResponse(fullResp)
+	jsonText, err := marshalAndRedactResult(compacted)
+	if err != nil {
+		t.Fatalf("marshalAndRedactResult(compacted): %v", err)
+	}
+	fullJSONText, err := marshalAndRedactResult(fullResp)
+	if err != nil {
+		t.Fatalf("marshalAndRedactResult(fullResp): %v", err)
+	}
+	var decoded, decodedFull map[string]any
+	if err := json.Unmarshal([]byte(jsonText), &decoded); err != nil {
+		t.Fatalf("unmarshal compacted MCP JSON: %v\n%s", err, jsonText)
+	}
+	if err := json.Unmarshal([]byte(fullJSONText), &decodedFull); err != nil {
+		t.Fatalf("unmarshal full MCP JSON: %v\n%s", err, fullJSONText)
+	}
+	// F-003 compact vs full parity assertions:
+	// Compact omits cost_ledger.entries, graph_summary.deny_policy_digest, and model_reasoning.novelty_key
+	// while preserving totals, bounded business_workflows, top-level summary/telemetry fields, and F-007 metadata.
+	clMap, _ := decoded["cost_ledger"].(map[string]any)
+	if _, hasEntries := clMap["entries"]; hasEntries {
+		t.Fatalf("F-003 compact MCP JSON must omit cost_ledger.entries: %+v", clMap)
+	}
+	if clMap["spent_usd"] != float64(0.042) || clMap["budget_usd"] != float64(0.25) {
+		t.Fatalf("F-003 compact MCP JSON must preserve cost_ledger totals: %+v", clMap)
+	}
+	gsMap, _ := decoded["graph_summary"].(map[string]any)
+	if _, hasDigest := gsMap["deny_policy_digest"]; hasDigest {
+		t.Fatalf("F-003 compact MCP JSON must omit graph_summary.deny_policy_digest: %+v", gsMap)
+	}
+	mrMap, _ := decoded["model_reasoning"].(map[string]any)
+	if _, hasNK := mrMap["novelty_key"]; hasNK {
+		t.Fatalf("F-003 compact MCP JSON must omit model_reasoning.novelty_key: %+v", mrMap)
+	}
+	// Full JSON must retain all 3 fields!
+	fullCL, _ := decodedFull["cost_ledger"].(map[string]any)
+	if fullEntries, _ := fullCL["entries"].([]any); len(fullEntries) != 1 {
+		t.Fatalf("F-003 full MCP JSON must retain cost_ledger.entries: %+v", fullCL)
+	}
+	fullGS, _ := decodedFull["graph_summary"].(map[string]any)
+	if fullGS["deny_policy_digest"] != "sha256:denypolicydigest123" {
+		t.Fatalf("F-003 full MCP JSON must retain graph_summary.deny_policy_digest: %+v", fullGS)
+	}
+	fullMR, _ := decodedFull["model_reasoning"].(map[string]any)
+	if fullMR["novelty_key"] != "nov_sha256_phase8_keep" {
+		t.Fatalf("F-003 full MCP JSON must retain model_reasoning.novelty_key: %+v", fullMR)
+	}
+	// Named top-level fields must be preserved in compact mode.
+	for _, key := range []string{"knowledge_quality", "suppressed_recommendations", "reasoning_trace", "estimated_cost_usd", "warnings"} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("F-003 compact MCP JSON dropped required top-level field %q: %+v", key, decoded)
+		}
+	}
+	uMap, _ := decoded["understanding"].(map[string]any)
+	bwMap, _ := uMap["business_workflows"].(map[string]any)
+	bwEnts, _ := bwMap["entities"].([]any)
+	if len(bwEnts) != 5 {
+		t.Fatalf("compact MCP business_workflows.entities = %d, want 5 (canonical orchestrator cap)", len(bwEnts))
+	}
+	nextAction, _ := decoded["next_action"].(string)
+	if !strings.Contains(nextAction, `detail="full"`) {
+		t.Fatalf("expected detail=\"full\" hint in next_action when business_workflows truncated, got %q", nextAction)
+	}
+	opps, _ := decoded["opportunities"].([]any)
+	if len(opps) != 2 {
+		t.Fatalf("compact MCP opportunities = %d, want 2", len(opps))
+	}
+	opp0, _ := opps[0].(map[string]any)
+	opp1, _ := opps[1].(map[string]any)
+	if refs, _ := opp0["evidence_refs"].([]any); len(refs) != 1 || refs[0] != "internal/api/handler.go:10" {
+		t.Fatalf("F-014 compact MCP dropped evidence_refs: %+v", opp0)
+	}
+	if opp0["recommended_solution"] != "Add deterministic unit tests in internal/api." {
+		t.Fatalf("F-014 compact MCP dropped recommended_solution: %+v", opp0)
+	}
+	if opp0["verification_method"] != "go test -race ./internal/api/..." {
+		t.Fatalf("F-014 compact MCP dropped verification_method: %+v", opp0)
+	}
+	// F-007 dual legacy + 4-bucket compatibility assertions.
+	if opp0["action_tier"] != "optional_improvement" || opp0["recommendation_bucket"] != "valuable_improvement" {
+		t.Fatalf("F-007 opp0 mismatch: action_tier=%v recommendation_bucket=%v", opp0["action_tier"], opp0["recommendation_bucket"])
+	}
+	if opp1["action_tier"] != "optional_improvement" || opp1["recommendation_bucket"] != "product_opportunity" {
+		t.Fatalf("F-007 opp1 mismatch: action_tier=%v recommendation_bucket=%v", opp1["action_tier"], opp1["recommendation_bucket"])
+	}
+	dsMap, _ := decoded["discovery_summary"].(map[string]any)
+	if dsMap["optional_improvements"] != float64(2) ||
+		dsMap["valuable_improvements"] != float64(1) ||
+		dsMap["product_opportunities"] != float64(1) {
+		t.Fatalf("F-007 discovery_summary mismatch: %+v", dsMap)
+	}
+
+	// 2. End-to-end live MCP stdio verify_project(discover, detail="compact" vs detail="full")
+	//    verifying single-path compaction wire parity across orchestrator + MCP server.
+	ws := makeSyntheticGoRepo(t)
+	sessionsDir := filepath.Join(t.TempDir(), "phase8_compact_sessions")
+	svc := makeLazyMCPTestService(t, "http://127.0.0.1:1/v1", sessionsDir)
+	h := startRawMCPHarness(t, NewServer(svc, "2.0.0-phase8"))
+
+	discFrame := callMCPToolSync(t, h, 1, "verify_project", map[string]any{
+		"action":         "discover",
+		"workspace_path": ws,
+		"detail":         "compact",
+	})
+	discResp := parseProjectResp(t, discFrame.Raw)
+	discWire := extractMCPText(t, discFrame.Raw)
+	if discResp.GraphSummary == nil || strings.TrimSpace(discResp.GraphSummary.DenyPolicyDigest) != "" || strings.Contains(discWire, `"deny_policy_digest"`) {
+		t.Fatalf("F-003 end-to-end compact discover must omit graph_summary.deny_policy_digest: %+v\nwire:\n%s", discResp.GraphSummary, discWire)
+	}
+	discFullFrame := callMCPToolSync(t, h, 2, "verify_project", map[string]any{
+		"action":         "discover",
+		"workspace_path": ws,
+		"detail":         "full",
+	})
+	discFullResp := parseProjectResp(t, discFullFrame.Raw)
+	if discFullResp.GraphSummary == nil || strings.TrimSpace(discFullResp.GraphSummary.DenyPolicyDigest) == "" {
+		t.Fatalf("F-003 end-to-end full discover must retain graph_summary.deny_policy_digest: %+v", discFullResp.GraphSummary)
+	}
+	if discResp.DiscoverySummary == nil {
+		t.Fatalf("end-to-end compact discover missing discovery_summary")
+	}
+	if discResp.DiscoverySummary.OptionalImprovements != discResp.DiscoverySummary.ValuableImprovements+discResp.DiscoverySummary.ProductOpportunities {
+		t.Fatalf("F-007 invariant broken: optional=%d != valuable=%d + product=%d",
+			discResp.DiscoverySummary.OptionalImprovements,
+			discResp.DiscoverySummary.ValuableImprovements,
+			discResp.DiscoverySummary.ProductOpportunities)
+	}
+	if len(discResp.Opportunities) == 0 {
+		t.Fatalf("end-to-end compact discover returned 0 opportunities")
+	}
+	sawConciseEvidenceAndSol := false
+	for _, o := range discResp.Opportunities {
+		if !o.Bucket.IsValid() || !o.ActionTier.IsValid() {
+			t.Fatalf("F-007 end-to-end compact opportunity missing bucket or action_tier: %+v", o)
+		}
+		if len(o.EvidenceRefs) > 0 && strings.TrimSpace(o.RecommendedSolution) != "" {
+			sawConciseEvidenceAndSol = true
+		}
+	}
+	if !sawConciseEvidenceAndSol {
+		t.Fatalf("F-014 end-to-end compact discover stripped evidence_refs/recommended_solution: %+v", discResp.Opportunities)
+	}
+
+	// Default improve via MCP remains $0 static read-only (never writes persistent graph files).
+	impSessDir := filepath.Join(t.TempDir(), "phase8_improve_readonly_sessions")
+	impSvc := makeLazyMCPTestService(t, "http://127.0.0.1:1/v1", impSessDir)
+	impH := startRawMCPHarness(t, NewServer(impSvc, "2.0.0-phase8"))
+	impFrame := callMCPToolSync(t, impH, 1, "verify_project", map[string]any{
+		"action":         "improve",
+		"workspace_path": ws,
+		"detail":         "compact",
+	})
+	impResp := parseProjectResp(t, impFrame.Raw)
+	if impResp.Improvement == nil || !impResp.Improvement.ReadOnly || !impResp.Improvement.AdvisoryOnly || impResp.Improvement.DeepModeExecuted {
+		t.Fatalf("unexpected default compact improve response: %+v", impResp.Improvement)
+	}
+	if _, statErr := os.Stat(impSessDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("default MCP improve must not create persistent sessions dir %s (stat err=%v)", impSessDir, statErr)
+	}
+
+	// 3. Secret redaction via marshalAndRedactResult covers all new Phase 8 response fields.
+	const (
+		skSecret     = "sk-proj-Phase8MCPSecretKey1234567890ABCD"
+		ghpSecret    = "ghp_Phase8MCPGitHubToken1234567890AB"
+		bearerSecret = "Phase8MCPBearerToken987654321"
+	)
+	secretPayload := map[string]any{
+		"project": &transport.ProjectResponse{
+			Action: transport.ProjectActionImprove,
+			Improvement: &types.ImprovementReport{
+				ReadOnly:         true,
+				AdvisoryOnly:     true,
+				DeepModeExecuted: true,
+				DeepModeStages: []types.DeepImproveStageStatus{{
+					Stage:  "primary_analysis",
+					Status: "executed",
+					Reason: "key " + skSecret,
+				}},
+				ModelDisagreements: []types.ModelDisagreement{{
+					ID:              "dis_1",
+					Topic:           "Auth " + ghpSecret,
+					Stance:          "CHALLENGE",
+					PrimaryPosition: "Authorization: Bearer " + bearerSecret,
+					PeerPosition:    "Use " + skSecret,
+					EvidenceRefs:    []string{"auth.go:1 " + ghpSecret},
+					Resolution:      "resolved Authorization: Bearer " + bearerSecret,
+				}},
+				PrimaryAdjudications: []types.ProposalAdjudication{{
+					ProposalID:  "prop_1",
+					Title:       "Fix " + skSecret,
+					Disposition: "accepted",
+					Rationale:   "Authorization: Bearer " + bearerSecret,
+				}},
+				SuppressedRecommendations: []types.SuppressedRecommendation{{
+					OpportunityID:          "opp_acc",
+					Title:                  "Already accepted",
+					SuppressedByDecisionID: "dec_1",
+					Reason:                 "suppressed_by_accepted_decision",
+					AcceptanceReason:       "accepted because " + ghpSecret,
+				}},
+				KnowledgeQuality: types.KnowledgeQualityReport{
+					RecurringRootCauses: []types.RecurringRootCauseSummary{{
+						RootCause:     "missing guard " + skSecret,
+						AffectedPaths: []string{"pkg/" + ghpSecret},
+					}},
+					ArchitecturalTrend: &types.ArchitecturalTrendSummary{
+						Status:  "degrading",
+						Summary: "trend with Authorization: Bearer " + bearerSecret,
+					},
+					RollbackHotspotModules:            []string{"mod-" + ghpSecret},
+					UnimplementedBaselineRequirements: []string{"req-" + skSecret},
+					HistoricalTradeoffs: []types.HistoricalTradeoffSummary{{
+						DecisionID:        "dec_1",
+						Outcome:           "ACCEPT",
+						Rationale:         "rationale " + skSecret,
+						AcceptanceReasons: map[string]string{"rec-" + ghpSecret: "why Authorization: Bearer " + bearerSecret},
+						RejectionReasons:  map[string]string{"alt-" + skSecret: "why " + ghpSecret},
+					}},
+				},
+			},
+			Understanding: &types.ProjectUnderstanding{
+				BusinessWorkflows: &types.BusinessWorkflowMap{
+					ScanCoverage: &types.WorkflowScanCoverage{
+						AbstainedByDetector: map[string]string{"det": "skipped " + skSecret},
+					},
+				},
+			},
+		},
+		"decide": &transport.DecideResponse{
+			AuditID: "aud_p8",
+			Decision: &types.DecisionRecord{
+				ID:                            "dec_p8",
+				AcceptedRecommendationReasons: map[string]string{"key-" + ghpSecret: "Authorization: Bearer " + bearerSecret},
+			},
+		},
+		"tasks": &transport.TasksResponse{
+			AuditID: "aud_p8",
+			WorkflowCoordination: &types.TaskWorkflowCoordination{
+				PerTaskGuidance: map[string]types.TaskActionGuidance{
+					"task_1": {
+						TaskID:           "task_1",
+						NextStep:         "verify " + skSecret,
+						ReReviewPlanText: "plan " + ghpSecret,
+						Milestones: &types.TaskVerificationMilestones{
+							InvalidatedReason: "Authorization: Bearer " + bearerSecret,
+						},
+					},
+				},
+			},
+		},
+	}
+	redactedOut, rerr := marshalAndRedactResult(secretPayload)
+	if rerr != nil {
+		t.Fatalf("marshalAndRedactResult(secretPayload): %v", rerr)
+	}
+	if !strings.Contains(redactedOut, sandbox.RedactionMarker) {
+		t.Fatalf("expected redaction marker %q in redacted Phase 8 MCP payload", sandbox.RedactionMarker)
+	}
+	for _, secret := range []string{skSecret, ghpSecret, bearerSecret} {
+		if strings.Contains(redactedOut, secret) {
+			t.Fatalf("Phase 8 MCP payload leaked secret %q:\n%s", secret, redactedOut)
+		}
 	}
 }

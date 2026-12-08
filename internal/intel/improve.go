@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"sort"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"crossverify/internal/types"
 )
 
+const maxRequirementBaselineBytes = 1024 * 1024
+
 func isRequirementBaselinePath(relPath string) bool {
 	norm := normalizeSlashPath(relPath)
 	if norm == "" || norm == "." || isNonRequirementMarkdownPath(norm) {
@@ -21,6 +24,16 @@ func isRequirementBaselinePath(relPath string) bool {
 	}
 	low := strings.ToLower(norm)
 	base := strings.ToLower(path.Base(norm))
+
+	switch base {
+	case "openapi.yaml", "openapi.yml", "openapi.json",
+		"swagger.yaml", "swagger.yml", "swagger.json":
+		return true
+	}
+	if strings.HasSuffix(base, ".proto") {
+		return true
+	}
+
 	if !strings.HasSuffix(base, ".md") {
 		return false
 	}
@@ -49,11 +62,11 @@ func isRequirementBaselinePath(relPath string) bool {
 }
 
 // CollectRequirementBaseline captures live SHA-256 signatures for non-sensitive requirement
-// markdown documents matching the authoritative allowlist (root README.md, SPEC*.md,
-// REQUIREMENTS*.md, PRD*.md, DESIGN*.md, ADR*.md, RFC*.md, or markdown files inside explicit
-// spec subdirs such as docs/specs/, docs/spec/, docs/requirements/, docs/prd/, docs/adr/,
-// docs/rfcs/, docs/architecture/, excluding non-requirement markdown files such as CHANGELOG.md
-// and ordinary docs/ tutorials or guides).
+// markdown and API/schema/proto specification documents matching the authoritative allowlist
+// (root README.md, SPEC*.md, REQUIREMENTS*.md, PRD*.md, DESIGN*.md, ADR*.md, RFC*.md,
+// docs/specs|spec|requirements|prd|adr|rfcs|architecture/*.md, root/subdir openapi.{yaml,yml,json}
+// and swagger.{yaml,yml,json}, plus *.proto files discovered by the bounded workspace walk,
+// bounded by size and strict deny-policy exclusions).
 func CollectRequirementBaseline(sb *sandbox.Sandbox, maxFiles int) ([]types.DecisionContractSignature, error) {
 	if sb == nil {
 		return nil, errors.New("sandbox is nil")
@@ -71,9 +84,15 @@ func CollectRequirementBaseline(sb *sandbox.Sandbox, maxFiles int) ([]types.Deci
 		if !isRequirementBaselinePath(norm) || sb.IsSensitivePath(norm) {
 			continue
 		}
-		_, sha, relSlash, _, rerr := sb.ReadWorkspaceBytes(norm)
+		if entry.Size > maxRequirementBaselineBytes {
+			continue
+		}
+		data, sha, relSlash, _, rerr := sb.ReadWorkspaceBytes(norm)
 		if rerr != nil {
 			return nil, fmt.Errorf("read requirement baseline %q: %w", norm, rerr)
+		}
+		if int64(len(data)) > maxRequirementBaselineBytes {
+			continue
 		}
 		out = append(out, types.DecisionContractSignature{
 			Path:       normalizeSlashPath(relSlash),
@@ -406,9 +425,214 @@ func EvaluateDecisionFreshnessWithOptions(
 	return st
 }
 
+func normalizeRootCauseClusterKey(s string) string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(redactText(s))))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimRight(strings.Join(fields, " "), ".:;"))
+}
+
+type defectClusterRecord struct {
+	Key           string
+	ClusterKind   string // "root_cause" | "category" | "path"
+	RootCause     string
+	Category      string
+	Module        string
+	AffectedPaths []string
+	FindingIDs    []string
+	HitKeys       map[string]bool
+}
+
+func computeRecurringDefectClusters(sb *sandbox.Sandbox, crossRefs []types.CrossSessionRef) []defectClusterRecord {
+	type clusterAcc struct {
+		key        string
+		kind       string
+		rootCause  string
+		category   string
+		mod        string
+		paths      map[string]bool
+		hitKeys    map[string]bool
+		hitDisplay map[string]bool
+	}
+	causeClusters := map[string]*clusterAcc{}
+	pathClusters := map[string]*clusterAcc{}
+
+	getOrCreate := func(m map[string]*clusterAcc, key, kind, mod string) *clusterAcc {
+		if a, ok := m[key]; ok {
+			return a
+		}
+		a := &clusterAcc{
+			key:        key,
+			kind:       kind,
+			mod:        mod,
+			paths:      map[string]bool{},
+			hitKeys:    map[string]bool{},
+			hitDisplay: map[string]bool{},
+		}
+		m[key] = a
+		return a
+	}
+
+	for _, ref := range crossRefs {
+		if ref.Kind != "finding" {
+			continue
+		}
+		hitKey := ref.SourceAuditID + "\x00" + ref.CanonicalID
+		normRC := normalizeRootCauseClusterKey(ref.RootCause)
+		normCat := normalizeRootCauseClusterKey(ref.FindingCategory)
+
+		for _, sp := range ref.SafePaths {
+			normP := normalizeSlashPath(sp)
+			if normP == "" || (sb != nil && sb.IsSensitivePath(normP)) {
+				continue
+			}
+			mod := moduleDirForPath(normP)
+			if mod == "" {
+				mod = "."
+			}
+			if sb != nil && isSensitiveModule(sb, mod) {
+				mod = "."
+			}
+
+			pa := getOrCreate(pathClusters, normP, "path", mod)
+			pa.paths[normP] = true
+			pa.hitKeys[hitKey] = true
+			pa.hitDisplay[ref.CanonicalID] = true
+			if pa.rootCause == "" && strings.TrimSpace(ref.RootCause) != "" {
+				pa.rootCause = sanitizeText(ref.RootCause, 200)
+			}
+			if pa.category == "" && strings.TrimSpace(ref.FindingCategory) != "" {
+				pa.category = sanitizeText(ref.FindingCategory, 80)
+			}
+
+			if normRC != "" || normCat != "" {
+				ckey := ""
+				ckind := ""
+				if normRC != "" {
+					ckey = mod + "\x00rc:" + normRC
+					ckind = "root_cause"
+				} else {
+					ckey = mod + "\x00cat:" + normCat
+					ckind = "category"
+				}
+				ca := getOrCreate(causeClusters, ckey, ckind, mod)
+				ca.paths[normP] = true
+				ca.hitKeys[hitKey] = true
+				ca.hitDisplay[ref.CanonicalID] = true
+				if ca.rootCause == "" && strings.TrimSpace(ref.RootCause) != "" {
+					ca.rootCause = sanitizeText(ref.RootCause, 200)
+				}
+				if ca.category == "" && strings.TrimSpace(ref.FindingCategory) != "" {
+					ca.category = sanitizeText(ref.FindingCategory, 80)
+				}
+			}
+		}
+	}
+
+	var result []defectClusterRecord
+	coveredByCauseHitKeyAndPath := map[string]bool{}
+
+	for _, ca := range causeClusters {
+		if len(ca.hitKeys) < 2 {
+			continue
+		}
+		paths := make([]string, 0, len(ca.paths))
+		for p := range ca.paths {
+			paths = append(paths, p)
+			for hk := range ca.hitKeys {
+				coveredByCauseHitKeyAndPath[hk+"\x00"+p] = true
+			}
+		}
+		sort.Strings(paths)
+		ids := make([]string, 0, len(ca.hitDisplay))
+		for id := range ca.hitDisplay {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		rc := ca.rootCause
+		if rc == "" {
+			if ca.category != "" {
+				rc = fmt.Sprintf("category:%s", ca.category)
+			} else if len(paths) > 0 {
+				rc = fmt.Sprintf("recurring defects in %s", paths[0])
+			}
+		}
+		result = append(result, defectClusterRecord{
+			Key:           ca.key,
+			ClusterKind:   ca.kind,
+			RootCause:     rc,
+			Category:      ca.category,
+			Module:        ca.mod,
+			AffectedPaths: paths,
+			FindingIDs:    ids,
+			HitKeys:       ca.hitKeys,
+		})
+	}
+
+	for _, pa := range pathClusters {
+		if len(pa.hitKeys) < 2 {
+			continue
+		}
+		allCovered := true
+		for p := range pa.paths {
+			for hk := range pa.hitKeys {
+				if !coveredByCauseHitKeyAndPath[hk+"\x00"+p] {
+					allCovered = false
+					break
+				}
+			}
+			if !allCovered {
+				break
+			}
+		}
+		if allCovered {
+			continue
+		}
+		paths := make([]string, 0, len(pa.paths))
+		for p := range pa.paths {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		ids := make([]string, 0, len(pa.hitDisplay))
+		for id := range pa.hitDisplay {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		rc := pa.rootCause
+		if rc == "" && len(paths) > 0 {
+			rc = fmt.Sprintf("recurring defects in %s", paths[0])
+		}
+		result = append(result, defectClusterRecord{
+			Key:           pa.key,
+			ClusterKind:   "path",
+			RootCause:     rc,
+			Category:      pa.category,
+			Module:        pa.mod,
+			AffectedPaths: paths,
+			FindingIDs:    ids,
+			HitKeys:       pa.hitKeys,
+		})
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		if len(result[i].HitKeys) != len(result[j].HitKeys) {
+			return len(result[i].HitKeys) > len(result[j].HitKeys)
+		}
+		if result[i].Module != result[j].Module {
+			return result[i].Module < result[j].Module
+		}
+		if result[i].RootCause != result[j].RootCause {
+			return result[i].RootCause < result[j].RootCause
+		}
+		return result[i].Key < result[j].Key
+	})
+	return result
+}
+
 // ComputeKnowledgeQualityReport evaluates structural graph quality, extractor tier coverage,
-// unresolved import ratio, stale/superseded/unknown decisions, repeated defect clusters, and
-// rolled-back / conflicted tasks.
+// unresolved import ratio, stale/superseded/unknown decisions, repeated defect & root-cause
+// clusters, longitudinal architectural trends, and rolled-back / conflicted tasks.
 func ComputeKnowledgeQualityReport(
 	sb *sandbox.Sandbox,
 	g *types.ProjectKnowledgeGraph,
@@ -458,10 +682,11 @@ func ComputeKnowledgeQualityReport(
 		if internalImports > 0 {
 			rep.UnresolvedInternalImportRatio = float64(unresolvedImports) / float64(internalImports)
 		}
+		rep.ArchitecturalTrend = ComputeArchitecturalTrend(g.QualityHistory)
 	}
 
-	findingHitsByPath := map[string]map[string]bool{}
 	findingHitsByMod := map[string]map[string]bool{}
+	rollbackHotspotModSet := map[string]bool{}
 	var driftWarns []string
 	var reqDriftWarns []string
 	for _, ref := range crossRefs {
@@ -492,10 +717,6 @@ func ComputeKnowledgeQualityReport(
 		case "finding":
 			hitKey := ref.SourceAuditID + ":" + ref.CanonicalID
 			for _, sp := range ref.SafePaths {
-				if findingHitsByPath[sp] == nil {
-					findingHitsByPath[sp] = map[string]bool{}
-				}
-				findingHitsByPath[sp][hitKey] = true
 				mod := moduleDirForPath(sp)
 				if mod != "" && !isSensitiveModule(sb, mod) {
 					if findingHitsByMod[mod] == nil {
@@ -508,6 +729,14 @@ func ComputeKnowledgeQualityReport(
 			if ref.ExecutionOutcome == "ROLLED_BACK" || ref.RollbackCount > 0 {
 				rep.RolledBackTaskCount++
 			}
+			if ref.RollbackCount >= 2 {
+				rep.RepeatedRollbackTaskCount++
+				for _, sp := range ref.SafePaths {
+					if mod := moduleDirForPath(sp); mod != "" && !isSensitiveModule(sb, mod) {
+						rollbackHotspotModSet[mod] = true
+					}
+				}
+			}
 			if ref.ExecutionOutcome == "ROLLBACK_CONFLICT" {
 				rep.RollbackConflictCount++
 			}
@@ -517,21 +746,38 @@ func ComputeKnowledgeQualityReport(
 			}
 		}
 	}
-	for _, hits := range findingHitsByPath {
-		if len(hits) >= 2 {
-			rep.RepeatedDefectClusterCount++
+
+	clusters := computeRecurringDefectClusters(sb, crossRefs)
+	rep.RepeatedDefectClusterCount = len(clusters)
+	if len(clusters) > 0 {
+		rep.RecurringRootCauses = make([]types.RecurringRootCauseSummary, 0, len(clusters))
+		for _, cl := range clusters {
+			rep.RecurringRootCauses = append(rep.RecurringRootCauses, types.RecurringRootCauseSummary{
+				RootCause:     cl.RootCause,
+				Category:      cl.Category,
+				Occurrences:   len(cl.HitKeys),
+				AffectedPaths: types.CloneStringSlice(cl.AffectedPaths),
+				Module:        cl.Module,
+			})
 		}
 	}
+
 	var hotspotMods []string
 	for mod, hits := range findingHitsByMod {
 		if len(hits) >= 2 {
 			hotspotMods = append(hotspotMods, mod)
 		}
 	}
+	var rbHotspots []string
+	for mod := range rollbackHotspotModSet {
+		rbHotspots = append(rbHotspots, mod)
+	}
 	sort.Strings(hotspotMods)
+	sort.Strings(rbHotspots)
 	sort.Strings(driftWarns)
 	sort.Strings(reqDriftWarns)
 	rep.DefectHotspotModules = hotspotMods
+	rep.RollbackHotspotModules = rbHotspots
 	rep.ContractDriftWarnings = driftWarns
 	rep.RequirementDriftWarnings = reqDriftWarns
 	return rep
@@ -786,11 +1032,19 @@ func ApplyDecisionFeedback(
 					continue
 				}
 				if acc.FreshnessVerified && !acc.Stale && !acc.ContractChanged && !acc.RequirementsChanged {
+					accReason := strings.TrimSpace(acc.AcceptanceReason)
+					if accReason == "" {
+						accReason = strings.TrimSpace(acc.Rationale)
+					}
+					if accReason != "" {
+						accReason = redactText(accReason)
+					}
 					suppressed = append(suppressed, types.SuppressedRecommendation{
 						OpportunityID:          opp.ID,
 						Title:                  opp.Title,
 						SuppressedByDecisionID: acc.DecisionID,
 						Reason:                 "suppressed_by_accepted_decision",
+						AcceptanceReason:       accReason,
 					})
 					suppressedHere = true
 					break
@@ -881,36 +1135,58 @@ func RunImprovementScan(
 	var items []types.ImprovementItem
 	var warnings []string
 
-	// 1. Repeated defects across sessions (2+ distinct findings on same live file).
-	findingsByPath := map[string][]types.CrossSessionRef{}
-	for _, ref := range safeCrossRefs {
-		if ref.Kind != "finding" {
-			continue
+	// 1. Repeated defects & root-cause clusters across sessions (2+ distinct findings).
+	clusters := computeRecurringDefectClusters(sb, safeCrossRefs)
+	for _, cl := range clusters {
+		targetLabel := cl.Module
+		itemID := ""
+		if cl.ClusterKind == "path" && len(cl.AffectedPaths) == 1 {
+			targetLabel = cl.AffectedPaths[0]
+			itemID = "improve:repeated_defect:" + targetLabel
+		} else {
+			itemID = fmt.Sprintf("improve:repeated_defect:%s:%s", cl.Module, types.SHA256Hex([]byte(cl.Key))[:8])
 		}
-		for _, sp := range ref.SafePaths {
-			findingsByPath[sp] = append(findingsByPath[sp], ref)
+		causePart := ""
+		titleCause := ""
+		if cl.RootCause != "" && !strings.HasPrefix(cl.RootCause, "recurring defects in ") {
+			causePart = fmt.Sprintf(" root_cause=%q", cl.RootCause)
+			titleCause = fmt.Sprintf(" [root cause: %s]", sanitizeText(cl.RootCause, 72))
 		}
-	}
-	for p, refs := range findingsByPath {
-		if len(refs) < 2 {
-			continue
+		if cl.Category != "" {
+			causePart += fmt.Sprintf(" category=%q", cl.Category)
 		}
-		var ids []string
-		for _, r := range refs {
-			ids = append(ids, r.CanonicalID)
+		summary := fmt.Sprintf("Module %s accumulated %d cross-session finding(s) (%s) across %s;%s structural root-cause hardening is recommended.",
+			cl.Module, len(cl.HitKeys), strings.Join(cl.FindingIDs, ", "), strings.Join(cl.AffectedPaths, ", "), causePart)
+		problem := summary
+		if cl.RootCause != "" {
+			problem = fmt.Sprintf("Recurring defect root cause %q appeared %d times in %s (%s).", cl.RootCause, len(cl.HitKeys), cl.Module, strings.Join(cl.AffectedPaths, ", "))
 		}
-		sort.Strings(ids)
 		items = append(items, types.ImprovementItem{
-			ID:                "improve:repeated_defect:" + p,
-			Category:          "repeated_defect",
-			Title:             fmt.Sprintf("Recurring defects clustered in %s (%d findings)", p, len(refs)),
-			ActionTier:        types.ActionTierMandatoryCorrection,
-			EpistemicTier:     types.EpistemicStronglySupported,
-			Summary:           fmt.Sprintf("File %s accumulated %d cross-session findings (%s); root-cause structural hardening is recommended.", p, len(refs), strings.Join(ids, ", ")),
-			EvidenceRefs:      []string{p},
-			RecommendedAction: "Audit root cause, simplify invariants, and add regression tests for " + p,
-			RelatedIDs:        ids,
-			PriorityScore:     92.0 + float64(minInt(len(refs), 5)),
+			ID:                 itemID,
+			Category:           "repeated_defect",
+			Title:              fmt.Sprintf("Recurring defects clustered in %s (%d findings)%s", targetLabel, len(cl.HitKeys), titleCause),
+			ActionTier:         types.ActionTierMandatoryCorrection,
+			Bucket:             types.BucketMandatoryCorrection,
+			SourceKind:         "cross_session",
+			EpistemicTier:      types.EpistemicStronglySupported,
+			Summary:            summary,
+			Problem:            problem,
+			ImpactScope:        fmt.Sprintf("Modules/Files: %s | Workflow: Repeated bug hotspots", strings.Join(cl.AffectedPaths, ", ")),
+			WhyWorthHandling:   "Addresses the shared structural root cause instead of shipping isolated point patches.",
+			EvidenceRefs:       types.CloneStringSlice(cl.AffectedPaths),
+			RecommendedAction:  fmt.Sprintf("Audit root cause (%s), simplify invariants, and add regression tests for %s", cl.RootCause, strings.Join(cl.AffectedPaths, ", ")),
+			Alternatives: []string{
+				"Apply targeted point validation fixes at each cited location with shared regression tests",
+				fmt.Sprintf("Refactor shared invariants across %s to eliminate the recurring failure mode structurally", cl.Module),
+			},
+			ImplementationCost: 3,
+			EstimatedCost:      "Medium (0.5-1.5 days to harden invariants and add regression tests)",
+			PotentialSideEffects: []string{
+				"Hardening shared invariants may surface latent contract assumptions across sibling callers",
+			},
+			VerificationMethod: fmt.Sprintf("Run `go test -race ./...` with dedicated regression tests covering %s", strings.Join(cl.AffectedPaths, ", ")),
+			RelatedIDs:         append([]string(nil), cl.FindingIDs...),
+			PriorityScore:      92.0 + float64(minInt(len(cl.HitKeys), 5)),
 		})
 	}
 
@@ -919,45 +1195,106 @@ func RunImprovementScan(
 		if ref.Kind != "task" {
 			continue
 		}
+		failSuffix := ""
+		if fs := sanitizeText(ref.LastFailureSummary, 180); fs != "" {
+			failSuffix = " Last failure: " + fs
+		}
 		switch {
 		case ref.ExecutionOutcome == "ROLLBACK_CONFLICT":
+			prio := 96.0
+			repeatPrefix := ""
+			if ref.RollbackCount >= 2 {
+				prio = 98.0
+				repeatPrefix = fmt.Sprintf(" (repeated rollback hotspot: %d rollbacks)", ref.RollbackCount)
+			}
 			items = append(items, types.ImprovementItem{
-				ID:                "improve:rollback_conflict:" + ref.CanonicalID,
-				Category:          "regressed_or_rolled_back_task",
-				Title:             fmt.Sprintf("Reconcile rollback conflict on task %s", ref.CanonicalID),
-				ActionTier:        types.ActionTierMandatoryCorrection,
-				EpistemicTier:     types.EpistemicConfirmed,
-				Summary:           fmt.Sprintf("Task %s (status=%s) recorded ROLLBACK_CONFLICT on attempt %s; inspect workspace diff before resuming.", ref.CanonicalID, ref.StatusOrOutcome, ref.LastAttemptID),
-				EvidenceRefs:      types.CloneStringSlice(ref.SafePaths),
-				RecommendedAction: "Review conflicting files and reconcile explicitly via verify_tasks(action='rollback', reconcile=true)",
-				RelatedIDs:        []string{ref.CanonicalID, ref.SourceAuditID},
-				PriorityScore:     96.0,
+				ID:                 "improve:rollback_conflict:" + ref.CanonicalID,
+				Category:           "regressed_or_rolled_back_task",
+				Title:              fmt.Sprintf("Reconcile rollback conflict on task %s%s", ref.CanonicalID, repeatPrefix),
+				ActionTier:         types.ActionTierMandatoryCorrection,
+				Bucket:             types.BucketMandatoryCorrection,
+				SourceKind:         "cross_session",
+				EpistemicTier:      types.EpistemicConfirmed,
+				Summary:            fmt.Sprintf("Task %s (status=%s, rollbacks=%d) recorded ROLLBACK_CONFLICT on attempt %s; inspect workspace diff before resuming.%s", ref.CanonicalID, ref.StatusOrOutcome, ref.RollbackCount, ref.LastAttemptID, failSuffix),
+				Problem:            fmt.Sprintf("Task %s has unresolved ROLLBACK_CONFLICT (%d rollback(s)) on attempt %s.%s", ref.CanonicalID, ref.RollbackCount, ref.LastAttemptID, failSuffix),
+				ImpactScope:        deriveImpactScopeFromRefsAndWorkflow(ref.SafePaths, "Task recovery and workspace state integrity"),
+				WhyWorthHandling:   "Workspace remains quarantined until rollback conflicts are reconciled cleanly.",
+				EvidenceRefs:       types.CloneStringSlice(ref.SafePaths),
+				RecommendedAction:  "Review conflicting files and reconcile explicitly via verify_tasks(action='rollback', reconcile=true)",
+				Alternatives: []string{
+					"Inspect live diff manually and reconcile via verify_tasks(action='rollback', reconcile=true)",
+					"Discard stale task attempt and start a freshly scoped remediation task from current HEAD",
+				},
+				ImplementationCost: 2,
+				EstimatedCost:      "Low-Medium (<0.5 day to reconcile conflict and verify build/tests)",
+				PotentialSideEffects: []string{
+					"Reconciling may overwrite manual intervening edits if not reviewed line-by-line",
+				},
+				VerificationMethod: "Inspect `git diff` and pass full test suite (`go test -race ./...`) after reconciliation",
+				RelatedIDs:         []string{ref.CanonicalID, ref.SourceAuditID},
+				PriorityScore:      prio,
 			})
 		case ref.StatusOrOutcome == string(types.TaskRegressed) || ref.ExecutionOutcome == "ROLLED_BACK" || ref.RollbackCount > 0:
+			prio := 90.0
+			title := fmt.Sprintf("Stabilize regressed/rolled-back task %s", ref.CanonicalID)
+			if ref.RollbackCount >= 2 {
+				prio = 95.0 + float64(minInt(ref.RollbackCount-2, 3))
+				title = fmt.Sprintf("Stabilize repeated rollback hotspot task %s (%d rollbacks)", ref.CanonicalID, ref.RollbackCount)
+			}
 			items = append(items, types.ImprovementItem{
-				ID:                "improve:rolled_back_task:" + ref.CanonicalID,
-				Category:          "regressed_or_rolled_back_task",
-				Title:             fmt.Sprintf("Stabilize regressed/rolled-back task %s", ref.CanonicalID),
-				ActionTier:        types.ActionTierMandatoryCorrection,
-				EpistemicTier:     types.EpistemicStronglySupported,
-				Summary:           fmt.Sprintf("Task %s (status=%s, outcome=%s, rollbacks=%d) failed to stay verified and needs scoped remediation.", ref.CanonicalID, ref.StatusOrOutcome, ref.ExecutionOutcome, ref.RollbackCount),
-				EvidenceRefs:      types.CloneStringSlice(ref.SafePaths),
-				RecommendedAction: "Inspect root cause of rollback/regression and create a narrowed remediation task",
-				RelatedIDs:        []string{ref.CanonicalID, ref.SourceAuditID},
-				PriorityScore:     90.0,
+				ID:                 "improve:rolled_back_task:" + ref.CanonicalID,
+				Category:           "regressed_or_rolled_back_task",
+				Title:              title,
+				ActionTier:         types.ActionTierMandatoryCorrection,
+				Bucket:             types.BucketMandatoryCorrection,
+				SourceKind:         "cross_session",
+				EpistemicTier:      types.EpistemicStronglySupported,
+				Summary:            fmt.Sprintf("Task %s (status=%s, outcome=%s, rollbacks=%d) failed to stay verified and needs scoped remediation.%s", ref.CanonicalID, ref.StatusOrOutcome, ref.ExecutionOutcome, ref.RollbackCount, failSuffix),
+				Problem:            fmt.Sprintf("Task %s experienced %d rollback(s) / regression (%s).%s", ref.CanonicalID, ref.RollbackCount, ref.StatusOrOutcome, failSuffix),
+				ImpactScope:        deriveImpactScopeFromRefsAndWorkflow(ref.SafePaths, "Task verification and post-closure stability"),
+				WhyWorthHandling:   "Repeated rollbacks indicate unstable assumptions or insufficient pre-promotion test coverage.",
+				EvidenceRefs:       types.CloneStringSlice(ref.SafePaths),
+				RecommendedAction:  "Inspect root cause of rollback/regression and create a narrowed, independently verified remediation task",
+				Alternatives: []string{
+					"Narrow task scope to a single failing invariant with isolated regression tests",
+					"Defer non-essential refactoring and address only the verified failure path",
+				},
+				ImplementationCost: 3,
+				EstimatedCost:      "Medium (0.5-1 day to isolate rollback trigger and stabilize tests)",
+				PotentialSideEffects: []string{
+					"Splitting a previously broad task into smaller steps delays full feature rollout slightly",
+				},
+				VerificationMethod: "Run targeted failure reproduction plus `go test -race ./...` cleanly before re-promoting",
+				RelatedIDs:         []string{ref.CanonicalID, ref.SourceAuditID},
+				PriorityScore:      prio,
 			})
 		case ref.StatusOrOutcome == string(types.TaskOpen) || ref.StatusOrOutcome == string(types.TaskInProgress) || ref.StatusOrOutcome == string(types.TaskReReviewPending):
 			items = append(items, types.ImprovementItem{
-				ID:                "improve:unfinished_task:" + ref.CanonicalID,
-				Category:          "unfinished_task",
-				Title:             fmt.Sprintf("Complete unfinished task %s (%s)", ref.CanonicalID, ref.StatusOrOutcome),
-				ActionTier:        types.ActionTierOptionalImprovement,
-				EpistemicTier:     types.EpistemicConfirmed,
-				Summary:           fmt.Sprintf("Improvement task %s from audit %s remains %s.", ref.CanonicalID, ref.SourceAuditID, ref.StatusOrOutcome),
-				EvidenceRefs:      types.CloneStringSlice(ref.SafePaths),
-				RecommendedAction: "Resume or explicitly defer task " + ref.CanonicalID,
-				RelatedIDs:        []string{ref.CanonicalID, ref.SourceAuditID},
-				PriorityScore:     72.0,
+				ID:                 "improve:unfinished_task:" + ref.CanonicalID,
+				Category:           "unfinished_task",
+				Title:              fmt.Sprintf("Complete unfinished task %s (%s)", ref.CanonicalID, ref.StatusOrOutcome),
+				ActionTier:         types.ActionTierOptionalImprovement,
+				Bucket:             types.BucketValuableImprovement,
+				SourceKind:         "cross_session",
+				EpistemicTier:      types.EpistemicConfirmed,
+				Summary:            fmt.Sprintf("Improvement task %s from audit %s remains %s.", ref.CanonicalID, ref.SourceAuditID, ref.StatusOrOutcome),
+				Problem:            fmt.Sprintf("Accepted improvement task %s remains unfinished (%s).", ref.CanonicalID, ref.StatusOrOutcome),
+				ImpactScope:        deriveImpactScopeFromRefsAndWorkflow(ref.SafePaths, "Accepted remediation follow-through"),
+				WhyWorthHandling:   "Prevents accepted fixes from lingering incomplete across sessions.",
+				EvidenceRefs:       types.CloneStringSlice(ref.SafePaths),
+				RecommendedAction:  "Resume or explicitly defer task " + ref.CanonicalID,
+				Alternatives: []string{
+					"Complete implementation and verification of task " + ref.CanonicalID,
+					"Mark task " + ref.CanonicalID + " deferred if superseded by newer code",
+				},
+				ImplementationCost: 2,
+				EstimatedCost:      "Low-Medium (depends on remaining task scope)",
+				PotentialSideEffects: []string{
+					"Resuming an older task requires rebasing against any newer workspace changes",
+				},
+				VerificationMethod: "Verify task status transitions through `verify_tasks(action=\"verify\")` cleanly",
+				RelatedIDs:         []string{ref.CanonicalID, ref.SourceAuditID},
+				PriorityScore:      72.0,
 			})
 		}
 	}
@@ -968,16 +1305,75 @@ func RunImprovementScan(
 			continue
 		}
 		items = append(items, types.ImprovementItem{
-			ID:                "improve:stale_decision:" + ref.CanonicalID,
-			Category:          "stale_decision",
-			Title:             fmt.Sprintf("Review stale decision %s (%s)", ref.CanonicalID, ref.StaleReason),
-			ActionTier:        types.ActionTierOptionalImprovement,
+			ID:                 "improve:stale_decision:" + ref.CanonicalID,
+			Category:           "stale_decision",
+			Title:              fmt.Sprintf("Review stale decision %s (%s)", ref.CanonicalID, ref.StaleReason),
+			ActionTier:         types.ActionTierOptionalImprovement,
+			Bucket:             types.BucketValuableImprovement,
+			SourceKind:         "cross_session",
+			EpistemicTier:      types.EpistemicStronglySupported,
+			Summary:            fmt.Sprintf("Historical decision %s (%s) drifted against live code (%s); live code remains authoritative until a superseding decision is recorded.", ref.CanonicalID, ref.StatusOrOutcome, ref.StaleReason),
+			Problem:            fmt.Sprintf("Decision %s is stale (%s) relative to current live code/requirements.", ref.CanonicalID, ref.StaleReason),
+			ImpactScope:        deriveImpactScopeFromRefsAndWorkflow(ref.SafePaths, "Cross-session decision memory and architecture alignment"),
+			WhyWorthHandling:   "Keeps engineering memory synchronized with live workspace reality before future decisions rely on stale assumptions.",
+			EvidenceRefs:       types.CloneStringSlice(ref.SafePaths),
+			RecommendedAction:  "Record a superseding decision via verify_decide(action='record', supersedes_decision_id='" + ref.CanonicalID + "')",
+			Alternatives: []string{
+				"Supersede " + ref.CanonicalID + " via verify_decide after reviewing live code",
+				"Re-validate prior decision assumptions if drift reflects temporary experiment",
+			},
+			ImplementationCost: 1,
+			EstimatedCost:      "Low (<30 minutes to review diff and record updated decision)",
+			PotentialSideEffects: []string{
+				"Appends a new immutable decision record to the audit decision ledger",
+			},
+			VerificationMethod: "Confirm superseding decision validates cleanly via `verify_findings(action=\"replay\")`",
+			RelatedIDs:         []string{ref.CanonicalID, ref.SourceAuditID},
+			PriorityScore:      78.0,
+		})
+	}
+
+	// 3b. Longitudinal architectural degradation signal derived from Knowledge Graph quality history.
+	if kq.ArchitecturalTrend != nil && kq.ArchitecturalTrend.Status == "degrading" {
+		trend := kq.ArchitecturalTrend
+		severe := trend.OversizedFileDelta >= 2 ||
+			trend.HighCouplingModuleDelta >= 2 ||
+			trend.UntestedModuleRatioDelta >= 0.25 ||
+			trend.UnresolvedImportDelta >= 0.25
+		bucket := types.BucketValuableImprovement
+		tier := types.ActionTierOptionalImprovement
+		prio := 84.0
+		if severe {
+			bucket = types.BucketMandatoryCorrection
+			tier = types.ActionTierMandatoryCorrection
+			prio = 91.0
+		}
+		trendRefs := collectGroundedTrendEvidenceRefs(sb, g, opts.FocusPaths, 3)
+		items = append(items, types.ImprovementItem{
+			ID:                "improve:architectural_degradation:trend",
+			Category:          "architectural_degradation",
+			Title:             fmt.Sprintf("Longitudinal architectural degradation detected across %d graph snapshot(s)", trend.SnapshotsCompared),
+			ActionTier:        tier,
+			Bucket:            bucket,
+			SourceKind:        "graph_trend",
 			EpistemicTier:     types.EpistemicStronglySupported,
-			Summary:           fmt.Sprintf("Historical decision %s (%s) drifted against live code (%s); live code remains authoritative until a superseding decision is recorded.", ref.CanonicalID, ref.StatusOrOutcome, ref.StaleReason),
-			EvidenceRefs:      types.CloneStringSlice(ref.SafePaths),
-			RecommendedAction: "Record a superseding decision via verify_decide(action='record', supersedes_decision_id='" + ref.CanonicalID + "')",
-			RelatedIDs:        []string{ref.CanonicalID, ref.SourceAuditID},
-			PriorityScore:     78.0,
+			Summary:           trend.Summary,
+			Problem:           trend.Summary,
+			ImpactScope:       deriveImpactScopeFromRefsAndWorkflow(trendRefs, "Repository modularity, coupling, and test coverage health"),
+			WhyWorthHandling:  "Reversing rising coupling, oversized files, or falling test ratios early avoids compounding technical debt.",
+			EvidenceRefs:      trendRefs,
+			RecommendedAction: "Decompose newly oversized/high-coupling modules, restore missing module tests, and resolve broken internal imports",
+			Alternatives: []string{
+				"Halt structural growth by adding targeted tests and decomposing the largest modified files first",
+				"Schedule a dedicated refactoring pass to split high-coupling packages and repair unresolved internal imports",
+			},
+			ImplementationCost: 3,
+			EstimatedCost:      "Medium (1-2 days across degraded modules)",
+			PotentialSideEffects: []string{
+				"Refactoring degraded modules introduces temporary import and test-fixture updates across callers",
+			},
+			VerificationMethod: "Re-sync knowledge graph (`verify_project(action=\"sync\")`) and verify quality trend metrics recover while tests pass",
+			PriorityScore:      prio,
 		})
 	}
 
@@ -990,6 +1386,7 @@ func RunImprovementScan(
 		RejectionMemory:       opts.RejectionMemory,
 		AcceptedMemory:        opts.AcceptedMemory,
 	})
+	suppressedAll := append([]types.SuppressedRecommendation(nil), dRes.SuppressedRecommendations...)
 	if derr != nil {
 		warnings = appendUniqueWarning(warnings, "discovery sub-scan warning: "+derr.Error())
 	} else {
@@ -1002,18 +1399,21 @@ func RunImprovementScan(
 		}
 	}
 
-	// 5. Surface any remaining unresolved BusinessWorkflowMap gaps not suppressed by feedback memory.
+	// 5. Surface any remaining unresolved BusinessWorkflowMap gaps not suppressed by feedback memory,
+	//    retaining suppressed workflow gaps cleanly in SuppressedRecommendations.
 	wfMap := AnalyzeBusinessWorkflows(sb, g, opts.FocusPaths)
 	if wfMap != nil && len(wfMap.Gaps) > 0 {
 		wfOpps := workflowGapsToDiscoveryOpportunities(sb, g, wfMap, nil)
 		wfValid, _ := ValidateAndRankAllOpportunities(sb, g, wfOpps)
-		wfFiltered, _ := ApplyDecisionFeedback(wfValid, opts.RejectionMemory, opts.AcceptedMemory)
+		wfFiltered, wfSuppressed := ApplyDecisionFeedback(wfValid, opts.RejectionMemory, opts.AcceptedMemory)
+		suppressedAll = mergeSuppressedRecommendations(suppressedAll, wfSuppressed)
 		for _, opp := range wfFiltered {
 			items = append(items, improvementItemFromDiscoveryOpp(opp))
 		}
 	}
 
-	// Deduplicate by ID and rank deterministically by PriorityScore desc.
+	// Deduplicate by ID, ensure all 9 fields + canonical Bucket/ActionTier, and sort by
+	// 4-bucket RecommendationBucket precedence first, then normalized PriorityScore desc.
 	dedup := make([]types.ImprovementItem, 0, len(items))
 	seenID := map[string]bool{}
 	for _, it := range items {
@@ -1021,9 +1421,15 @@ func RunImprovementScan(
 			continue
 		}
 		seenID[it.ID] = true
+		EnsureImprovementItemNineFields(&it)
 		dedup = append(dedup, it)
 	}
 	sort.Slice(dedup, func(i, j int) bool {
+		bA := recommendationBucketRank(dedup[i].Bucket)
+		bB := recommendationBucketRank(dedup[j].Bucket)
+		if bA != bB {
+			return bA < bB
+		}
 		if dedup[i].PriorityScore != dedup[j].PriorityScore {
 			return dedup[i].PriorityScore > dedup[j].PriorityScore
 		}
@@ -1033,13 +1439,19 @@ func RunImprovementScan(
 		dedup = dedup[:maxItems]
 	}
 
+	prunedNoise := 0
+	if dRes.Summary != nil {
+		prunedNoise = dRes.Summary.PrunedLowValueCount
+	}
+	rankingSummary := buildImprovementRankingSummary(dedup, prunedNoise)
+
 	// Build optional developer-controlled SuggestedTasks for top actionable items (max 8).
 	var suggestedTasks []types.SuggestedImprovementTask
 	for _, it := range dedup {
 		if len(suggestedTasks) >= 8 {
 			break
 		}
-		if it.ActionTier == types.ActionTierSpeculativeIdea {
+		if it.Bucket == types.BucketSpeculativeIdea || it.ActionTier == types.ActionTierSpeculativeIdea {
 			continue
 		}
 		var findingIDs []string
@@ -1052,13 +1464,15 @@ func RunImprovementScan(
 			}
 		}
 		suggestedTasks = append(suggestedTasks, types.SuggestedImprovementTask{
-			Title:         it.Title,
-			Description:   it.Summary,
-			AffectedFiles: types.CloneStringSlice(it.EvidenceRefs),
-			FindingIDs:    findingIDs,
-			DecisionID:    decID,
-			PriorityScore: it.PriorityScore,
-			ActionTier:    it.ActionTier,
+			Title:              it.Title,
+			Description:        it.Summary,
+			AffectedFiles:      types.CloneStringSlice(it.EvidenceRefs),
+			FindingIDs:         findingIDs,
+			DecisionID:         decID,
+			PriorityScore:      it.PriorityScore,
+			ActionTier:         ActionTierForRecommendationBucket(it.Bucket),
+			Bucket:             it.Bucket,
+			VerificationMethod: it.VerificationMethod,
 		})
 	}
 
@@ -1067,7 +1481,8 @@ func RunImprovementScan(
 		ReadOnly:                  true,
 		AdvisoryOnly:              true,
 		Items:                     dedup,
-		SuppressedRecommendations: dRes.SuppressedRecommendations,
+		RankingSummary:            rankingSummary,
+		SuppressedRecommendations: suppressedAll,
 		SuggestedTasks:            suggestedTasks,
 		KnowledgeQuality:          kq,
 		Warnings:                  warnings,
@@ -1075,30 +1490,183 @@ func RunImprovementScan(
 	}, nil
 }
 
+func collectGroundedTrendEvidenceRefs(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGraph, focusPaths []string, limit int) []string {
+	if g == nil || len(g.Files) == 0 || limit <= 0 {
+		return nil
+	}
+	safeFocus, _ := normalizeQueryTargetPaths(sb, focusPaths)
+	var codeRefs []string
+	var otherRefs []string
+	for fp, fs := range g.Files {
+		norm := normalizeSlashPath(fp)
+		if norm == "" || (sb != nil && sb.IsSensitivePath(norm)) || discIsDefaultSensitivePath(norm) {
+			continue
+		}
+		if len(safeFocus) > 0 && !discPathMatchesFocus(norm, safeFocus) {
+			continue
+		}
+		if (discIsCodeFile(fs) || fs.ExtractorKind == "") && !isTestFocusPath(norm) {
+			codeRefs = append(codeRefs, norm)
+		} else {
+			otherRefs = append(otherRefs, norm)
+		}
+	}
+	sort.Strings(codeRefs)
+	sort.Strings(otherRefs)
+	combined := append(codeRefs, otherRefs...)
+	if len(combined) > limit {
+		combined = combined[:limit]
+	}
+	return combined
+}
+
+func normalizeDiscoveryScoreTo100(score float64) float64 {
+	if score <= 0 {
+		return 0
+	}
+	norm := (score / 3.85) * 100.0
+	if norm > 100.0 {
+		norm = 100.0
+	}
+	return math.Round(norm*10) / 10
+}
+
+func recommendationBucketForImprovementItem(item types.ImprovementItem) types.RecommendationBucket {
+	if norm := types.NormalizeRecommendationBucket(string(item.Bucket)); norm != "" {
+		return norm
+	}
+	switch item.ActionTier {
+	case types.ActionTierMandatoryCorrection:
+		return types.BucketMandatoryCorrection
+	case types.ActionTierSpeculativeIdea:
+		return types.BucketSpeculativeIdea
+	default:
+		if item.Category == "repeated_defect" || item.Category == "regressed_or_rolled_back_task" {
+			return types.BucketMandatoryCorrection
+		}
+		return types.BucketValuableImprovement
+	}
+}
+
+func buildImprovementRankingSummary(items []types.ImprovementItem, prunedLowValue int) *types.DiscoveryRankingSummary {
+	sum := &types.DiscoveryRankingSummary{
+		PrunedLowValueCount: prunedLowValue,
+	}
+	for _, it := range items {
+		bucket := recommendationBucketForImprovementItem(it)
+		switch bucket {
+		case types.BucketMandatoryCorrection:
+			sum.MandatoryCorrections++
+		case types.BucketValuableImprovement:
+			sum.ValuableImprovements++
+		case types.BucketProductOpportunity:
+			sum.ProductOpportunities++
+		case types.BucketSpeculativeIdea:
+			sum.SpeculativeIdeas++
+		default:
+			sum.ValuableImprovements++
+		}
+	}
+	sum.OptionalImprovements = sum.ValuableImprovements + sum.ProductOpportunities
+	return sum
+}
+
+// EnsureImprovementItemNineFields normalizes Bucket/ActionTier and populates missing
+// structured 9-field attributes on an ImprovementItem using grounded existing fields.
+func EnsureImprovementItemNineFields(item *types.ImprovementItem) {
+	if item == nil {
+		return
+	}
+	item.Title = discRedactTrim(item.Title)
+	item.Summary = discRedactTrim(item.Summary)
+	item.RecommendedAction = discRedactTrim(item.RecommendedAction)
+	item.Problem = discRedactTrim(item.Problem)
+	if item.Problem == "" {
+		item.Problem = item.Summary
+	}
+	if item.Problem == "" {
+		item.Problem = item.Title
+	}
+	if item.Summary == "" {
+		item.Summary = item.Problem
+	}
+
+	item.Bucket = recommendationBucketForImprovementItem(*item)
+	item.ActionTier = ActionTierForRecommendationBucket(item.Bucket)
+
+	item.ImpactScope = discRedactTrim(item.ImpactScope)
+	if item.ImpactScope == "" {
+		item.ImpactScope = deriveImpactScopeFromRefsAndWorkflow(item.EvidenceRefs, item.Category)
+	}
+
+	item.WhyWorthHandling = discRedactTrim(item.WhyWorthHandling)
+	if item.WhyWorthHandling == "" {
+		item.WhyWorthHandling = item.Summary
+	}
+
+	if item.ImplementationCost < 1 || item.ImplementationCost > 5 {
+		item.ImplementationCost = 2
+	}
+	item.EstimatedCost = discRedactTrim(item.EstimatedCost)
+	if item.EstimatedCost == "" {
+		item.EstimatedCost = deriveCostLabelFromScore(item.ImplementationCost)
+	}
+
+	item.Alternatives = cleanRedactedUniqueSlice(item.Alternatives, 220)
+	if len(item.Alternatives) == 0 {
+		item.Alternatives = deriveDefaultAlternatives("", "", item.Bucket, item.EvidenceRefs)
+	}
+	item.PotentialSideEffects = cleanRedactedUniqueSlice(item.PotentialSideEffects, 220)
+	if len(item.PotentialSideEffects) == 0 {
+		item.PotentialSideEffects = deriveDefaultSideEffects("", "", item.Bucket)
+	}
+	item.VerificationMethod = discRedactTrim(item.VerificationMethod)
+	if item.VerificationMethod == "" {
+		item.VerificationMethod = deriveDefaultVerificationMethod("", "", item.EvidenceRefs)
+	}
+}
+
 func improvementItemFromDiscoveryOpp(opp types.DiscoveryOpportunity) types.ImprovementItem {
+	cp := types.CloneDiscoveryOpportunity(opp)
+	EnsureRecommendationNineFields(&cp)
+
 	cat := "simplification"
-	switch opp.Perspective {
+	switch cp.Perspective {
 	case types.PerspectiveArchitecture, types.PerspectiveMaintainability, types.PerspectiveExtensibility:
 		cat = "architectural_degradation"
 	case types.PerspectiveReliability, types.PerspectiveCodeQuality:
-		if strings.Contains(strings.ToLower(opp.Title), "test") {
+		if strings.Contains(strings.ToLower(cp.Title), "test") {
 			cat = "missing_tests"
 		}
 	case types.PerspectiveFunctionalCompleteness, types.PerspectiveCompatibility:
 		cat = "recent_change_gap"
 	}
+	sourceKind := strings.TrimSpace(cp.SourceKind)
+	if sourceKind == "" {
+		sourceKind = "static_analysis"
+	}
 	return types.ImprovementItem{
-		ID:                       "improve:" + opp.ID,
+		ID:                       "improve:" + cp.ID,
 		Category:                 cat,
-		Title:                    opp.Title,
-		ActionTier:               opp.ActionTier,
-		EpistemicTier:            opp.EpistemicTier,
-		Summary:                  opp.WhatIsMissing,
-		EvidenceRefs:             types.CloneStringSlice(opp.EvidenceRefs),
-		RecommendedAction:        opp.RecommendedSolution,
-		PriorityScore:            opp.PriorityScore,
-		ReconsiderationJustified: opp.ReconsiderationJustified,
-		ReconsiderationReason:    opp.ReconsiderationReason,
+		Title:                    cp.Title,
+		ActionTier:               cp.ActionTier,
+		Bucket:                   cp.Bucket,
+		SourceKind:               sourceKind,
+		EpistemicTier:            cp.EpistemicTier,
+		Summary:                  cp.WhatIsMissing,
+		Problem:                  cp.Problem,
+		ImpactScope:              cp.ImpactScope,
+		WhyWorthHandling:         cp.WhyWorthHandling,
+		EvidenceRefs:             types.CloneStringSlice(cp.EvidenceRefs),
+		RecommendedAction:        cp.RecommendedSolution,
+		Alternatives:             types.CloneStringSlice(cp.Alternatives),
+		ImplementationCost:       cp.ImplementationCost,
+		EstimatedCost:            cp.EstimatedCost,
+		PotentialSideEffects:     types.CloneStringSlice(cp.PotentialSideEffects),
+		VerificationMethod:       cp.VerificationMethod,
+		PriorityScore:            normalizeDiscoveryScoreTo100(cp.PriorityScore),
+		ReconsiderationJustified: cp.ReconsiderationJustified,
+		ReconsiderationReason:    cp.ReconsiderationReason,
 	}
 }
 
@@ -1111,13 +1679,20 @@ func sanitizeHistoricalTradeoffs(sb *sandbox.Sandbox, in []types.HistoricalTrade
 		cp := types.CloneHistoricalTradeoffSummary(item)
 		cp.DecisionID = sanitizeText(cp.DecisionID, 128)
 		cp.Outcome = sanitizeText(cp.Outcome, 64)
+		cp.Rationale = sanitizeText(strings.TrimSpace(cp.Rationale), 400)
 		cp.StaleReason = sanitizeText(cp.StaleReason, 160)
 		cp.SafePaths = filterSafePathSlice(sb, cp.SafePaths)
 		for i := range cp.AcceptedRecommendations {
 			cp.AcceptedRecommendations[i] = redactText(strings.TrimSpace(cp.AcceptedRecommendations[i]))
 		}
+		for k, v := range cp.AcceptanceReasons {
+			cp.AcceptanceReasons[k] = redactText(strings.TrimSpace(v))
+		}
 		for i := range cp.RejectedAlternatives {
 			cp.RejectedAlternatives[i] = redactText(strings.TrimSpace(cp.RejectedAlternatives[i]))
+		}
+		for k, v := range cp.RejectionReasons {
+			cp.RejectionReasons[k] = redactText(strings.TrimSpace(v))
 		}
 		out = append(out, cp)
 	}

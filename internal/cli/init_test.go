@@ -911,8 +911,9 @@ func TestCLIProjectReasoningPrecedenceTruthTable(t *testing.T) {
 		}
 	}
 
-	// 1. Static actions reject model/adaptive/max-model-calls flags.
-	assertTraceReason(t, []string{"improve", "-w", ws, "--config", cfgPath, "--adaptive=true"}, 2, "", false)
+	// 1. Strictly static actions reject model/adaptive/max-model-calls flags; improve supports opt-in --deep/--adaptive (and rejects contradictory --deep --disable-model).
+	assertTraceReason(t, []string{"improve", "-w", ws, "--config", cfgPath, "--deep", "--disable-model"}, 2, "", false)
+	assertTraceReason(t, []string{"invalidate", "-w", ws, "--config", cfgPath, "--adaptive=true"}, 2, "", false)
 	assertTraceReason(t, []string{"sync", "-w", ws, "--config", cfgPath, "--use-model=true"}, 2, "", false)
 	assertTraceReason(t, []string{"query", "-w", ws, "--config", cfgPath, "--query-kind", "blast_radius", "--target", "main.go", "--max-model-calls", "1"}, 2, "", false)
 

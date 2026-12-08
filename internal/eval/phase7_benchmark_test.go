@@ -45,8 +45,8 @@ func sharedPhase7IndependentReport(t *testing.T) *IndependentIntelligenceReport 
 
 func TestPhase7ExternalOSSSlicesCrossLanguageAndZeroDenominatorRule(t *testing.T) {
 	report := sharedPhase7IndependentReport(t)
-	if len(report.Projects) != 10 {
-		t.Fatalf("expected 10 independent projects (5 synthetic + 3 external MIT/BSD OSS + 2 live internal Go), got %d", len(report.Projects))
+	if len(report.Projects) != 12 {
+		t.Fatalf("expected 12 independent projects (5 synthetic + 5 external MIT/BSD OSS + 2 live internal Go), got %d", len(report.Projects))
 	}
 
 	extCount := 0
@@ -55,11 +55,11 @@ func TestPhase7ExternalOSSSlicesCrossLanguageAndZeroDenominatorRule(t *testing.T
 			extCount++
 		}
 	}
-	if extCount != 3 {
-		t.Fatalf("expected 3 external OSS slices, got %d", extCount)
+	if extCount != 5 {
+		t.Fatalf("expected 5 external OSS slices, got %d", extCount)
 	}
-	if report.StaticOnly == nil || report.StaticOnly.ProjectCount != 10 {
-		t.Fatalf("expected StaticOnly summary with 10 projects, got %+v", report.StaticOnly)
+	if report.StaticOnly == nil || report.StaticOnly.ProjectCount != 12 {
+		t.Fatalf("expected StaticOnly summary with 12 projects, got %+v", report.StaticOnly)
 	}
 	if report.ModelAssisted == nil || report.ModelAssisted.Executed || report.ModelAssisted.SkipReason != "offline_static_only_mode" {
 		t.Fatalf("expected offline ModelAssisted report with Executed=false, got %+v", report.ModelAssisted)
@@ -609,18 +609,18 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 			report.CuratedFixtures, report.ExternalRepos, report.LiveInternalRepos)
 	}
 
-	// 1. Exact disjoint membership: 5 curated + 3 external OSS + 2 live internal Go == 10, zero overlap.
+	// 1. Exact disjoint membership: 5 curated + 5 external OSS + 2 live internal Go == 12, zero overlap.
 	if report.CuratedFixtures.ProjectCount != 5 || len(report.CuratedFixtures.ProjectIDs) != 5 {
 		t.Fatalf("expected 5 CuratedFixtures projects, got count=%d ids=%v", report.CuratedFixtures.ProjectCount, report.CuratedFixtures.ProjectIDs)
 	}
-	if report.ExternalRepos.ProjectCount != 3 || len(report.ExternalRepos.ProjectIDs) != 3 {
-		t.Fatalf("expected 3 ExternalRepos projects, got count=%d ids=%v", report.ExternalRepos.ProjectCount, report.ExternalRepos.ProjectIDs)
+	if report.ExternalRepos.ProjectCount != 5 || len(report.ExternalRepos.ProjectIDs) != 5 {
+		t.Fatalf("expected 5 ExternalRepos projects, got count=%d ids=%v", report.ExternalRepos.ProjectCount, report.ExternalRepos.ProjectIDs)
 	}
 	if report.LiveInternalRepos.ProjectCount != 2 || len(report.LiveInternalRepos.ProjectIDs) != 2 {
 		t.Fatalf("expected 2 LiveInternalRepos projects, got count=%d ids=%v", report.LiveInternalRepos.ProjectCount, report.LiveInternalRepos.ProjectIDs)
 	}
-	if sumCount := report.CuratedFixtures.ProjectCount + report.ExternalRepos.ProjectCount + report.LiveInternalRepos.ProjectCount; sumCount != len(report.Projects) || sumCount != 10 {
-		t.Fatalf("expected cohort counts to sum to 10 (len(Projects)=%d), got %d", len(report.Projects), sumCount)
+	if sumCount := report.CuratedFixtures.ProjectCount + report.ExternalRepos.ProjectCount + report.LiveInternalRepos.ProjectCount; sumCount != len(report.Projects) || sumCount != 12 {
+		t.Fatalf("expected cohort counts to sum to 12 (len(Projects)=%d), got %d", len(report.Projects), sumCount)
 	}
 
 	byID := make(map[string]IndependentProjectResult, len(report.Projects))
@@ -660,10 +660,13 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 		var (
 			reqTot, reqHit           int
 			funcTot, funcHit         int
+			impTot, impHit           int
 			archTot, archHit         int
 			archEmit, archValid      int
 			blastTot, blastHit       int
+			blastEmit                int
 			recTot, recUse, recAcc   int
+			fpCount, fnCount         int
 			ctrlTot, ctrlFlag        int
 			evTot, evVerified        int
 			regTot, regDet           int
@@ -675,15 +678,20 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 			reqHit += p.RequirementOmissionsMatched
 			funcTot += p.FunctionalGapsTotal
 			funcHit += p.FunctionalGapsMatched
+			impTot += p.ImplicitGapsTotal
+			impHit += p.ImplicitGapsMatched
 			archTot += p.ArchitectureInsightsTotal
 			archHit += p.ArchitectureInsightsMatched
 			archEmit += p.ArchitectureInsightsEmitted
 			archValid += p.ArchitectureInsightsValid
 			blastTot += p.BlastRadiusTotal
 			blastHit += p.BlastRadiusMatched
+			blastEmit += p.BlastRadiusEmitted
 			recTot += p.EmittedRecommendations
 			recUse += p.UsefulRecommendations
 			recAcc += p.AcceptedRecommendations
+			fpCount += p.FindingLevelFPCount
+			fnCount += p.FindingLevelFNCount
 			ctrlTot += p.ControlFilesTotal
 			ctrlFlag += p.ControlFilesFlagged
 			evTot += p.EvidenceRefsTotal
@@ -711,23 +719,38 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 		if got.FunctionalApplicable != (funcTot > 0) {
 			t.Fatalf("cohort %s FunctionalApplicable = %t, want %t (denom=%d)", name, got.FunctionalApplicable, funcTot > 0, funcTot)
 		}
+		if got.ImplicitGapApplicable != (impTot > 0) {
+			t.Fatalf("cohort %s ImplicitGapApplicable = %t, want %t (denom=%d)", name, got.ImplicitGapApplicable, impTot > 0, impTot)
+		}
 		if got.ArchPrecisionApplicable != (archEmit > 0) {
 			t.Fatalf("cohort %s ArchPrecisionApplicable = %t, want %t (denom=%d)", name, got.ArchPrecisionApplicable, archEmit > 0, archEmit)
+		}
+		if got.BlastRadiusPrecisionApplicable != (blastEmit > 0) {
+			t.Fatalf("cohort %s BlastRadiusPrecisionApplicable = %t, want %t (denom=%d)", name, got.BlastRadiusPrecisionApplicable, blastEmit > 0, blastEmit)
 		}
 		if got.RegressionApplicable != (regTot > 0) {
 			t.Fatalf("cohort %s RegressionApplicable = %t, want %t (denom=%d)", name, got.RegressionApplicable, regTot > 0, regTot)
 		}
+		if got.CostPerUsefulApplicable != (recUse > 0) {
+			t.Fatalf("cohort %s CostPerUsefulApplicable = %t, want %t (denom=%d)", name, got.CostPerUsefulApplicable, recUse > 0, recUse)
+		}
 
 		assertRatio("RequirementOmissionRecall", got.RequirementOmissionRecall, reqHit, reqTot)
 		assertRatio("FunctionalCompletenessRecall", got.FunctionalCompletenessRecall, funcHit, funcTot)
+		assertRatio("ImplicitGapRecall", got.ImplicitGapRecall, impHit, impTot)
 		assertRatio("ArchitectureInsightQuality", got.ArchitectureInsightQuality, archHit, archTot)
 		assertRatio("ArchitectureInsightPrecision", got.ArchitectureInsightPrecision, archValid, archEmit)
 		assertRatio("BlastRadiusRecall", got.BlastRadiusRecall, blastHit, blastTot)
+		assertRatio("BlastRadiusPrecision", got.BlastRadiusPrecision, blastHit, blastEmit)
 		assertRatio("UsefulRecommendationPrecision", got.UsefulRecommendationPrecision, recUse, recTot)
 		assertRatio("FalsePositiveRate", got.FalsePositiveRate, ctrlFlag, ctrlTot)
 		assertRatio("EvidenceAccuracy", got.EvidenceAccuracy, evVerified, evTot)
 		assertRatio("RecommendationAcceptanceRate", got.RecommendationAcceptanceRate, recAcc, recTot)
 		assertRatio("RegressionDetectionRate", got.RegressionDetectionRate, regDet, regTot)
+		assertRatio("CostPerUsefulRecommendation", got.CostPerUsefulRecommendation, int(math.Round(costSum*1e6)), recUse*1000000)
+		if got.FindingLevelFPCount != fpCount || got.FindingLevelFNCount != fnCount {
+			t.Fatalf("cohort %s FP/FN = %d/%d, want %d/%d", name, got.FindingLevelFPCount, got.FindingLevelFNCount, fpCount, fnCount)
+		}
 		if math.Abs(got.TotalCostUSD-costSum) > 1e-9 {
 			t.Fatalf("cohort %s TotalCostUSD = %.6f, want %.6f", name, got.TotalCostUSD, costSum)
 		}
@@ -749,6 +772,8 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 		"08_ext_go_chi",
 		"09_ext_ts_hono",
 		"10_ext_py_starlette",
+		"11_ext_go_asynq",
+		"12_ext_py_httpx",
 	}, func(p IndependentProjectResult) bool {
 		return p.IsExternalOSSSlice
 	})
@@ -766,8 +791,14 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 	if report.LiveInternalRepos.OmissionApplicable || report.LiveInternalRepos.RequirementOmissionRecall != 0.0 {
 		t.Fatalf("expected LiveInternalRepos OmissionApplicable=false and Recall=0.0 (zero omission targets), got %+v", report.LiveInternalRepos)
 	}
-	if report.ExternalRepos.FunctionalApplicable || report.ExternalRepos.FunctionalCompletenessRecall != 0.0 {
-		t.Fatalf("expected ExternalRepos FunctionalApplicable=false and Recall=0.0 (zero functional_gap targets), got %+v", report.ExternalRepos)
+	if report.LiveInternalRepos.FunctionalApplicable || report.LiveInternalRepos.FunctionalCompletenessRecall != 0.0 {
+		t.Fatalf("expected LiveInternalRepos FunctionalApplicable=false and Recall=0.0 (zero functional_gap targets), got %+v", report.LiveInternalRepos)
+	}
+	if report.LiveInternalRepos.ImplicitGapApplicable || report.LiveInternalRepos.ImplicitGapRecall != 0.0 {
+		t.Fatalf("expected LiveInternalRepos ImplicitGapApplicable=false and ImplicitGapRecall=0.0, got %+v", report.LiveInternalRepos)
+	}
+	if !report.ExternalRepos.FunctionalApplicable || !report.ExternalRepos.ImplicitGapApplicable {
+		t.Fatalf("expected ExternalRepos FunctionalApplicable=true and ImplicitGapApplicable=true with 11_ext_go_asynq and 12_ext_py_httpx, got %+v", report.ExternalRepos)
 	}
 	if !report.CuratedFixtures.OmissionApplicable || !report.CuratedFixtures.ArchPrecisionApplicable || !report.CuratedFixtures.RegressionApplicable {
 		t.Fatalf("expected CuratedFixtures applicability flags all true, got %+v", report.CuratedFixtures)
@@ -889,11 +920,15 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decodedReport); err != nil {
 		t.Fatalf("json.Unmarshal(rawJSON): %v", err)
 	}
-	assertRawCohortBool(decodedReport, "external_repos", "functional_applicable", false)
+	assertRawCohortBool(decodedReport, "external_repos", "functional_applicable", true)
+	assertRawCohortBool(decodedReport, "external_repos", "implicit_gap_applicable", true)
 	assertRawCohortBool(decodedReport, "external_repos", "omission_applicable", true)
 	assertRawCohortBool(decodedReport, "external_repos", "arch_precision_applicable", true)
+	assertRawCohortBool(decodedReport, "external_repos", "blast_radius_precision_applicable", true)
 	assertRawCohortBool(decodedReport, "external_repos", "regression_applicable", true)
 	assertRawCohortBool(decodedReport, "live_internal_repos", "omission_applicable", false)
+	assertRawCohortBool(decodedReport, "live_internal_repos", "functional_applicable", false)
+	assertRawCohortBool(decodedReport, "live_internal_repos", "implicit_gap_applicable", false)
 	assertRawCohortBool(decodedReport, "curated_fixtures", "omission_applicable", true)
 	assertRawCohortBool(decodedReport, "curated_fixtures", "arch_precision_applicable", true)
 	assertRawCohortBool(decodedReport, "curated_fixtures", "regression_applicable", true)
@@ -910,8 +945,11 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 		for _, fieldKey := range []string{
 			"omission_applicable",
 			"functional_applicable",
+			"implicit_gap_applicable",
 			"arch_precision_applicable",
+			"blast_radius_precision_applicable",
 			"regression_applicable",
+			"cost_per_useful_applicable",
 		} {
 			assertRawCohortBool(decodedZero, cohortKey, fieldKey, false)
 		}

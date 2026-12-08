@@ -186,11 +186,16 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return nil, err
 	}
 
-	maxDiag := req.MaxDiagnosisIterations
-	if maxDiag == 0 && targetTask.ActiveExecution != nil {
-		maxDiag = targetTask.ActiveExecution.MaxDiagnosisIterations
+	if req.MaxDiagnosisIterations < 0 {
+		return nil, errors.New("max_diagnosis_iterations must be >= 0")
+	}
+	maxDiag := resolveTaskMaxDiagnosisIterations(req.MaxDiagnosisIterations, targetTask)
+	prevDiag := currentTaskDiagnosisIterations(targetTask)
+	if !isResume && maxDiag > 0 && prevDiag >= maxDiag {
+		return nil, fmt.Errorf("diagnosis iteration budget exhausted for task %s (%d/%d iterations used)", targetTask.ID, prevDiag, maxDiag)
 	}
 	startedAt := time.Now().UTC()
+	consequentialReasons := detectConsequentialOperationsWithRestricted(normEdits, targetPaths, targetTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor, tc.cfg.Autonomy.RestrictedPaths)
 
 	// 6. Acquire Workspace Execution Lease (F-013).
 	var attemptID string
@@ -301,6 +306,59 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return nil, fmt.Errorf("stage workspace for execution: %w", err)
 	}
 
+	persistExecCheckpoint := func(status types.TaskExecutionStatus, cmdRes []types.ExecutedCommandResult) error {
+		cpAt := time.Now().UTC()
+		ckpt := types.TaskExecutionAttempt{
+			AttemptID:              attemptID,
+			TaskID:                 targetTask.ID,
+			TaskRevision:           int(expectedTaskRev),
+			AutonomyMode:           effectiveMode,
+			Status:                 status,
+			StagingDir:             stagingDir,
+			BaseManifestSHA256:     baseManifestSHA,
+			StagedPatchSHA256:      stagedPatchSHA,
+			TargetFiles:            slices.Clone(targetPaths),
+			Edits:                  types.CloneFileEditOps(normEdits),
+			VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
+			CommandResults:         redactCommandResults(cmdRes),
+			DiagnosisIterations:    prevDiag,
+			MaxDiagnosisIterations: maxDiag,
+			ConsequentialReasons:   slices.Clone(consequentialReasons),
+			ConfirmationRequired:   len(consequentialReasons) > 0,
+			ApprovalID:             approvalID,
+			Warnings:               types.CloneStringSlice(warnings),
+			StartedAt:              startedAt,
+			UpdatedAt:              cpAt,
+		}
+		if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+				return err
+			}
+			if st.ActiveAttempt != nil {
+				return fmt.Errorf("%w: audit %s has active collaboration attempt %s (%s)", session.ErrCollabAttemptActive, auditID, st.ActiveAttempt.AttemptID, st.ActiveAttempt.Kind)
+			}
+			cIdx := findTaskIdxByID(st.Tasks, taskID)
+			if cIdx < 0 {
+				return fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+			}
+			t := &st.Tasks[cIdx]
+			if t.Revision != expectedTaskRev {
+				return fmt.Errorf("%w: task %s revision changed from %d to %d during %s checkpoint", collab.ErrTaskRevisionMismatch, t.ID, expectedTaskRev, t.Revision, status)
+			}
+			cp := types.CloneTaskExecutionAttempt(ckpt)
+			t.ActiveExecution = &cp
+			t.UpdatedAt = cpAt
+			return nil
+		}); uerr != nil {
+			return uerr
+		}
+		return tc.runOnAfterTaskExecCheckpoint(auditID, targetTask.ID, attemptID, status)
+	}
+
+	if cerr := persistExecCheckpoint(types.TaskExecStaged, nil); cerr != nil {
+		return nil, cerr
+	}
+
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	cmdCtx, cmdCancel := context.WithCancel(ctx)
 	hbDone := make(chan struct{})
@@ -366,7 +424,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		})
 		if execRes.Status != "executed" || execRes.ExitCode != 0 {
 			execFailureErr = fmt.Errorf("confined verify command %q failed (status=%s, exit_code=%d): %s",
-				cmdID, execRes.Status, execRes.ExitCode, strings.TrimSpace(execRes.Reason))
+				cmdID, execRes.Status, execRes.ExitCode, redactSecretString(strings.TrimSpace(execRes.Reason)))
 			break
 		}
 		if ierr := verifyStagedTargetsIntegrity(stagingDir, normEdits, expectedPostHashes); ierr != nil {
@@ -386,10 +444,10 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	}
 
 	redactedCmdResults := redactCommandResults(cmdResults)
-	consequentialReasons := detectConsequentialOperationsWithRestricted(normEdits, targetPaths, targetTask.AffectedFiles, tc.cfg.Autonomy.RequireConfirmationFor, tc.cfg.Autonomy.RestrictedPaths)
 
 	failStagedAttempt := func(cause error) (*transport.TasksResponse, error) {
 		failAt := time.Now().UTC()
+		nextDiag := prevDiag + 1
 		redactedErrMsg := redactSecretString(cause.Error())
 		failedAttempt := types.TaskExecutionAttempt{
 			AttemptID:              attemptID,
@@ -404,6 +462,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			Edits:                  types.CloneFileEditOps(normEdits),
 			VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
 			CommandResults:         redactedCmdResults,
+			DiagnosisIterations:    nextDiag,
 			MaxDiagnosisIterations: maxDiag,
 			ConsequentialReasons:   slices.Clone(consequentialReasons),
 			ConfirmationRequired:   len(consequentialReasons) > 0,
@@ -414,7 +473,8 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			UpdatedAt:              failAt,
 			CompletedAt:            &failAt,
 		}
-		if _, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		var failedTask *types.ImprovementTask
+		failedCS, uerr := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
 			if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
 				return err
 			}
@@ -430,19 +490,36 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			t.ActiveExecution = &cp
 			t.ExecutionHistory = append(t.ExecutionHistory, types.CloneTaskExecutionAttempt(failedAttempt))
 			t.UpdatedAt = failAt
+			cpTask := types.CloneImprovementTask(*t)
+			failedTask = &cpTask
 			return nil
-		}); uerr != nil {
+		})
+		if uerr != nil {
 			return nil, fmt.Errorf("%w (also failed persisting failed attempt: %v)", cause, uerr)
 		}
 		cleanupStaging()
 		if rerr := execLease.ReleaseLease(wsHash, attemptID, ownerToken); rerr == nil {
 			leaseReleased = true
 		}
-		return nil, cause
+		cpAttempt := types.CloneTaskExecutionAttempt(failedAttempt)
+		resp := buildExecTasksResponse(auditID, failedCS, failedTask, detailMode, false, warnings, nil, &cpAttempt, false, nil)
+		resp.CommandResults = redactCommandResults(redactedCmdResults)
+		resp.DiagnosisSummary = buildTaskFailureDiagnosisSummary(targetTask.ID, attemptID, nextDiag, maxDiag, resp.CommandResults, cause)
+		if maxDiag > 0 {
+			resp.NextAction = fmt.Sprintf("Inspect command_results and diagnosis_summary (%d/%d diagnosis iterations used), adjust edits, and retry execute or implement manually.", nextDiag, maxDiag)
+		} else {
+			resp.NextAction = fmt.Sprintf("Inspect command_results and diagnosis_summary (diagnosis iteration %d), adjust edits, and retry execute or implement manually.", nextDiag)
+		}
+		return resp, cause
 	}
 
 	if execFailureErr != nil {
 		return failStagedAttempt(execFailureErr)
+	}
+	if len(verifyCmdIDs) > 0 {
+		if cerr := persistExecCheckpoint(types.TaskExecTested, redactedCmdResults); cerr != nil {
+			return nil, cerr
+		}
 	}
 
 	// 8. Immutable Patch-Bound Consequential Confirmation (F-011).
@@ -488,6 +565,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 				Edits:                  types.CloneFileEditOps(normEdits),
 				VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
 				CommandResults:         redactedCmdResults,
+				DiagnosisIterations:    prevDiag,
 				MaxDiagnosisIterations: maxDiag,
 				ConsequentialReasons:   slices.Clone(consequentialReasons),
 				ConfirmationRequired:   true,
@@ -641,6 +719,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		Edits:                  types.CloneFileEditOps(normEdits),
 		VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
 		CommandResults:         redactedCmdResults,
+		DiagnosisIterations:    prevDiag,
 		MaxDiagnosisIterations: maxDiag,
 		ConsequentialReasons:   slices.Clone(consequentialReasons),
 		ConfirmationRequired:   len(consequentialReasons) > 0,
@@ -724,6 +803,10 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		markPromotionInterruptedInCollab(redactedSnapErr)
 		return nil, fmt.Errorf("capture post-promotion workspace snapshot (workspace quarantined): %w", snapErr)
 	}
+	_, implHasBaselineDelta, deltaErr := compareTaskSnapshotAgainstBaseline(sb, targetTask, implSnap)
+	if deltaErr != nil {
+		implHasBaselineDelta = false
+	}
 	if len(targetTask.AffectedFiles) == 0 && (len(targetTask.BaselineFileHashes) > 0 || len(targetTask.ImplementedFileHashes) > 0) {
 		augmentFullHashesWithRecordedDiskPaths(sb, implSnap.fullFileHashes, collectRecordedMapPaths(targetTask.BaselineFileHashes, targetTask.ImplementedFileHashes))
 	}
@@ -770,6 +853,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		t.DriftReason = ""
 		t.Revision++
 		t.UpdatedAt = doneAt
+		applyImplementationMilestones(t, implSnapSHA, t.Revision, doneAt, implHasBaselineDelta, len(verifyCmdIDs) > 0 && len(redactedCmdResults) > 0, verifyCmdIDs)
 		t.History = append(t.History, types.TaskTransition{
 			FromStatus:   prevStatus,
 			ToStatus:     types.TaskImplemented,

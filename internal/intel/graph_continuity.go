@@ -3,11 +3,14 @@ package intel
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1150,6 +1153,407 @@ func UpsertGitCommitInGraph(
 	return true
 }
 
+const maxGraphQualityHistorySnapshots = 20
+
+func parseSourceFilesDigestPaths(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var candidates []string
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &candidates); err == nil {
+			return normalizeSourcePaths(candidates...)
+		}
+	}
+	for _, field := range strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ','
+	}) {
+		if f := strings.TrimSpace(field); f != "" {
+			candidates = append(candidates, f)
+		}
+	}
+	return normalizeSourcePaths(candidates...)
+}
+
+func encodeSourceFilesDigestPaths(paths []string) string {
+	norm := normalizeSourcePaths(paths...)
+	if len(norm) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		return strings.Join(norm, "\n")
+	}
+	return string(raw)
+}
+
+// computeCanonicalPathHashDigest computes canonical SHA-256 over sorted normalized paths:
+// each entry hashes `path + "\x00" + FileSHA256` (lowercase hex).
+func computeCanonicalPathHashDigest(pathToSHA map[string]string, sortedPaths []string) string {
+	if len(sortedPaths) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, p := range sortedPaths {
+		sha := strings.ToLower(strings.TrimSpace(pathToSHA[p]))
+		if p == "" || sha == "" {
+			return ""
+		}
+		_, _ = io.WriteString(h, p)
+		_, _ = h.Write([]byte{0})
+		_, _ = io.WriteString(h, sha)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func computeDecisionContractBaselineProvenance(
+	sb *sandbox.Sandbox,
+	rec types.DecisionRecord,
+	safeDecisionPaths []string,
+) (digest string, pathsJSON string, provenance string) {
+	if len(rec.ContractBaseline) == 0 {
+		return "", "", "unknown"
+	}
+	safeSet := make(map[string]bool, len(safeDecisionPaths))
+	for _, sp := range safeDecisionPaths {
+		if norm := normalizeSlashPath(sp); norm != "" && norm != "." {
+			safeSet[norm] = true
+		}
+	}
+	pathToSHA := make(map[string]string, len(rec.ContractBaseline))
+	for _, base := range rec.ContractBaseline {
+		cand := ParseCitationPath(base.Path)
+		if cand == "" {
+			cand = strings.TrimSpace(base.Path)
+		}
+		if cand == "" {
+			continue
+		}
+		var norm string
+		if sb != nil {
+			_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+			if err != nil {
+				return "", "", "unknown"
+			}
+			norm = normalizeSlashPath(relSlash)
+			if norm == "" || norm == "." || sb.IsSensitivePath(norm) || isSensitiveModule(sb, norm) {
+				return "", "", "unknown"
+			}
+		} else {
+			norm = normalizeSlashPath(cand)
+			if norm == "" || norm == "." || discIsDefaultSensitivePath(norm) {
+				return "", "", "unknown"
+			}
+		}
+		if len(safeSet) > 0 && !safeSet[norm] {
+			continue
+		}
+		sha := strings.ToLower(strings.TrimSpace(base.FileSHA256))
+		if sha == "" {
+			continue
+		}
+		pathToSHA[norm] = sha
+	}
+	if len(pathToSHA) == 0 {
+		return "", "", "unknown"
+	}
+	sortedPaths := make([]string, 0, len(pathToSHA))
+	for p := range pathToSHA {
+		sortedPaths = append(sortedPaths, p)
+	}
+	sort.Strings(sortedPaths)
+	digest = computeCanonicalPathHashDigest(pathToSHA, sortedPaths)
+	if digest == "" {
+		return "", "", "unknown"
+	}
+	return digest, encodeSourceFilesDigestPaths(sortedPaths), "decision_contract_baseline"
+}
+
+// ComputeGraphQualitySnapshot computes strictly numeric/timestamp structural quality
+// metrics for a ProjectKnowledgeGraph snapshot without persisting any free-text prose (INV-10).
+func ComputeGraphQualitySnapshot(g *types.ProjectKnowledgeGraph) types.GraphQualitySnapshot {
+	if g == nil {
+		return types.GraphQualitySnapshot{}
+	}
+	snap := types.GraphQualitySnapshot{
+		FileCount: len(g.Files),
+	}
+	if !g.SyncedAt.IsZero() {
+		snap.SyncedAt = g.SyncedAt.UTC().Round(0)
+	}
+
+	maxLineByFile := make(map[string]int, len(g.Files))
+	sourceMods := make(map[string]bool)
+	testedMods := make(map[string]bool)
+
+	for _, fs := range g.Files {
+		fp := normalizeSlashPath(fs.Path)
+		if fp == "" || fp == "." {
+			continue
+		}
+		mod := moduleDirForPath(fp)
+		if mod == "" {
+			mod = "."
+		}
+		isNonCode := fs.ExtractorKind == ExtractorMarkdown || fs.ExtractorKind == ExtractorManifest
+		if !isNonCode {
+			if isTestFocusPath(fp) {
+				testedMods[mod] = true
+			} else {
+				sourceMods[mod] = true
+			}
+		}
+	}
+
+	for _, n := range g.Nodes {
+		fp := normalizeSlashPath(n.Path)
+		if fp != "" && fp != "." {
+			if n.Line > maxLineByFile[fp] {
+				maxLineByFile[fp] = n.Line
+			}
+			for _, key := range []string{"lines", "line_count"} {
+				if rawL := strings.TrimSpace(n.Metadata[key]); rawL != "" {
+					if v, err := strconv.Atoi(rawL); err == nil && v > maxLineByFile[fp] {
+						maxLineByFile[fp] = v
+					}
+				}
+			}
+		}
+		if n.Kind == types.NodeTest && n.Module != "" {
+			testedMods[normalizeSlashPath(n.Module)] = true
+		}
+	}
+
+	for rawP, fs := range g.Files {
+		fp := normalizeSlashPath(rawP)
+		if fp == "" && fs.Path != "" {
+			fp = normalizeSlashPath(fs.Path)
+		}
+		estLines := 0
+		if fs.Size > 0 {
+			estLines = int((fs.Size + 39) / 40)
+			if estLines < 1 {
+				estLines = 1
+			}
+		}
+		fileLines := maxLineByFile[fp]
+		if estLines > fileLines {
+			fileLines = estLines
+		}
+		if fileLines > snap.MaxFileLines {
+			snap.MaxFileLines = fileLines
+		}
+		isCodeOrGeneric := discIsCodeFile(fs) || fs.ExtractorKind == ""
+		if isCodeOrGeneric && !isTestFocusPath(fp) && (fs.Size > discOversizedFileBytes || fileLines >= 600) {
+			snap.OversizedFileCount++
+		}
+	}
+
+	impOut := make(map[string]map[string]bool)
+	impIn := make(map[string]map[string]bool)
+	semanticEdges := 0
+	internalImports := 0
+	unresolvedImports := 0
+
+	for _, e := range g.Edges {
+		if e.Tombstoned || e.Kind == types.EdgeTombstoned {
+			continue
+		}
+		switch e.Kind {
+		case types.EdgeCalls, types.EdgeImplements, types.EdgeAffects, types.EdgeTests, types.EdgeDependsOn:
+			semanticEdges++
+			if e.Kind == types.EdgeTests && strings.HasPrefix(e.ToID, "module:") {
+				testedMods[normalizeSlashPath(strings.TrimPrefix(e.ToID, "module:"))] = true
+			}
+		case types.EdgeImports:
+			if e.Metadata["internal"] == "true" {
+				internalImports++
+				if _, exists := g.Nodes[e.ToID]; !exists {
+					if _, projOK := resolveProjectedModuleTargetID(nil, e, g.Nodes, g.Files); !projOK {
+						unresolvedImports++
+					}
+				}
+			}
+			if strings.HasPrefix(e.FromID, "module:") {
+				fromMod := normalizeSlashPath(strings.TrimPrefix(e.FromID, "module:"))
+				toMod := ""
+				if strings.HasPrefix(e.ToID, "module:") {
+					cand := normalizeSlashPath(strings.TrimPrefix(e.ToID, "module:"))
+					if _, ok := g.Nodes["module:"+cand]; ok {
+						toMod = cand
+					} else if resID, okRes := resolveProjectedModuleTargetID(nil, e, g.Nodes, g.Files); okRes && strings.HasPrefix(resID, "module:") {
+						toMod = normalizeSlashPath(strings.TrimPrefix(resID, "module:"))
+					}
+				} else if resID, okRes := resolveProjectedModuleTargetID(nil, e, g.Nodes, g.Files); okRes && strings.HasPrefix(resID, "module:") {
+					toMod = normalizeSlashPath(strings.TrimPrefix(resID, "module:"))
+				}
+				if toMod != "" && fromMod != "" && toMod != fromMod {
+					if impOut[fromMod] == nil {
+						impOut[fromMod] = map[string]bool{}
+					}
+					impOut[fromMod][toMod] = true
+					if impIn[toMod] == nil {
+						impIn[toMod] = map[string]bool{}
+					}
+					impIn[toMod][fromMod] = true
+					for _, sp := range e.SourcePaths {
+						if isTestFocusPath(sp) {
+							testedMods[toMod] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	countedMods := make(map[string]bool)
+	for _, n := range g.Nodes {
+		if n.Kind != types.NodeModule || n.Module == "" {
+			continue
+		}
+		mod := normalizeSlashPath(n.Module)
+		if countedMods[mod] {
+			continue
+		}
+		countedMods[mod] = true
+		if len(impIn[mod]) >= discHighCouplingThreshold || len(impOut[mod]) >= discHighCouplingThreshold {
+			snap.HighCouplingModuleCount++
+		}
+	}
+
+	if len(sourceMods) > 0 {
+		untestedCount := 0
+		for mod := range sourceMods {
+			if !testedMods[mod] {
+				untestedCount++
+			}
+		}
+		snap.UntestedModuleRatio = float64(untestedCount) / float64(len(sourceMods))
+	}
+	if snap.FileCount > 0 {
+		snap.SemanticEdgeDensity = float64(semanticEdges) / float64(snap.FileCount)
+	}
+	if internalImports > 0 {
+		snap.UnresolvedInternalImportRatio = float64(unresolvedImports) / float64(internalImports)
+	}
+	return snap
+}
+
+// ComputeArchitecturalTrend evaluates longitudinal structural quality trends across recorded
+// GraphQualitySnapshots by comparing the latest snapshot against the earliest baseline snapshot.
+func ComputeArchitecturalTrend(history []types.GraphQualitySnapshot) *types.ArchitecturalTrendSummary {
+	if len(history) < 2 {
+		return &types.ArchitecturalTrendSummary{
+			Status:            "insufficient_history",
+			SnapshotsCompared: len(history),
+			Summary:           "Fewer than two graph quality snapshots recorded; longitudinal architectural trend is unavailable.",
+		}
+	}
+
+	baseline := history[0]
+	latest := history[len(history)-1]
+	oversizedDelta := latest.OversizedFileCount - baseline.OversizedFileCount
+	couplingDelta := latest.HighCouplingModuleCount - baseline.HighCouplingModuleCount
+	untestedDelta := math.Round((latest.UntestedModuleRatio-baseline.UntestedModuleRatio)*10000) / 10000
+	unresolvedDelta := math.Round((latest.UnresolvedInternalImportRatio-baseline.UnresolvedInternalImportRatio)*10000) / 10000
+
+	degradeSignals := 0
+	improveSignals := 0
+	var parts []string
+
+	if oversizedDelta >= 1 {
+		degradeSignals++
+		parts = append(parts, fmt.Sprintf("oversized files +%d", oversizedDelta))
+	} else if oversizedDelta <= -1 {
+		improveSignals++
+		parts = append(parts, fmt.Sprintf("oversized files %d", oversizedDelta))
+	}
+	if couplingDelta >= 1 {
+		degradeSignals++
+		parts = append(parts, fmt.Sprintf("high-coupling modules +%d", couplingDelta))
+	} else if couplingDelta <= -1 {
+		improveSignals++
+		parts = append(parts, fmt.Sprintf("high-coupling modules %d", couplingDelta))
+	}
+	if untestedDelta >= 0.05 {
+		degradeSignals++
+		parts = append(parts, fmt.Sprintf("untested module ratio +%.2f", untestedDelta))
+	} else if untestedDelta <= -0.05 {
+		improveSignals++
+		parts = append(parts, fmt.Sprintf("untested module ratio %.2f", untestedDelta))
+	}
+	if unresolvedDelta >= 0.05 {
+		degradeSignals++
+		parts = append(parts, fmt.Sprintf("unresolved internal import ratio +%.2f", unresolvedDelta))
+	} else if unresolvedDelta <= -0.05 {
+		improveSignals++
+		parts = append(parts, fmt.Sprintf("unresolved internal import ratio %.2f", unresolvedDelta))
+	}
+
+	status := "stable"
+	switch {
+	case degradeSignals > improveSignals:
+		status = "degrading"
+	case improveSignals > degradeSignals:
+		status = "improving"
+	case degradeSignals > 0 && (oversizedDelta+couplingDelta) > 0:
+		status = "degrading"
+	case improveSignals > 0 && (oversizedDelta+couplingDelta) < 0:
+		status = "improving"
+	}
+
+	summary := fmt.Sprintf("Architectural quality across %d snapshot(s) is %s", len(history), status)
+	if len(parts) > 0 {
+		summary += " (" + strings.Join(parts, ", ") + ")"
+	}
+	summary += "."
+
+	return &types.ArchitecturalTrendSummary{
+		Status:                   status,
+		SnapshotsCompared:        len(history),
+		OversizedFileDelta:       oversizedDelta,
+		HighCouplingModuleDelta:  couplingDelta,
+		UntestedModuleRatioDelta: untestedDelta,
+		UnresolvedImportDelta:    unresolvedDelta,
+		Summary:                  summary,
+	}
+}
+
+func appendQualitySnapshotBounded(syncedGraph, existing *types.ProjectKnowledgeGraph) {
+	if syncedGraph == nil {
+		return
+	}
+	var history []types.GraphQualitySnapshot
+	if existing != nil && len(existing.QualityHistory) > 0 {
+		history = append(history, existing.QualityHistory...)
+	}
+	snap := ComputeGraphQualitySnapshot(syncedGraph)
+	shouldAppend := true
+	if len(history) > 0 {
+		last := history[len(history)-1]
+		sameMetrics := last.FileCount == snap.FileCount &&
+			last.OversizedFileCount == snap.OversizedFileCount &&
+			last.MaxFileLines == snap.MaxFileLines &&
+			last.HighCouplingModuleCount == snap.HighCouplingModuleCount &&
+			last.UntestedModuleRatio == snap.UntestedModuleRatio &&
+			last.SemanticEdgeDensity == snap.SemanticEdgeDensity &&
+			last.UnresolvedInternalImportRatio == snap.UnresolvedInternalImportRatio
+		sameTS := (!snap.SyncedAt.IsZero() && !last.SyncedAt.IsZero() && snap.SyncedAt.Equal(last.SyncedAt)) ||
+			(snap.SyncedAt.IsZero() && last.SyncedAt.IsZero())
+		if sameTS && sameMetrics {
+			shouldAppend = false
+		}
+	}
+	if shouldAppend {
+		history = append(history, snap)
+	}
+	if len(history) > maxGraphQualityHistorySnapshots {
+		history = history[len(history)-maxGraphQualityHistorySnapshots:]
+	}
+	syncedGraph.QualityHistory = history
+}
+
 // CarryOverAndReconcileHistoricalNodes carries safe historical nodes (decisions, findings,
 // tasks, code changes) from existing into syncedGraph and reconciles every historical node
 // against live source files so stale or superseded historical records are explicitly marked
@@ -1239,6 +1643,7 @@ func CarryOverAndReconcileHistoricalNodes(
 	}
 
 	ReconcileHistoricalNodesAgainstLiveGraph(syncedGraph, sb)
+	appendQualitySnapshotBounded(syncedGraph, existing)
 }
 
 // ReconcileHistoricalNodesAgainstLiveGraph checks every historical node (decision, finding,
@@ -1274,7 +1679,51 @@ func ReconcileHistoricalNodesAgainstLiveGraph(graph *types.ProjectKnowledgeGraph
 			}
 		}
 		if !superseded && n.Metadata != nil {
-			if recordedDigest := n.Metadata["source_files_digest"]; recordedDigest != "" {
+			recordedDigest := strings.TrimSpace(n.Metadata["source_files_digest"])
+			if n.Kind == types.NodeDecision {
+				prov := strings.TrimSpace(n.Metadata["source_files_provenance"])
+				switch prov {
+				case "decision_contract_baseline":
+					digestPaths := parseSourceFilesDigestPaths(n.Metadata["source_files_digest_paths"])
+					if recordedDigest != "" && len(digestPaths) > 0 {
+						pathToLiveSHA := make(map[string]string, len(digestPaths))
+						allVerified := true
+						for _, dp := range digestPaths {
+							norm := normalizeSlashPath(dp)
+							if norm == "" || (sb != nil && sb.IsSensitivePath(norm)) {
+								allVerified = false
+								break
+							}
+							liveFS, exists := graph.Files[norm]
+							if !exists {
+								stale = true
+								superseded = true
+								allVerified = false
+								break
+							}
+							if !liveFS.ContentDigestVerified || liveFS.ContentSHA256 == "" {
+								allVerified = false
+								break
+							}
+							pathToLiveSHA[norm] = strings.ToLower(strings.TrimSpace(liveFS.ContentSHA256))
+						}
+						if allVerified && !superseded {
+							sort.Strings(digestPaths)
+							liveDigest := computeCanonicalPathHashDigest(pathToLiveSHA, digestPaths)
+							if liveDigest != "" && liveDigest != recordedDigest {
+								stale = true
+								superseded = true
+							}
+						}
+					} else {
+						n.Metadata["source_files_provenance"] = "unknown"
+					}
+				case "":
+					n.Metadata["source_files_provenance"] = "unknown"
+				case "unknown":
+					// Explicitly keep unknown decision-time provenance rather than asserting freshness.
+				}
+			} else if recordedDigest != "" {
 				if liveDigest := computeSourceFilesDigest(graph, n.SourcePaths); liveDigest != "" && liveDigest != recordedDigest {
 					stale = true
 					superseded = true

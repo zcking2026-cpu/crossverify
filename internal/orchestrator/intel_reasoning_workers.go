@@ -430,12 +430,19 @@ func buildDiscoveryReasoningMerge(
 	)
 
 	staticCount := 0
+	staticFactCount := 0
+	staticInferredCount := 0
 	modelCount := 0
 	for _, o := range append(append([]types.DiscoveryOpportunity{}, finalRes.Opportunities...), finalRes.EvolutionRisks...) {
-		if o.SourceKind == "model_inference" {
+		if o.SourceKind == "model_inference" || o.SourceKind == "cross_model_synthesized" {
 			modelCount++
 		} else {
 			staticCount++
+			if o.EpistemicTier == types.EpistemicConfirmed || o.EpistemicTier == types.EpistemicStronglySupported {
+				staticFactCount++
+			} else {
+				staticInferredCount++
+			}
 		}
 	}
 	mode := reasoningModeForAnalyses(analyses)
@@ -450,6 +457,8 @@ func buildDiscoveryReasoningMerge(
 		ReasoningDepth:       depthLabel,
 		NoveltyKey:           noveltyKey,
 		StaticConfirmedCount: staticCount,
+		StaticFactCount:      staticFactCount,
+		StaticInferredCount:  staticInferredCount,
 		ModelInferredCount:   modelCount,
 		IndependentAnalyses:  analyses,
 	}
@@ -477,6 +486,84 @@ func formatDiscoverySynthesisGuidance(staticCount, modelCount, modelNum, rebutta
 	)
 }
 
+type understandingClaimTally struct {
+	verifiedCount          int
+	stronglySupportedCount int
+	inferredCount          int
+	speculativeCount       int
+	staticConfirmedCount   int
+	staticFactCount        int
+	staticInferredCount    int
+	modelInferredCount     int
+}
+
+func isModelUnderstandingSourceKind(sourceKind string) bool {
+	switch strings.TrimSpace(sourceKind) {
+	case "model", "model_inference", "cross_model_synthesized":
+		return true
+	default:
+		return false
+	}
+}
+
+func tallyUnderstandingClaims(u types.ProjectUnderstanding) understandingClaimTally {
+	var t understandingClaimTally
+	tallyOne := func(c types.UnderstandingClaim, defaultTier types.EpistemicTier) {
+		tier := c.EpistemicTier
+		if !tier.IsValid() {
+			tier = defaultTier
+		}
+		switch tier {
+		case types.EpistemicConfirmed:
+			t.verifiedCount++
+		case types.EpistemicStronglySupported:
+			t.stronglySupportedCount++
+		case types.EpistemicSpeculative:
+			t.speculativeCount++
+		default:
+			t.inferredCount++
+		}
+		if isModelUnderstandingSourceKind(c.SourceKind) {
+			t.modelInferredCount++
+			return
+		}
+		if tier == types.EpistemicConfirmed || tier == types.EpistemicStronglySupported {
+			if tier == types.EpistemicConfirmed {
+				t.staticConfirmedCount++
+			}
+			t.staticFactCount++
+		} else {
+			t.staticInferredCount++
+		}
+	}
+	for _, c := range u.ConfirmedFacts {
+		tallyOne(c, types.EpistemicConfirmed)
+	}
+	for _, c := range u.DocumentedRequirements {
+		tallyOne(c, types.EpistemicStronglySupported)
+	}
+	for _, c := range u.InferredRequirements {
+		tallyOne(c, types.EpistemicInferred)
+	}
+	for _, c := range u.UnverifiedAssumptions {
+		tallyOne(c, types.EpistemicSpeculative)
+	}
+	for _, c := range u.KnownGaps {
+		tallyOne(c, types.EpistemicInferred)
+	}
+	return t
+}
+
+func applyUnderstandingTallyToDeveloperSummary(sum *types.EngineeringSummary, t understandingClaimTally) {
+	if sum == nil {
+		return
+	}
+	sum.VerifiedCount = t.verifiedCount
+	sum.StronglySupportedCount = t.stronglySupportedCount
+	sum.InferredCount = t.inferredCount
+	sum.SpeculativeCount = t.speculativeCount
+}
+
 func buildUnderstandingSummary(
 	hostFamily string,
 	req transport.ProjectRequest,
@@ -490,7 +577,7 @@ func buildUnderstandingSummary(
 	if depthLabel == "" {
 		depthLabel = string(types.WorkflowDepthStandard)
 	}
-	modelInferred := len(merged.InferredRequirements) + len(merged.UnverifiedAssumptions) + len(merged.KnownGaps)
+	tally := tallyUnderstandingClaims(merged)
 	return &types.ModelReasoningSummary{
 		Mode:                  mode,
 		TaskType:              req.TaskType,
@@ -498,12 +585,14 @@ func buildUnderstandingSummary(
 		ReasoningDepth:        depthLabel,
 		NoveltyKey:            noveltyKey,
 		ReusedCachedSynthesis: reusedCache,
-		StaticConfirmedCount:  len(merged.ConfirmedFacts),
-		ModelInferredCount:    modelInferred,
+		StaticConfirmedCount:  tally.staticConfirmedCount,
+		StaticFactCount:       tally.staticFactCount,
+		StaticInferredCount:   tally.staticInferredCount,
+		ModelInferredCount:    tally.modelInferredCount,
 		IndependentAnalyses:   analyses,
 		SynthesisGuidance: fmt.Sprintf(
-			"Keep %d static confirmed fact(s) authoritative while evaluating %d inferred requirement/gap/assumption claim(s) from %d model(s).",
-			len(merged.ConfirmedFacts), modelInferred, len(analyses),
+			"Keep %d static fact(s) authoritative while evaluating %d model-inferred and %d static-inferred claim(s) from %d model(s).",
+			tally.staticFactCount, tally.modelInferredCount, tally.staticInferredCount, len(analyses),
 		),
 	}
 }
@@ -521,7 +610,36 @@ func buildImpactSummary(
 	if depthLabel == "" {
 		depthLabel = string(types.WorkflowDepthStandard)
 	}
-	modelInferred := len(merged.RequirementConflicts) + len(merged.SimplificationOpportunities)
+	staticFacts := 0
+	staticInferred := 0
+	for _, d := range []types.ImpactDimensionDetail{
+		merged.RelatedModules, merged.PublicInterfaces, merged.ExistingBehavior,
+		merged.DataStructures, merged.Dependencies, merged.AffectedTests,
+		merged.Performance, merged.UserExperience, merged.BackwardCompatibility,
+	} {
+		if d.EpistemicTier == types.EpistemicConfirmed || d.EpistemicTier == types.EpistemicStronglySupported {
+			staticFacts++
+		} else {
+			staticInferred++
+		}
+	}
+	modelInferred := 0
+	for _, c := range merged.RequirementConflicts {
+		if c.SourceKind == "model_inference" || c.SourceKind == "cross_model_synthesized" {
+			modelInferred++
+		} else if c.EpistemicTier == types.EpistemicConfirmed || c.EpistemicTier == types.EpistemicStronglySupported {
+			staticFacts++
+		} else {
+			staticInferred++
+		}
+	}
+	for _, s := range merged.SimplificationOpportunities {
+		if s.EpistemicTier == types.EpistemicInferred || s.EpistemicTier == types.EpistemicSpeculative {
+			modelInferred++
+		} else {
+			staticFacts++
+		}
+	}
 	return &types.ModelReasoningSummary{
 		Mode:                  mode,
 		TaskType:              req.TaskType,
@@ -530,11 +648,13 @@ func buildImpactSummary(
 		NoveltyKey:            noveltyKey,
 		ReusedCachedSynthesis: reusedCache,
 		StaticConfirmedCount:  len(merged.TargetPaths),
+		StaticFactCount:       staticFacts,
+		StaticInferredCount:   staticInferred,
 		ModelInferredCount:    modelInferred,
 		IndependentAnalyses:   analyses,
 		SynthesisGuidance: fmt.Sprintf(
-			"Combine static 9-dimension blast-radius facts (%d target path(s)) with %d conflict/simplification insight(s) from %d model(s).",
-			len(merged.TargetPaths), modelInferred, len(analyses),
+			"Combine static 9-dimension blast-radius facts (%d target path(s), %d static fact(s)) with %d conflict/simplification insight(s) from %d model(s).",
+			len(merged.TargetPaths), staticFacts, modelInferred, len(analyses),
 		),
 	}
 }

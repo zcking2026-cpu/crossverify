@@ -682,7 +682,7 @@ func TestMCPVerifyProjectCompactDetailReducesPayload(t *testing.T) {
 					t.Fatalf("compact discover unexpectedly dropped all items: %+v", resp)
 				}
 				for _, o := range resp.Opportunities {
-					if o.ID == "" || o.Title == "" || len(o.EvidenceRefs) != 0 || o.RecommendedSolution != "" || o.ConsequenceIfUnresolved != "" {
+					if o.ID == "" || o.Title == "" || len(o.EvidenceRefs) > 3 || len(o.RecommendedSolution) > 245 || o.ConsequenceIfUnresolved != "" {
 						t.Fatalf("compact discover opportunity not projected cleanly: %+v", o)
 					}
 				}

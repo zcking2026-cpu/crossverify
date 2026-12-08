@@ -138,10 +138,11 @@ type DecisionRecord struct {
 	ProposalDispositions        map[string]string           `json:"proposal_dispositions,omitempty"`
 	Outcome                     DecisionOutcome             `json:"outcome"`
 	Rationale                   string                      `json:"rationale"`
-	AcceptedRisks               []string                    `json:"accepted_risks,omitempty"`
-	AcceptedRecommendations     []string                    `json:"accepted_recommendations,omitempty"`
-	RejectedAlternatives        []string                    `json:"rejected_alternatives,omitempty"`
-	RejectedAlternativeReasons  map[string]string           `json:"rejected_alternative_reasons,omitempty"`
+	AcceptedRisks                 []string                    `json:"accepted_risks,omitempty"`
+	AcceptedRecommendations       []string                    `json:"accepted_recommendations,omitempty"`
+	AcceptedRecommendationReasons map[string]string           `json:"accepted_recommendation_reasons,omitempty"`
+	RejectedAlternatives          []string                    `json:"rejected_alternatives,omitempty"`
+	RejectedAlternativeReasons    map[string]string           `json:"rejected_alternative_reasons,omitempty"`
 	SnapshotSHA                 string                      `json:"snapshot_sha,omitempty"`
 	SnapshotFormat              string                      `json:"snapshot_format,omitempty"` // workspace_fingerprint_v2 | git_head_sha
 	ContractBaseline            []DecisionContractSignature `json:"contract_baseline,omitempty"`
@@ -270,40 +271,85 @@ type TaskTransition struct {
 	RecordedAt   time.Time             `json:"recorded_at"`
 }
 
+// TaskVerificationMilestones tracks structured verification progress across code modification,
+// test execution, and independent re-review for an ImprovementTask.
+type TaskVerificationMilestones struct {
+	CodeModified            bool       `json:"code_modified"`
+	CodeModifiedSnapshotSHA string     `json:"code_modified_snapshot_sha,omitempty"`
+	CodeModifiedRevision    int        `json:"code_modified_revision,omitempty"`
+	CodeModifiedAt          *time.Time `json:"code_modified_at,omitempty"`
+	TestsStatus             string     `json:"tests_status"` // "passed" | "not_run" | "not_applicable"
+	TestsPassed             bool       `json:"tests_passed"`
+	TestsMode               string     `json:"tests_mode,omitempty"` // "materialized_command" | "staged_confined" | "independent_review_only" | "not_run"
+	TestsSnapshotSHA        string     `json:"tests_snapshot_sha,omitempty"`
+	TestsRevision           int        `json:"tests_revision,omitempty"`
+	TestsCommandIDs         []string   `json:"tests_command_ids,omitempty"`
+	TestsPassedAt           *time.Time `json:"tests_passed_at,omitempty"`
+	IndependentReviewPassed bool       `json:"independent_review_passed"`
+	ReReviewAuditID         string     `json:"re_review_audit_id,omitempty"`
+	ReviewerModel           string     `json:"reviewer_model,omitempty"`
+	ReviewSnapshotSHA       string     `json:"review_snapshot_sha,omitempty"`
+	ReviewRevision          int        `json:"review_revision,omitempty"`
+	ReviewPassedAt          *time.Time `json:"review_passed_at,omitempty"`
+	InvalidatedReason       string     `json:"invalidated_reason,omitempty"`
+}
+
+// TaskActionGuidance describes readiness, blockers, milestones, and recommended next step for one task.
+type TaskActionGuidance struct {
+	TaskID           string                      `json:"task_id"`
+	Status           ImprovementTaskStatus       `json:"status"`
+	Ready            bool                        `json:"ready"`
+	BlockedBy        []string                    `json:"blocked_by,omitempty"`
+	Milestones       *TaskVerificationMilestones `json:"milestones,omitempty"`
+	NextStep         string                      `json:"next_step"`
+	ReReviewPlanText string                      `json:"re_review_plan_text,omitempty"`
+}
+
+// TaskWorkflowCoordination summarizes DAG readiness, blockers, topological order, and per-task guidance.
+type TaskWorkflowCoordination struct {
+	ReadyTaskIDs     []string                      `json:"ready_task_ids,omitempty"`
+	BlockedTasks     map[string][]string           `json:"blocked_tasks,omitempty"`
+	TopologicalOrder []string                      `json:"topological_order,omitempty"`
+	PerTaskGuidance  map[string]TaskActionGuidance `json:"per_task_guidance,omitempty"`
+}
+
 // ImprovementTask represents an actionable engineering task derived from an accepted DecisionRecord (Phase 6).
 type ImprovementTask struct {
-	ID                       string                  `json:"id"`
-	AuditID                  string                  `json:"audit_id"`
-	Revision                 uint64                  `json:"revision"`
-	Title                    string                  `json:"title"`
-	Description              string                  `json:"description,omitempty"`
-	DecisionID               string                  `json:"decision_id,omitempty"`
-	FindingIDs               []string                `json:"finding_ids,omitempty"`
-	DependsOnTaskIDs         []string                `json:"depends_on_task_ids,omitempty"`
-	AffectedFiles            []string                `json:"affected_files,omitempty"`
-	AcceptedSolutionKeys     []string                `json:"accepted_solution_keys,omitempty"`
-	VerificationMode         TaskVerificationMode    `json:"verification_mode"`
-	VerifyCommandIDs         []string                `json:"verify_command_ids,omitempty"`
-	BaselineSnapshotSHA       string                  `json:"baseline_snapshot_sha,omitempty"`
-	BaselineSnapshotFormat    string                  `json:"baseline_snapshot_format,omitempty"`
-	BaselineFileHashes        map[string]string       `json:"baseline_file_hashes,omitempty"`
-	BaselineMetadataHashes    map[string]string       `json:"baseline_metadata_hashes,omitempty"`
-	ImplementedSnapshotSHA    string                  `json:"implemented_snapshot_sha,omitempty"`
-	ImplementedSnapshotFormat string                  `json:"implemented_snapshot_format,omitempty"`
-	ImplementedFileHashes     map[string]string       `json:"implemented_file_hashes,omitempty"`
-	ImplementedMetadataHashes map[string]string       `json:"implemented_metadata_hashes,omitempty"`
-	ReReviewAuditID          string                  `json:"re_review_audit_id,omitempty"`
-	ReReviewRound            int                     `json:"re_review_round,omitempty"`
-	ReReviewEffectiveModel   string                  `json:"re_review_effective_model,omitempty"`
-	Status                   ImprovementTaskStatus   `json:"status"`
-	DriftDetected            bool                    `json:"drift_detected,omitempty"`
-	DriftReason              string                  `json:"drift_reason,omitempty"`
-	VerificationProofs       []TaskVerificationProof `json:"verification_proofs,omitempty"`
-	History                  []TaskTransition        `json:"history,omitempty"`
-	ActiveExecution          *TaskExecutionAttempt   `json:"active_execution,omitempty"`
-	ExecutionHistory         []TaskExecutionAttempt  `json:"execution_history,omitempty"`
-	CreatedAt                time.Time               `json:"created_at"`
-	UpdatedAt                time.Time               `json:"updated_at"`
+	ID                        string                      `json:"id"`
+	AuditID                   string                      `json:"audit_id"`
+	Revision                  uint64                      `json:"revision"`
+	Title                     string                      `json:"title"`
+	Description               string                      `json:"description,omitempty"`
+	DecisionID                string                      `json:"decision_id,omitempty"`
+	FindingIDs                []string                    `json:"finding_ids,omitempty"`
+	DependsOnTaskIDs          []string                    `json:"depends_on_task_ids,omitempty"`
+	AffectedFiles             []string                    `json:"affected_files,omitempty"`
+	AcceptedSolutionKeys      []string                    `json:"accepted_solution_keys,omitempty"`
+	VerificationMode          TaskVerificationMode        `json:"verification_mode"`
+	VerifyCommandIDs          []string                    `json:"verify_command_ids,omitempty"`
+	BaselineSnapshotSHA       string                      `json:"baseline_snapshot_sha,omitempty"`
+	BaselineSnapshotFormat    string                      `json:"baseline_snapshot_format,omitempty"`
+	BaselineFileHashes        map[string]string           `json:"baseline_file_hashes,omitempty"`
+	BaselineMetadataHashes    map[string]string           `json:"baseline_metadata_hashes,omitempty"`
+	ImplementedSnapshotSHA    string                      `json:"implemented_snapshot_sha,omitempty"`
+	ImplementedSnapshotFormat string                      `json:"implemented_snapshot_format,omitempty"`
+	ImplementedFileHashes     map[string]string           `json:"implemented_file_hashes,omitempty"`
+	ImplementedMetadataHashes map[string]string           `json:"implemented_metadata_hashes,omitempty"`
+	ReReviewAuditID           string                      `json:"re_review_audit_id,omitempty"`
+	ReReviewRound             int                         `json:"re_review_round,omitempty"`
+	ReReviewEffectiveModel    string                      `json:"re_review_effective_model,omitempty"`
+	Status                    ImprovementTaskStatus       `json:"status"`
+	HostLifecycleStatus       string                      `json:"host_lifecycle_status,omitempty"` // "" | "active" | "paused" | "cancelled"
+	HostLifecycleReason       string                      `json:"host_lifecycle_reason,omitempty"`
+	Milestones                *TaskVerificationMilestones `json:"milestones,omitempty"`
+	DriftDetected             bool                        `json:"drift_detected,omitempty"`
+	DriftReason               string                      `json:"drift_reason,omitempty"`
+	VerificationProofs        []TaskVerificationProof     `json:"verification_proofs,omitempty"`
+	History                   []TaskTransition            `json:"history,omitempty"`
+	ActiveExecution           *TaskExecutionAttempt       `json:"active_execution,omitempty"`
+	ExecutionHistory          []TaskExecutionAttempt      `json:"execution_history,omitempty"`
+	CreatedAt                 time.Time                   `json:"created_at"`
+	UpdatedAt                 time.Time                   `json:"updated_at"`
 }
 
 // TaskExecutionStatus tracks the staged autonomous execution lifecycle of a task attempt (Phase 4).

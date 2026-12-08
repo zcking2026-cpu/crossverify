@@ -237,16 +237,28 @@ func discDetectArchitecturalConstraints(
 				Title:                   fmt.Sprintf("Architectural boundary violation: core module %s imports outer layer %s", modName, imp),
 				Perspective:             types.PerspectiveArchitecture,
 				Classification:          types.DiscoveryStronglySupportedOpportunity,
+				Bucket:                  types.BucketValuableImprovement,
 				SourceKind:              "static_analysis",
 				EpistemicTier:           structuralTier,
 				WhatIsMissing:           fmt.Sprintf("Core/domain module %s directly imports outer delivery/transport layer %s, inverting clean dependency direction.", modName, imp),
+				Problem:                 fmt.Sprintf("Core module %s directly imports outer layer %s, inverting architectural dependency direction.", modName, imp),
 				WhyItMatters:            "When domain or type packages depend on CLI, HTTP, MCP, or transport layers, core logic cannot be reused or tested independently and circular dependencies emerge.",
+				ImpactScope:             fmt.Sprintf("Modules: %s, %s | Workflow: Cross-layer refactoring, testing, and reuse.", modName, imp),
+				WhyWorthHandling:        "Prevents transport/UI changes from forcing breaking domain edits or dependency cycles.",
 				AffectedWorkflow:        fmt.Sprintf("Cross-layer refactoring, testing, and reuse of %s.", modName),
 				EvidenceRefs:            refs,
 				ConsequenceIfUnresolved: "Outer transport/UI changes force breaking changes in core domain types and block modular decomposition.",
 				RecommendedSolution:     fmt.Sprintf("Invert the dependency by defining an interface in %s and implementing it inside %s.", modName, imp),
+				Alternatives: []string{
+					fmt.Sprintf("Define a narrow domain interface inside %s implemented by %s via dependency injection", modName, imp),
+					fmt.Sprintf("Move shared transport-neutral DTOs/helpers out of %s into a standalone utility package", imp),
+				},
 				EstimatedCost:           "Medium (0.5-1.5 days to extract an interface and reverse the import).",
 				ExpectedBenefit:         "Restores clean architectural layering and decouples core models from transport details.",
+				PotentialSideEffects: []string{
+					fmt.Sprintf("Requires updating initialization wiring where %s dependencies are injected into %s", imp, modName),
+				},
+				VerificationMethod:      fmt.Sprintf("Verify compilation, absence of %s -> %s import edges, and pass `go test -race ./...`", modName, imp),
 				UserValue:               2,
 				EngineeringImpact:       5,
 				ImplementationCost:      2,
@@ -312,16 +324,28 @@ func detectModuleCycles(
 						Title:                   fmt.Sprintf("Circular module dependency between %s and %s", canon[0], canon[1]),
 						Perspective:             types.PerspectiveArchitecture,
 						Classification:          types.DiscoveryStronglySupportedOpportunity,
+						Bucket:                  types.BucketValuableImprovement,
 						SourceKind:              "static_analysis",
 						EpistemicTier:           structuralTier,
 						WhatIsMissing:           fmt.Sprintf("Modules %s and %s mutually import each other, creating an architectural dependency cycle.", canon[0], canon[1]),
+						Problem:                 fmt.Sprintf("Mutual import cycle exists between %s and %s.", canon[0], canon[1]),
 						WhyItMatters:            "Mutual module cycles complicate initialization order, break modular builds/bundlers, and prevent isolated reasoning or testing.",
+						ImpactScope:             fmt.Sprintf("Modules: %s, %s | Workflow: Building, bundling, and modifying these modules.", canon[0], canon[1]),
+						WhyWorthHandling:        "Eliminates circular init fragility and restores isolated package testing.",
 						AffectedWorkflow:        fmt.Sprintf("Building, bundling, and modifying %s and %s.", canon[0], canon[1]),
 						EvidenceRefs:            refs,
 						ConsequenceIfUnresolved: "Changes in either module risk runtime initialization bugs and cascading regressions across both packages.",
 						RecommendedSolution:     fmt.Sprintf("Extract shared contracts or helper primitives into a lower-level module imported by both %s and %s.", canon[0], canon[1]),
+						Alternatives: []string{
+							fmt.Sprintf("Extract shared interfaces/types into a neutral base module depended upon by %s and %s", canon[0], canon[1]),
+							fmt.Sprintf("Merge tightly coupled sub-components into one cohesive module owning the boundary"),
+						},
 						EstimatedCost:           "Medium (1-2 days to extract shared interfaces/types).",
 						ExpectedBenefit:         "Eliminates circular initialization fragility and simplifies module boundaries.",
+						PotentialSideEffects: []string{
+							"Breaking the cycle updates import statements across both modules and callers",
+						},
+						VerificationMethod:      fmt.Sprintf("Re-run build/bundler and verify cycle disappears between %s and %s", canon[0], canon[1]),
 						UserValue:               2,
 						EngineeringImpact:       5,
 						ImplementationCost:      3,
@@ -361,16 +385,28 @@ func detectModuleCycles(
 					Title:                   fmt.Sprintf("Circular module dependency cycle: %s -> %s -> %s -> %s", canon[0], canon[1], canon[2], canon[0]),
 					Perspective:             types.PerspectiveArchitecture,
 					Classification:          types.DiscoveryStronglySupportedOpportunity,
+					Bucket:                  types.BucketValuableImprovement,
 					SourceKind:              "static_analysis",
 					EpistemicTier:           structuralTier,
 					WhatIsMissing:           fmt.Sprintf("Modules %s, %s, and %s form a 3-hop circular import cycle (%s -> %s -> %s -> %s).", canon[0], canon[1], canon[2], canon[0], canon[1], canon[2], canon[0]),
+					Problem:                 fmt.Sprintf("3-hop circular import cycle connects %s -> %s -> %s -> %s.", canon[0], canon[1], canon[2], canon[0]),
 					WhyItMatters:            "Circular module dependency chains complicate initialization order, break modular builds/bundlers, and prevent isolated reasoning or testing.",
+					ImpactScope:             fmt.Sprintf("Modules: %s, %s, %s | Workflow: Building, bundling, and modifying.", canon[0], canon[1], canon[2]),
+					WhyWorthHandling:        "Breaks 3-way circular initialization hazards and enables isolated testing.",
 					AffectedWorkflow:        fmt.Sprintf("Building, bundling, and modifying %s, %s, and %s.", canon[0], canon[1], canon[2]),
 					EvidenceRefs:            refs,
 					ConsequenceIfUnresolved: "Changes in any module in the cycle risk runtime initialization bugs and cascading regressions across all three packages.",
 					RecommendedSolution:     fmt.Sprintf("Extract shared contracts or helper primitives into a lower-level module to break the %s -> %s -> %s -> %s cycle.", canon[0], canon[1], canon[2], canon[0]),
+					Alternatives: []string{
+						fmt.Sprintf("Invert the weakest import edge along %s -> %s -> %s via an interface callback", canon[0], canon[1], canon[2]),
+						fmt.Sprintf("Extract shared contracts into a shared lower-level module imported by %s, %s, and %s", canon[0], canon[1], canon[2]),
+					},
 					EstimatedCost:           "Medium (1-2 days to extract shared interfaces/types).",
 					ExpectedBenefit:         "Eliminates circular initialization fragility and simplifies module boundaries.",
+					PotentialSideEffects: []string{
+						"Reversing the cycle edge requires updating imports across the three participating modules",
+					},
+					VerificationMethod:      fmt.Sprintf("Run build/test checks and confirm the %s/%s/%s import cycle is acyclic", canon[0], canon[1], canon[2]),
 					UserValue:               2,
 					EngineeringImpact:       5,
 					ImplementationCost:      3,
@@ -419,16 +455,28 @@ func discDetectWorkflowAndReqOmissions(idx *discWorkspaceIndex) []types.Discover
 			Title:                   fmt.Sprintf("Incomplete requirement specification at %s", ref),
 			Perspective:             types.PerspectiveFunctionalCompleteness,
 			Classification:          types.DiscoveryRequiredOmission,
+			Bucket:                  types.BucketMandatoryCorrection,
 			SourceKind:              "static_analysis",
 			EpistemicTier:           types.EpistemicStronglySupported,
 			WhatIsMissing:           fmt.Sprintf("Requirement statement at %s contains an unresolved placeholder marker (TODO/TBD/FIXME): %q.", ref, sanitizeText(text, 180)),
+			Problem:                 fmt.Sprintf("Spec at %s contains unresolved TODO/TBD/FIXME placeholder criteria.", ref),
 			WhyItMatters:            "Unresolved requirement placeholders lead to ambiguous implementations, missing edge-case behavior, and divergent assumptions between engineers.",
+			ImpactScope:             fmt.Sprintf("Spec: %s | Workflow: Feature specification and acceptance verification.", req.Path),
+			WhyWorthHandling:        "Prevents silent behavioral omissions caused by ambiguous specification placeholders.",
 			AffectedWorkflow:        fmt.Sprintf("Feature specification and acceptance verification defined in %s.", req.Path),
 			EvidenceRefs:            []string{ref},
 			ConsequenceIfUnresolved: "Implementers either omit the behavior or guess conflicting semantics that fail user expectations.",
 			RecommendedSolution:     fmt.Sprintf("Clarify the concrete acceptance criteria and failure behavior at %s before finalizing implementation.", ref),
+			Alternatives: []string{
+				fmt.Sprintf("Resolve the open spec placeholder at %s with explicit schema and error rules", ref),
+				fmt.Sprintf("Explicitly move the placeholder out of %s into a tracked post-release backlog milestone", req.Path),
+			},
 			EstimatedCost:           "Low (<0.5 day to finalize specification and acceptance tests).",
 			ExpectedBenefit:         "Eliminates requirement ambiguity and prevents functional omissions.",
+			PotentialSideEffects: []string{
+				"Finalizing concrete acceptance criteria may require updating existing parser/handler behavior",
+			},
+			VerificationMethod:      fmt.Sprintf("Confirm placeholder marker is removed from %s and mapped to automated acceptance tests", ref),
 			UserValue:               4,
 			EngineeringImpact:       4,
 			ImplementationCost:      1,
@@ -489,16 +537,28 @@ func discDetectWorkflowAndReqOmissions(idx *discWorkspaceIndex) []types.Discover
 				Title:                   fmt.Sprintf("Lifecycle workflow gap in %s: creation/read paths lack delete/cancel/cleanup operation", modName),
 				Perspective:             types.PerspectiveFunctionalCompleteness,
 				Classification:          types.DiscoveryInferredOpportunity,
+				Bucket:                  types.BucketValuableImprovement,
 				SourceKind:              "static_analysis",
 				EpistemicTier:           types.EpistemicInferred,
 				WhatIsMissing:           fmt.Sprintf("Module %s implements creation and read operations without a corresponding delete, cancel, revoke, or cleanup lifecycle path.", modName),
+				Problem:                 fmt.Sprintf("Module %s supports create/read lifecycle paths without a symmetric cancel/delete/cleanup operation.", modName),
 				WhyItMatters:            "Users and operators who can create or start resources need an explicit, safe way to cancel, delete, or recover from mistaken or stale entries.",
+				ImpactScope:             fmt.Sprintf("Module: %s | Workflow: End-to-end resource lifecycle management.", modName),
+				WhyWorthHandling:        "Prevents orphaned/stale entities from accumulating without safe self-service teardown.",
 				AffectedWorkflow:        fmt.Sprintf("End-to-end resource lifecycle management in %s.", modName),
 				EvidenceRefs:            refs,
 				ConsequenceIfUnresolved: "Stale or erroneous records accumulate without self-service cancellation or cleanup, forcing manual intervention.",
 				RecommendedSolution:     fmt.Sprintf("Evaluate adding a corresponding delete/cancel/cleanup operation in %s with idempotent semantics and tests.", modName),
+				Alternatives: []string{
+					fmt.Sprintf("Add an explicit idempotent cancel/delete operation alongside creation APIs in %s", modName),
+					fmt.Sprintf("Add bounded TTL expiration or background garbage collection if explicit deletion is not user-driven"),
+				},
 				EstimatedCost:           "Low-Medium (0.5-1 day to add teardown workflow and tests).",
 				ExpectedBenefit:         "Completes the user lifecycle workflow and reduces operational cleanup burden.",
+				PotentialSideEffects: []string{
+					"Teardown paths require authorization checks and idempotency handling for in-flight state",
+				},
+				VerificationMethod:      fmt.Sprintf("Add create-then-cancel/delete round-trip and idempotent teardown tests in %s", modName),
 				UserValue:               4,
 				EngineeringImpact:       3,
 				ImplementationCost:      2,
@@ -553,16 +613,28 @@ func discScanGoSourceAST(
 						Title:                   fmt.Sprintf("Unfinished requirement (%s) in %s", marker, ref),
 						Perspective:             types.PerspectiveFunctionalCompleteness,
 						Classification:          types.DiscoveryRequiredOmission,
+						Bucket:                  types.BucketMandatoryCorrection,
 						SourceKind:              "static_analysis",
 						EpistemicTier:           types.EpistemicStronglySupported,
 						WhatIsMissing:           fmt.Sprintf("Source comment at %s records unfinished requirement work (%s: %s).", ref, marker, detail),
+						Problem:                 fmt.Sprintf("Code comment at %s documents unfinished %s work: %s.", ref, marker, detail),
 						WhyItMatters:            "Unresolved TODO/FIXME/TBD markers in production code frequently indicate omitted business rules, missing validation, or incomplete user workflows.",
+						ImpactScope:             fmt.Sprintf("File: %s | Workflow: Feature behavior in this path.", fp),
+						WhyWorthHandling:        "Prevents shipping incomplete business rules or silent edge-case omissions.",
 						AffectedWorkflow:        fmt.Sprintf("Feature behavior implemented in %s.", fp),
 						EvidenceRefs:            []string{ref},
 						ConsequenceIfUnresolved: "Shipped behavior remains incomplete relative to stated requirements or edge cases.",
 						RecommendedSolution:     fmt.Sprintf("Implement the missing requirement noted at %s (%s) with unit tests, or explicitly track and scope it as deferred.", ref, detail),
+						Alternatives: []string{
+							fmt.Sprintf("Implement the pending behavior at %s alongside focused unit tests", ref),
+							fmt.Sprintf("Convert %s into an explicit tracked work item or return a clear unsupported error if intentionally deferred", ref),
+						},
 						EstimatedCost:           "Low-Medium (0.5-1 day depending on scope).",
 						ExpectedBenefit:         "Closes tracked requirement omissions before release.",
+						PotentialSideEffects: []string{
+							"Completing the missing rule may change edge-case outputs for callers currently relying on no-op behavior",
+						},
+						VerificationMethod:      fmt.Sprintf("Remove the %s placeholder at %s and run `go test -race` covering the completed case", marker, ref),
 						UserValue:               4,
 						EngineeringImpact:       4,
 						ImplementationCost:      2,
@@ -595,16 +667,28 @@ func discScanGoSourceAST(
 						Title:                   fmt.Sprintf("Unimplemented stub in %s (%s)", fnName, stubRef),
 						Perspective:             types.PerspectiveFunctionalCompleteness,
 						Classification:          types.DiscoveryRequiredOmission,
+						Bucket:                  types.BucketMandatoryCorrection,
 						SourceKind:              "static_analysis",
 						EpistemicTier:           types.EpistemicConfirmed,
 						WhatIsMissing:           fmt.Sprintf("Function %s at %s contains a 'not implemented' stub or panic placeholder.", fnName, stubRef),
+						Problem:                 fmt.Sprintf("Function %s contains an active runtime panic/unimplemented stub at %s.", fnName, stubRef),
 						WhyItMatters:            "Stubbed handlers or methods crash or fail at runtime when users exercise that workflow path.",
+						ImpactScope:             fmt.Sprintf("File: %s (%s) | Workflow: Execution path invoking %s.", fp, fnName, fnName),
+						WhyWorthHandling:        "Eliminates guaranteed runtime crashes or NotImplemented errors on reachable workflows.",
 						AffectedWorkflow:        fmt.Sprintf("Execution path invoking %s in %s.", fnName, fp),
 						EvidenceRefs:            []string{stubRef},
 						ConsequenceIfUnresolved: "Callers hit runtime panics or unimplemented errors in production workflows.",
 						RecommendedSolution:     fmt.Sprintf("Complete the implementation of %s at %s with edge-case tests, or explicitly gate/remove the unfinished entrypoint.", fnName, stubRef),
+						Alternatives: []string{
+							fmt.Sprintf("Implement the production behavior inside %s at %s with unit/integration tests", fnName, stubRef),
+							fmt.Sprintf("Remove or feature-gate %s if the workflow is not ready for public exposure", fnName),
+						},
 						EstimatedCost:           "Medium (0.5-2 days depending on workflow scope).",
 						ExpectedBenefit:         "Eliminates runtime failures on unfinished user paths.",
+						PotentialSideEffects: []string{
+							"Enabling real execution in a previously stubbed path activates downstream state/IO dependencies",
+						},
+						VerificationMethod:      fmt.Sprintf("Add nominal and error-path tests invoking %s and run `go test -race ./...` without panics", fnName),
 						UserValue:               5,
 						EngineeringImpact:       5,
 						ImplementationCost:      2,
@@ -626,16 +710,28 @@ func discScanGoSourceAST(
 						Title:                   fmt.Sprintf("Ignored error return from %s in %s (%s)", callName, fnName, errRef),
 						Perspective:             types.PerspectiveReliability,
 						Classification:          types.DiscoveryConfirmedDefect,
+						Bucket:                  types.BucketMandatoryCorrection,
 						SourceKind:              "static_analysis",
 						EpistemicTier:           types.EpistemicConfirmed,
 						WhatIsMissing:           fmt.Sprintf("Function %s discards the error return of %s via blank identifier `_` at %s without checking or propagating failure.", fnName, callName, errRef),
+						Problem:                 fmt.Sprintf("Ignored error return from %s via `_` inside %s at %s.", callName, fnName, errRef),
 						WhyItMatters:            "Silently discarding errors from persistence, decoding, or I/O calls causes silent data corruption, partial writes, or misleading success responses.",
+						ImpactScope:             fmt.Sprintf("File: %s (%s) | Workflow: Error handling and failure recovery.", fp, fnName),
+						WhyWorthHandling:        "Prevents silent data corruption and misleading success responses on decode/write failures.",
 						AffectedWorkflow:        fmt.Sprintf("Error handling and failure recovery inside %s (%s).", fnName, fp),
 						EvidenceRefs:            []string{errRef},
 						ConsequenceIfUnresolved: "Failed writes, invalid payloads, or I/O errors go unnoticed and corrupt downstream state.",
 						RecommendedSolution:     fmt.Sprintf("Check and handle or propagate the error returned by %s at %s with a targeted failure-path unit test.", callName, errRef),
+						Alternatives: []string{
+							fmt.Sprintf("Return the wrapped error from %s at %s to the caller", fnName, errRef),
+							fmt.Sprintf("Handle the error locally in %s (HTTP error status or rollback/retry) if signature must stay unchanged", fnName),
+						},
 						EstimatedCost:           "Low (<2 hours to propagate error and add regression test).",
 						ExpectedBenefit:         "Prevents silent failures and improves fault visibility.",
+						PotentialSideEffects: []string{
+							fmt.Sprintf("Callers of %s will begin seeing explicit failures when %s receives malformed input or I/O errors", fnName, callName),
+						},
+						VerificationMethod:      fmt.Sprintf("Add a failure-injection/malformed-input test for %s at %s and run `go test -race`", fnName, errRef),
 						UserValue:               4,
 						EngineeringImpact:       5,
 						ImplementationCost:      1,
@@ -656,16 +752,28 @@ func discScanGoSourceAST(
 							Title:                   fmt.Sprintf("HTTP handler %s reads request body without size limit (%s)", fnName, bodyRef),
 							Perspective:             types.PerspectiveReliability,
 							Classification:          types.DiscoveryStronglySupportedOpportunity,
+							Bucket:                  types.BucketValuableImprovement,
 							SourceKind:              "static_analysis",
 							EpistemicTier:           types.EpistemicStronglySupported,
 							WhatIsMissing:           fmt.Sprintf("HTTP handler %s reads/decodes r.Body at %s without bounding payload size via http.MaxBytesReader or io.LimitReader.", fnName, bodyRef),
+							Problem:                 fmt.Sprintf("HTTP handler %s reads unbounded r.Body at %s.", fnName, bodyRef),
 							WhyItMatters:            "Oversized or malformed request bodies can exhaust server memory and degrade availability for all concurrent callers.",
+							ImpactScope:             fmt.Sprintf("HTTP handler %s (%s) | Workflow: Request body ingestion.", fnName, fp),
+							WhyWorthHandling:        "Protects server memory stability against oversized HTTP payloads.",
 							AffectedWorkflow:        fmt.Sprintf("HTTP request ingestion through %s in %s.", fnName, fp),
 							EvidenceRefs:            []string{bodyRef},
 							ConsequenceIfUnresolved: "Large payloads trigger unbounded allocations, OOM kills, or slow request timeouts.",
 							RecommendedSolution:     fmt.Sprintf("Wrap r.Body with http.MaxBytesReader(w, r.Body, maxBytes) before decoding in %s and return HTTP 413 on oversized requests.", fnName),
+							Alternatives: []string{
+								fmt.Sprintf("Wrap r.Body locally with http.MaxBytesReader inside %s", fnName),
+								"Enforce a central HTTP body-size middleware across all JSON/form ingress routes",
+							},
 							EstimatedCost:           "Low (<1 hour to wrap body reader and add an oversized-payload test).",
 							ExpectedBenefit:         "Protects service stability against oversized request payloads.",
+							PotentialSideEffects: []string{
+								"Legitimate payloads larger than the chosen maxBytes threshold will receive HTTP 413 until tuned",
+							},
+							VerificationMethod:      fmt.Sprintf("Add an oversized-body HTTP handler test on %s verifying HTTP 413 response under `go test -race`", fnName),
 							UserValue:               4,
 							EngineeringImpact:       4,
 							ImplementationCost:      1,
@@ -686,16 +794,28 @@ func discScanGoSourceAST(
 								Title:                   fmt.Sprintf("HTTP handler %s returns raw internal error text to clients (%s)", fnName, uxRef),
 								Perspective:             types.PerspectiveUserExperience,
 								Classification:          types.DiscoveryInferredOpportunity,
+								Bucket:                  types.BucketProductOpportunity,
 								SourceKind:              "static_analysis",
 								EpistemicTier:           types.EpistemicStronglySupported,
 								WhatIsMissing:           fmt.Sprintf("Handler %s passes raw err.Error() directly into an HTTP 5xx error response at %s without structured error formatting or sanitization.", fnName, uxRef),
+								Problem:                 fmt.Sprintf("HTTP handler %s exposes raw internal err.Error() directly in 5xx response at %s.", fnName, uxRef),
 								WhyItMatters:            "Raw internal errors confuse API consumers, break structured error parsing, and risk exposing internal paths or implementation details.",
+								ImpactScope:             fmt.Sprintf("HTTP handler %s (%s) | Workflow: Client 5xx error responses.", fnName, fp),
+								WhyWorthHandling:        "Improves client error handling ergonomics and prevents exposing internal error internals.",
 								AffectedWorkflow:        fmt.Sprintf("Client error handling when calling %s.", fnName),
 								EvidenceRefs:            []string{uxRef},
 								ConsequenceIfUnresolved: "Clients receive inconsistent plain-text internal errors instead of stable, actionable error codes and messages.",
 								RecommendedSolution:     fmt.Sprintf("Log full error details server-side and return a structured, actionable client error response at %s.", uxRef),
+								Alternatives: []string{
+									fmt.Sprintf("Return a generic sanitized error message at %s and log detailed err server-side", uxRef),
+									fmt.Sprintf("Adopt a shared structured JSON error helper (code, message, request_id) across handlers in %s", fp),
+								},
 								EstimatedCost:           "Low (<2 hours to standardize handler error responses).",
 								ExpectedBenefit:         "Improves API ergonomics and prevents leaking internal error strings.",
+								PotentialSideEffects: []string{
+									"Callers scraping unstructured plain-text 500 strings need to inspect structured error codes/messages",
+								},
+								VerificationMethod:      fmt.Sprintf("Add HTTP test on %s confirming internal error text is redacted while structured error JSON returns", fnName),
 								UserValue:               4,
 								EngineeringImpact:       3,
 								ImplementationCost:      1,
@@ -717,16 +837,28 @@ func discScanGoSourceAST(
 						Title:                   fmt.Sprintf("Potential empty-slice index panic on %q in %s (%s)", sliceParam, fnName, idxRef),
 						Perspective:             types.PerspectiveReliability,
 						Classification:          types.DiscoveryStronglySupportedOpportunity,
+						Bucket:                  types.BucketValuableImprovement,
 						SourceKind:              "static_analysis",
 						EpistemicTier:           types.EpistemicStronglySupported,
 						WhatIsMissing:           fmt.Sprintf("Function %s indexes slice parameter %q at index 0 (%s) without an explicit len(%s) guard in the function body.", fnName, sliceParam, idxRef, sliceParam),
+						Problem:                 fmt.Sprintf("Unchecked %s[0] indexing in %s at %s risks runtime panic on empty/nil slices.", sliceParam, fnName, idxRef),
 						WhyItMatters:            "Passing an empty or nil slice triggers an unrecovered runtime index-out-of-range panic.",
+						ImpactScope:             fmt.Sprintf("File: %s (%s) | Workflow: Empty/boundary input handling.", fp, fnName),
+						WhyWorthHandling:        "Eliminates an avoidable out-of-range runtime crash on empty or nil slice inputs.",
 						AffectedWorkflow:        fmt.Sprintf("Boundary/empty-input handling in %s (%s).", fnName, fp),
 						EvidenceRefs:            []string{idxRef},
 						ConsequenceIfUnresolved: "Unexpected empty inputs crash the process instead of returning a graceful error or empty result.",
 						RecommendedSolution:     fmt.Sprintf("Add an explicit `if len(%s) == 0` guard before indexing at %s and add an empty-slice unit test.", sliceParam, idxRef),
+						Alternatives: []string{
+							fmt.Sprintf("Return a typed error/zero value when `len(%s) == 0` inside %s", sliceParam, fnName),
+							fmt.Sprintf("Enforce non-empty invariant upstream at validated API boundary before calling %s", fnName),
+						},
 						EstimatedCost:           "Low (<1 hour to guard and test empty input).",
 						ExpectedBenefit:         "Eliminates an avoidable runtime panic edge case.",
+						PotentialSideEffects: []string{
+							"Callers passing empty slices will receive a zero value or explicit error instead of crashing",
+						},
+						VerificationMethod:      fmt.Sprintf("Add empty/nil slice unit test for %s and run `go test -race`", fnName),
 						UserValue:               4,
 						EngineeringImpact:       4,
 						ImplementationCost:      1,
@@ -755,16 +887,28 @@ func discScanGoSourceAST(
 						Title:                   fmt.Sprintf("Simplification opportunity in %s (%s)", fnName, fnRef),
 						Perspective:             types.PerspectiveCodeQuality,
 						Classification:          types.DiscoveryStronglySupportedOpportunity,
+						Bucket:                  types.BucketValuableImprovement,
 						SourceKind:              "static_analysis",
 						EpistemicTier:           structuralTier,
 						WhatIsMissing:           fmt.Sprintf("Function %s at %s %s, increasing branching complexity and call-site fragility.", fnName, fnRef, reason),
+						Problem:                 fmt.Sprintf("High parameter count or nesting depth in %s (%s: %s).", fnName, fnRef, reason),
 						WhyItMatters:            "Long positional parameter lists and deeply nested control flow hide edge cases, complicate code reviews, and make future edits error-prone.",
+						ImpactScope:             fmt.Sprintf("File: %s (%s) | Workflow: Maintenance, code review, and extension.", fp, fnName),
+						WhyWorthHandling:        "Simplifies control flow and argument passing so edge cases stay obvious during review.",
 						AffectedWorkflow:        fmt.Sprintf("Maintenance, code review, and extension of %s in %s.", fnName, fp),
 						EvidenceRefs:            []string{fnRef},
 						ConsequenceIfUnresolved: "Further feature additions compound branching complexity and increase defect risk.",
 						RecommendedSolution:     fmt.Sprintf("Simplify %s by grouping related arguments into a typed options struct and flattening deep branches with early returns or extracted helpers.", fnName),
+						Alternatives: []string{
+							fmt.Sprintf("Flatten nesting inside %s with early returns first without changing function signature", fnName),
+							fmt.Sprintf("Refactor %s parameters into an explicit options struct and extract cohesive helper functions", fnName),
+						},
 						EstimatedCost:           "Low-Medium (0.5 day refactor with existing test suite).",
 						ExpectedBenefit:         "Improves readability, reduces bug surface, and simplifies future changes.",
+						PotentialSideEffects: []string{
+							fmt.Sprintf("Changing %s signature to an options struct updates existing callers", fnName),
+						},
+						VerificationMethod:      fmt.Sprintf("Verify zero behavior regression via existing and edge-case `go test -race` suites around %s", fnName),
 						UserValue:               2,
 						EngineeringImpact:       4,
 						ImplementationCost:      2,
@@ -785,16 +929,28 @@ func discScanGoSourceAST(
 				Title:                   fmt.Sprintf("CLI entrypoint %s lacks help/usage guidance", fp),
 				Perspective:             types.PerspectiveUserExperience,
 				Classification:          types.DiscoveryInferredOpportunity,
+				Bucket:                  types.BucketProductOpportunity,
 				SourceKind:              "static_analysis",
 				EpistemicTier:           types.EpistemicInferred,
 				WhatIsMissing:           fmt.Sprintf("CLI entrypoint %s parses os.Args without defining usage/help output for invalid or missing flags.", fp),
+				Problem:                 fmt.Sprintf("CLI entrypoint %s lacks `--help`/usage output for flags and arguments.", fp),
 				WhyItMatters:            "Users invoking a CLI tool without explicit usage help struggle to discover commands, flags, and recovery steps.",
+				ImpactScope:             fmt.Sprintf("CLI: %s | Workflow: Interactive developer CLI invocation.", fp),
+				WhyWorthHandling:        "Makes CLI flags self-documenting and lowers operator confusion.",
 				AffectedWorkflow:        fmt.Sprintf("Interactive developer usage of CLI entrypoint %s.", fp),
 				EvidenceRefs:            []string{fp},
 				ConsequenceIfUnresolved: "Operators must inspect source code to learn required arguments or diagnose exit failures.",
 				RecommendedSolution:     fmt.Sprintf("Add a clear `--help` / usage summary and actionable argument error messages in %s.", fp),
+				Alternatives: []string{
+					fmt.Sprintf("Set `flag.Usage` on existing CLI parsing in %s with usage examples", fp),
+					fmt.Sprintf("Adopt structured subcommand dispatch with per-command help banners in %s", fp),
+				},
 				EstimatedCost:           "Low (<2 hours).",
 				ExpectedBenefit:         "Makes CLI invocation self-documenting and reduces user error.",
+				PotentialSideEffects: []string{
+					"Help banner text needs updating when new flags or subcommands are added",
+				},
+				VerificationMethod:      fmt.Sprintf("Run CLI binary with `--help` and invalid args covering %s to verify usage text and exit codes", fp),
 				UserValue:               4,
 				EngineeringImpact:       2,
 				ImplementationCost:      1,
@@ -901,16 +1057,28 @@ func discScanScriptSource(
 					Title:                   fmt.Sprintf("Unfinished requirement (%s) in %s", marker, ref),
 					Perspective:             types.PerspectiveFunctionalCompleteness,
 					Classification:          types.DiscoveryRequiredOmission,
+					Bucket:                  types.BucketMandatoryCorrection,
 					SourceKind:              "static_analysis",
 					EpistemicTier:           types.EpistemicStronglySupported,
 					WhatIsMissing:           fmt.Sprintf("Source comment at %s records unfinished requirement work (%s: %s).", ref, marker, detail),
+					Problem:                 fmt.Sprintf("Code comment at %s marks unfinished %s requirement: %s.", ref, marker, detail),
 					WhyItMatters:            "Unresolved TODO/FIXME/TBD markers in production code indicate omitted business rules, missing validation, or incomplete user workflows.",
+					ImpactScope:             fmt.Sprintf("File: %s | Workflow: Feature behavior implemented here.", fp),
+					WhyWorthHandling:        "Prevents shipping incomplete business rules before release.",
 					AffectedWorkflow:        fmt.Sprintf("Feature behavior implemented in %s.", fp),
 					EvidenceRefs:            []string{ref},
 					ConsequenceIfUnresolved: "Shipped behavior remains incomplete relative to stated requirements.",
 					RecommendedSolution:     fmt.Sprintf("Complete the omitted requirement noted at %s (%s) with regression tests, or explicitly defer it.", ref, detail),
+					Alternatives: []string{
+						fmt.Sprintf("Implement the pending requirement noted at %s with unit/integration tests", ref),
+						fmt.Sprintf("Return an explicit unsupported-feature error at %s and track the item if deferred", ref),
+					},
 					EstimatedCost:           "Low-Medium (0.5-1 day).",
 					ExpectedBenefit:         "Closes tracked requirement omissions before release.",
+					PotentialSideEffects: []string{
+						"Completing the requirement may change edge-case outputs for callers relying on partial behavior",
+					},
+					VerificationMethod:      fmt.Sprintf("Remove the %s marker at %s and run targeted language unit/integration tests", marker, ref),
 					UserValue:               4,
 					EngineeringImpact:       4,
 					ImplementationCost:      2,
@@ -937,16 +1105,28 @@ func discScanScriptSource(
 					Title:                   fmt.Sprintf("Unimplemented stub placeholder at %s", ref),
 					Perspective:             types.PerspectiveFunctionalCompleteness,
 					Classification:          types.DiscoveryRequiredOmission,
+					Bucket:                  types.BucketMandatoryCorrection,
 					SourceKind:              "static_analysis",
 					EpistemicTier:           types.EpistemicConfirmed,
 					WhatIsMissing:           fmt.Sprintf("Source file %s throws an unimplemented / NotImplementedError placeholder at %s.", fp, ref),
+					Problem:                 fmt.Sprintf("Active unimplemented / NotImplementedError placeholder exists at %s.", ref),
 					WhyItMatters:            "Stubbed functions fail at runtime when users exercise the advertised feature or endpoint.",
+					ImpactScope:             fmt.Sprintf("File: %s | Workflow: User workflow handled here.", fp),
+					WhyWorthHandling:        "Eliminates runtime crashes on reachable user workflows.",
 					AffectedWorkflow:        fmt.Sprintf("User workflow handled by %s.", fp),
 					EvidenceRefs:            []string{ref},
 					ConsequenceIfUnresolved: "Callers hit runtime NotImplementedError or unimplemented errors in production.",
 					RecommendedSolution:     fmt.Sprintf("Implement the stubbed workflow at %s with edge-case tests, or explicitly gate the unfinished entrypoint.", ref),
+					Alternatives: []string{
+						fmt.Sprintf("Implement the stubbed logic at %s with error-path and nominal tests", ref),
+						fmt.Sprintf("Remove or feature-flag the incomplete entrypoint referencing %s", ref),
+					},
 					EstimatedCost:           "Medium (0.5-2 days).",
 					ExpectedBenefit:         "Eliminates runtime failures on unfinished feature paths.",
+					PotentialSideEffects: []string{
+						"Replacing the stub activates real execution paths and downstream resource/IO dependencies",
+					},
+					VerificationMethod:      fmt.Sprintf("Add unit/integration tests exercising the previously stubbed flow at %s", ref),
 					UserValue:               5,
 					EngineeringImpact:       5,
 					ImplementationCost:      2,
@@ -969,16 +1149,28 @@ func discScanScriptSource(
 					Title:                   fmt.Sprintf("Connection lifecycle asymmetry: connect() lacks close/teardown hook at %s", ref),
 					Perspective:             types.PerspectiveArchitecture,
 					Classification:          types.DiscoveryStronglySupportedOpportunity,
+					Bucket:                  types.BucketValuableImprovement,
 					SourceKind:              "static_analysis",
 					EpistemicTier:           types.EpistemicStronglySupported,
 					WhatIsMissing:           fmt.Sprintf("Source file %s defines a connect() lifecycle entrypoint at %s without any corresponding close(), disconnect(), shutdown(), or context-manager teardown method.", fp, ref),
+					Problem:                 fmt.Sprintf("Resource-acquiring connect() at %s lacks a corresponding close/disconnect/teardown hook.", ref),
 					WhyItMatters:            "Components that open external connections without an explicit teardown lifecycle leak sockets, file handles, or broker sessions during shutdown and retries.",
+					ImpactScope:             fmt.Sprintf("File: %s | Workflow: Connection management and graceful shutdown.", fp),
+					WhyWorthHandling:        "Prevents leaked sockets, handles, or broker sessions across restarts and retries.",
 					AffectedWorkflow:        fmt.Sprintf("Connection management and graceful shutdown in %s.", fp),
 					EvidenceRefs:            []string{ref},
 					ConsequenceIfUnresolved: "Long-running workers accumulate leaked connections and cannot shut down cleanly.",
 					RecommendedSolution:     fmt.Sprintf("Add an explicit close()/disconnect() teardown method (or context-manager __exit__ hook in Python) paired with connect() in %s.", fp),
+					Alternatives: []string{
+						fmt.Sprintf("Add a dedicated idempotent close()/disconnect() method paired with connect() in %s", fp),
+						fmt.Sprintf("Support context-manager/disposable resource scoping around the connection returned at %s", ref),
+					},
 					EstimatedCost:           "Low (<2 hours to add teardown hook and lifecycle test).",
 					ExpectedBenefit:         "Prevents resource leaks and enables deterministic graceful shutdown.",
+					PotentialSideEffects: []string{
+						"Callers managing connection lifetimes must invoke teardown cleanly during error/shutdown paths",
+					},
+					VerificationMethod:      fmt.Sprintf("Add connect-and-close lifecycle tests verifying resource cleanup and idempotent close in %s", fp),
 					UserValue:               3,
 					EngineeringImpact:       4,
 					ImplementationCost:      1,
@@ -1003,16 +1195,28 @@ func discScanScriptSource(
 					Title:                   fmt.Sprintf("Empty catch block swallows errors at %s", ref),
 					Perspective:             types.PerspectiveReliability,
 					Classification:          types.DiscoveryConfirmedDefect,
+					Bucket:                  types.BucketMandatoryCorrection,
 					SourceKind:              "static_analysis",
 					EpistemicTier:           types.EpistemicConfirmed,
 					WhatIsMissing:           fmt.Sprintf("Source file %s contains an empty catch block that silently swallows thrown exceptions.", ref),
+					Problem:                 fmt.Sprintf("Empty catch block silently discards exceptions at %s.", ref),
 					WhyItMatters:            "Swallowed exceptions hide runtime failures, leave UI or backend state inconsistent, and make production debugging nearly impossible.",
+					ImpactScope:             fmt.Sprintf("File: %s | Workflow: Error handling and diagnostics.", fp),
+					WhyWorthHandling:        "Restores exception visibility and prevents silent partial-failure state drift.",
 					AffectedWorkflow:        fmt.Sprintf("Error handling and diagnostics in %s.", fp),
 					EvidenceRefs:            []string{ref},
 					ConsequenceIfUnresolved: "Failures go completely silent, presenting stale or broken behavior to users.",
 					RecommendedSolution:     fmt.Sprintf("Log, surface, or explicitly handle the caught exception at %s with a failure-path test.", ref),
+					Alternatives: []string{
+						fmt.Sprintf("Log the caught exception with structured context and rethrow/propagate cleanly at %s", ref),
+						fmt.Sprintf("Surface a recoverable fallback state or user-visible error banner in %s", fp),
+					},
 					EstimatedCost:           "Low (<1 hour).",
 					ExpectedBenefit:         "Restores error visibility and prevents silent workflow failures.",
+					PotentialSideEffects: []string{
+						"Propagating previously swallowed errors exposes latent rejections to upstream callers/UI handlers",
+					},
+					VerificationMethod:      fmt.Sprintf("Add a rejected-promise/exception test hitting %s and assert explicit error handling", ref),
 					UserValue:               4,
 					EngineeringImpact:       5,
 					ImplementationCost:      1,
@@ -1032,16 +1236,28 @@ func discScanScriptSource(
 					Title:                   fmt.Sprintf("Broad except-pass block swallows errors at %s", ref),
 					Perspective:             types.PerspectiveReliability,
 					Classification:          types.DiscoveryConfirmedDefect,
+					Bucket:                  types.BucketMandatoryCorrection,
 					SourceKind:              "static_analysis",
 					EpistemicTier:           types.EpistemicConfirmed,
 					WhatIsMissing:           fmt.Sprintf("Python file %s uses `except: pass` / `except Exception: pass`, silently ignoring failures.", ref),
+					Problem:                 fmt.Sprintf("Broad `except`/`pass` block silently suppresses exceptions at %s.", ref),
 					WhyItMatters:            "Silently passing on broad exceptions masks data errors, I/O failures, and programming bugs.",
+					ImpactScope:             fmt.Sprintf("File: %s | Workflow: Failure handling and observability.", fp),
+					WhyWorthHandling:        "Stops programming and I/O failures from silently corrupting outputs.",
 					AffectedWorkflow:        fmt.Sprintf("Failure handling and observability in %s.", fp),
 					EvidenceRefs:            []string{ref},
 					ConsequenceIfUnresolved: "Runtime failures silently corrupt outputs or return incomplete results without diagnostics.",
 					RecommendedSolution:     fmt.Sprintf("Catch specific exception types and log or propagate errors at %s.", ref),
+					Alternatives: []string{
+						fmt.Sprintf("Narrow the except clause at %s to expected exception types and log/re-raise failures", ref),
+						fmt.Sprintf("Replace `pass` at %s with explicit failure propagation and caller retry/fallback", ref),
+					},
 					EstimatedCost:           "Low (<1 hour).",
 					ExpectedBenefit:         "Prevents silent failures and improves debuggability.",
+					PotentialSideEffects: []string{
+						"Narrowing exception suppression will raise failures on unexpected runtime bugs during tests",
+					},
+					VerificationMethod:      fmt.Sprintf("Run pytest failure-mode test triggering an exception at %s and verify logging/propagation", ref),
 					UserValue:               4,
 					EngineeringImpact:       5,
 					ImplementationCost:      1,
@@ -1624,19 +1840,63 @@ func detectJSConnectionLifecycleAsymmetry(src string) (int, bool) {
 }
 
 func discFindGoStubLine(fset *token.FileSet, body *ast.BlockStmt) int {
+	isStubMsg := func(expr ast.Expr) bool {
+		lit, ok := expr.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return false
+		}
+		low := strings.ToLower(strings.Trim(lit.Value, "`\""))
+		return strings.Contains(low, "not implemented") || strings.Contains(low, "unimplemented") || low == "todo"
+	}
+	isStubCall := func(call *ast.CallExpr) bool {
+		if call == nil {
+			return false
+		}
+		switch fn := call.Fun.(type) {
+		case *ast.Ident:
+			if fn.Name == "panic" {
+				for _, arg := range call.Args {
+					if isStubMsg(arg) {
+						return true
+					}
+				}
+			}
+		case *ast.SelectorExpr:
+			selName := fn.Sel.Name
+			if selName == "New" || selName == "Errorf" {
+				if pkgID, ok := fn.X.(*ast.Ident); ok && (pkgID.Name == "errors" || pkgID.Name == "fmt") {
+					for _, arg := range call.Args {
+						if isStubMsg(arg) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
 	found := 0
 	ast.Inspect(body, func(n ast.Node) bool {
 		if found > 0 {
 			return false
 		}
-		lit, ok := n.(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return true
-		}
-		low := strings.ToLower(strings.Trim(lit.Value, "`\""))
-		if strings.Contains(low, "not implemented") || strings.Contains(low, "unimplemented") || low == "todo" {
-			found = fset.Position(lit.Pos()).Line
-			return false
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if isStubCall(x) {
+				found = fset.Position(x.Pos()).Line
+				return false
+			}
+		case *ast.ReturnStmt:
+			for _, res := range x.Results {
+				if isStubMsg(res) {
+					found = fset.Position(res.Pos()).Line
+					return false
+				}
+				if c, ok := res.(*ast.CallExpr); ok && isStubCall(c) {
+					found = fset.Position(c.Pos()).Line
+					return false
+				}
+			}
 		}
 		return true
 	})

@@ -2331,3 +2331,549 @@ func TestCloneWave2ACollabAndIntelTypes(t *testing.T) {
 		t.Fatalf("mutating cloned DecisionFreshnessReport mutated original: %#v", freshRep)
 	}
 }
+
+func TestPhase8RecommendationBucketNormalization(t *testing.T) {
+	buckets := AllRecommendationBuckets()
+	if len(buckets) != 4 {
+		t.Fatalf("AllRecommendationBuckets() len = %d, want 4", len(buckets))
+	}
+	for _, b := range buckets {
+		if !b.IsValid() || !IsValidRecommendationBucket(b) {
+			t.Fatalf("RecommendationBucket %q expected valid", b)
+		}
+	}
+	if IsValidRecommendationBucket("optional_improvement") || RecommendationBucket("").IsValid() {
+		t.Fatalf("invalid RecommendationBucket unexpectedly reported valid")
+	}
+	// Legacy DiscoveryActionTier literals remain unchanged.
+	if ActionTierMandatoryCorrection != "mandatory_correction" ||
+		ActionTierOptionalImprovement != "optional_improvement" ||
+		ActionTierSpeculativeIdea != "speculative_idea" {
+		t.Fatalf("legacy DiscoveryActionTier literals drifted")
+	}
+
+	cases := []struct {
+		raw  string
+		want RecommendationBucket
+	}{
+		{"mandatory_correction", BucketMandatoryCorrection},
+		{"  MANDATORY-CORRECTION ", BucketMandatoryCorrection},
+		{"valuable_improvement", BucketValuableImprovement},
+		{"optional_improvement", BucketValuableImprovement},
+		{"product_opportunity", BucketProductOpportunity},
+		{"product opportunity", BucketProductOpportunity},
+		{"speculative_idea", BucketSpeculativeIdea},
+		{"speculative_future_idea", BucketSpeculativeIdea},
+		{"", ""},
+		{"nonsense", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeRecommendationBucket(tc.raw); got != tc.want {
+			t.Fatalf("NormalizeRecommendationBucket(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestCloneAndRoundTripPhase8IntelAndCollabTypes(t *testing.T) {
+	now := time.Unix(1700005000, 0).UTC()
+	t1 := now.Add(time.Minute)
+	t2 := now.Add(2 * time.Minute)
+
+	assertRoundTrip := func(t *testing.T, label string, src any, dst any) {
+		t.Helper()
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", label, err)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("%s: unmarshal: %v", label, err)
+		}
+		got := reflect.ValueOf(dst).Elem().Interface()
+		if !reflect.DeepEqual(src, got) {
+			t.Fatalf("%s JSON round-trip mismatch:\n got:  %#v\n want: %#v", label, got, src)
+		}
+	}
+
+	// 1. BusinessWorkflowStep, BusinessWorkflow, BusinessWorkflowGap, WorkflowScanCoverage & BusinessWorkflowMap.
+	if got := CloneWorkflowScanCoverage(nil); got != nil {
+		t.Fatalf("CloneWorkflowScanCoverage(nil) = %#v, want nil", got)
+	}
+	origBWM := &BusinessWorkflowMap{
+		Workflows: []BusinessWorkflow{
+			{
+				ID:   "wf-1",
+				Name: "OrderCheckout",
+				Steps: []BusinessWorkflowStep{
+					{
+						Symbol:        "ChargeCard",
+						Module:        "internal/payments",
+						Kind:          "external_call",
+						EvidenceRef:   "internal/payments/client.go:42",
+						EpistemicTier: EpistemicStronglySupported,
+						BoundaryKind:  "external_service",
+						Uncertainties: []string{"retry policy configured dynamically"},
+					},
+				},
+				EpistemicTier:     EpistemicStronglySupported,
+				Uncertainties:     []string{"async webhook completion"},
+				BoundaryCrossings: []string{"external_service:stripe"},
+				ChainTruncated:    true,
+			},
+		},
+		Gaps: []BusinessWorkflowGap{
+			{
+				ID:                "gap-p8",
+				Kind:              WorkflowGapMissingIdempotency,
+				Title:             "Payment retry lacks idempotency",
+				Severity:          "high",
+				EpistemicTier:     EpistemicInferred,
+				EvidenceRefs:      []string{"internal/payments/client.go:42"},
+				Uncertainties:     []string{"upstream dedupe unknown"},
+				BoundaryCrossings: []string{"external_service"},
+			},
+		},
+		ScanCoverage: &WorkflowScanCoverage{
+			TotalCandidateFiles:          50,
+			ScannedFileCount:             40,
+			ScannedByLanguage:            map[string]int{"go": 35, "ts": 5},
+			UnsupportedLanguageFileCount: 2,
+			SkippedTestOrGeneratedCount:  3,
+			SkippedByBudgetCount:         1,
+			SkippedBySizeCount:           1,
+			SkippedByDenyCount:           2,
+			DeniedSubtreePruned:          true,
+			SkippedUnreadableCount:       1,
+			StaleFileCount:               0,
+			ParseFailuresTotal:           1,
+			ParseFailuresByLanguage:      map[string]int{"ts": 1},
+			UnresolvedCallSiteCount:      4,
+			InterfaceCallCount:           3,
+			DynamicCallCount:             2,
+			AsyncBoundaryCount:           1,
+			ExternalServiceCallCount:     2,
+			TruncatedChainCount:          1,
+			OutputTruncated:              true,
+			AbstainedByDetector:          map[string]string{"race": "incomplete_coverage"},
+		},
+	}
+	clonedBWM := CloneBusinessWorkflowMap(origBWM)
+	if !reflect.DeepEqual(origBWM, clonedBWM) {
+		t.Fatalf("CloneBusinessWorkflowMap Phase 8 mismatch:\n got:  %#v\n want: %#v", clonedBWM, origBWM)
+	}
+	var decBWM BusinessWorkflowMap
+	assertRoundTrip(t, "BusinessWorkflowMap(Phase8)", *origBWM, &decBWM)
+
+	clonedBWM.Workflows[0].Steps[0].Uncertainties[0] = "mut-step-unc"
+	clonedBWM.Workflows[0].Uncertainties[0] = "mut-wf-unc"
+	clonedBWM.Workflows[0].BoundaryCrossings[0] = "mut-wf-bc"
+	clonedBWM.Gaps[0].Uncertainties[0] = "mut-gap-unc"
+	clonedBWM.Gaps[0].BoundaryCrossings[0] = "mut-gap-bc"
+	clonedBWM.ScanCoverage.ScannedByLanguage["go"] = 999
+	clonedBWM.ScanCoverage.ParseFailuresByLanguage["ts"] = 999
+	clonedBWM.ScanCoverage.AbstainedByDetector["race"] = "mutated"
+	if origBWM.Workflows[0].Steps[0].Uncertainties[0] != "retry policy configured dynamically" ||
+		origBWM.Workflows[0].Uncertainties[0] != "async webhook completion" ||
+		origBWM.Workflows[0].BoundaryCrossings[0] != "external_service:stripe" ||
+		origBWM.Gaps[0].Uncertainties[0] != "upstream dedupe unknown" ||
+		origBWM.Gaps[0].BoundaryCrossings[0] != "external_service" ||
+		origBWM.ScanCoverage.ScannedByLanguage["go"] != 35 ||
+		origBWM.ScanCoverage.ParseFailuresByLanguage["ts"] != 1 ||
+		origBWM.ScanCoverage.AbstainedByDetector["race"] != "incomplete_coverage" {
+		t.Fatalf("mutating cloned BusinessWorkflowMap Phase 8 fields mutated original")
+	}
+
+	// 2. DiscoveryOpportunity, DiscoveryRankingSummary, ImprovementReport, ModelReasoningSummary, EngineeringSummary.
+	origOpp := DiscoveryOpportunity{
+		ID:                   "opp-p8",
+		Title:                "Add batch query endpoint",
+		Perspective:          PerspectiveProductOpportunities,
+		ActionTier:           ActionTierOptionalImprovement,
+		Bucket:               BucketProductOpportunity,
+		EpistemicTier:        EpistemicStronglySupported,
+		WhatIsMissing:        "batch lookup",
+		WhyItMatters:         "reduces N+1 RPCs",
+		Problem:              "clients make sequential per-item calls",
+		ImpactScope:          "internal/api",
+		WhyWorthHandling:     "cuts p99 latency by 60%",
+		Alternatives:         []string{"client-side caching", "GraphQL"},
+		PotentialSideEffects: []string{"larger payload memory"},
+		VerificationMethod:   "go test ./internal/api -run TestBatch",
+	}
+	clonedOpp := CloneDiscoveryOpportunity(origOpp)
+	if !reflect.DeepEqual(origOpp, clonedOpp) {
+		t.Fatalf("CloneDiscoveryOpportunity Phase 8 mismatch")
+	}
+	var decOpp DiscoveryOpportunity
+	assertRoundTrip(t, "DiscoveryOpportunity(Phase8)", origOpp, &decOpp)
+	clonedOpp.Alternatives[0] = "mut-alt"
+	clonedOpp.PotentialSideEffects[0] = "mut-side"
+	if origOpp.Alternatives[0] != "client-side caching" || origOpp.PotentialSideEffects[0] != "larger payload memory" {
+		t.Fatalf("mutating cloned DiscoveryOpportunity Phase 8 slices mutated original")
+	}
+
+	origIR := ImprovementReport{
+		WorkspaceHash: "ws-p8",
+		ReadOnly:      true,
+		AdvisoryOnly:  true,
+		Items: []ImprovementItem{
+			{
+				ID:                   "imp-p8",
+				Category:             "architectural_degradation",
+				Title:                "Split monolith handler",
+				ActionTier:           ActionTierOptionalImprovement,
+				Bucket:               BucketValuableImprovement,
+				SourceKind:           "static_analysis",
+				EpistemicTier:        EpistemicStronglySupported,
+				Summary:              "Oversized handler file",
+				Problem:              "handler.go exceeds 1200 lines",
+				ImpactScope:          "internal/mcp",
+				WhyWorthHandling:     "improves testability",
+				Alternatives:         []string{"extract sub-handlers"},
+				ImplementationCost:   2,
+				EstimatedCost:        "medium",
+				PotentialSideEffects: []string{"file moves"},
+				VerificationMethod:   "go test ./internal/mcp",
+				PriorityScore:        7.5,
+			},
+		},
+		RankingSummary: &DiscoveryRankingSummary{
+			MandatoryCorrections: 1,
+			OptionalImprovements: 3,
+			ValuableImprovements: 2,
+			ProductOpportunities: 1,
+			SpeculativeIdeas:     1,
+			PrunedLowValueCount:  2,
+		},
+		DeepModeExecuted: true,
+		DeepModeStages: []DeepImproveStageStatus{
+			{Stage: "primary_analysis", Status: "executed", ModelAlias: "claude", ModelFamily: "anthropic", ItemsProduced: 3},
+		},
+		ModelDisagreements: []ModelDisagreement{
+			{
+				ID:              "dis-1",
+				Topic:           "caching strategy",
+				TargetID:        "imp-p8",
+				Stance:          "CHALLENGE",
+				PrimaryModel:    "claude",
+				PeerModel:       "gpt",
+				PrimaryPosition: "use in-memory LRU",
+				PeerPosition:    "avoid cache until profiled",
+				EvidenceRefs:    []string{"internal/mcp/server.go:10"},
+				Resolution:      "refined to bounded cache",
+			},
+		},
+		PrimaryAdjudications: []ProposalAdjudication{
+			{
+				ProposalID:             "prop-1",
+				Title:                  "Bounded cache",
+				ProposedBy:             "gpt",
+				Disposition:            "refined",
+				Rationale:              "evidence shows bounded memory",
+				EvidenceVerified:       true,
+				EvidenceRefs:           []string{"internal/mcp/server.go:10"},
+				ResolvedDisagreementID: "dis-1",
+				Bucket:                 BucketValuableImprovement,
+				ActionTier:             ActionTierOptionalImprovement,
+			},
+		},
+		SuppressedRecommendations: []SuppressedRecommendation{
+			{
+				OpportunityID:          "opp-sup",
+				Title:                  "Already accepted",
+				SuppressedByDecisionID: "dec-1",
+				Reason:                 "accepted previously",
+				AcceptanceReason:       "tracked in task-1",
+			},
+		},
+		SuggestedTasks: []SuggestedImprovementTask{
+			{
+				Title:                 "Extract handler helpers",
+				Description:           "Split handler",
+				ActionTier:            ActionTierOptionalImprovement,
+				Bucket:                BucketValuableImprovement,
+				VerificationMethod:    "go test ./internal/mcp",
+				DependsOnSuggestedIDs: []string{"sug-0"},
+			},
+		},
+		KnowledgeQuality: KnowledgeQualityReport{
+			HistoricalTradeoffs: []HistoricalTradeoffSummary{
+				{
+					DecisionID:        "dec-1",
+					Outcome:           "PARTIAL_ACCEPT",
+					Rationale:         "balanced",
+					AcceptanceReasons: map[string]string{"rec-1": "low risk"},
+					RejectionReasons:  map[string]string{"alt-1": "high lock contention"},
+				},
+			},
+			RecurringRootCauses: []RecurringRootCauseSummary{
+				{RootCause: "missing nil guard", Category: "reliability", Occurrences: 3, AffectedPaths: []string{"a.go"}, Module: "internal/core"},
+			},
+			ArchitecturalTrend: &ArchitecturalTrendSummary{
+				Status:                   "degrading",
+				SnapshotsCompared:        4,
+				OversizedFileDelta:       2,
+				HighCouplingModuleDelta:  1,
+				UntestedModuleRatioDelta: 0.05,
+				UnresolvedImportDelta:    0.02,
+				Summary:                  "2 more oversized files",
+			},
+			RepeatedRollbackTaskCount:         1,
+			RollbackHotspotModules:            []string{"internal/core"},
+			BaselineDriftCount:                2,
+			UnimplementedBaselineRequirements: []string{"REQ-42"},
+		},
+		GeneratedAt: now,
+	}
+	clonedIR := CloneImprovementReport(origIR)
+	if !reflect.DeepEqual(origIR, clonedIR) {
+		t.Fatalf("CloneImprovementReport Phase 8 mismatch:\n got:  %#v\n want: %#v", clonedIR, origIR)
+	}
+	var decIR ImprovementReport
+	assertRoundTrip(t, "ImprovementReport(Phase8)", origIR, &decIR)
+
+	clonedIR.Items[0].Alternatives[0] = "mut"
+	clonedIR.Items[0].PotentialSideEffects[0] = "mut"
+	clonedIR.RankingSummary.ValuableImprovements = 99
+	clonedIR.DeepModeStages[0].Status = "failed"
+	clonedIR.ModelDisagreements[0].EvidenceRefs[0] = "mut-ev"
+	clonedIR.PrimaryAdjudications[0].EvidenceRefs[0] = "mut-adj"
+	clonedIR.SuggestedTasks[0].DependsOnSuggestedIDs[0] = "mut-dep"
+	clonedIR.KnowledgeQuality.HistoricalTradeoffs[0].AcceptanceReasons["rec-1"] = "mut"
+	clonedIR.KnowledgeQuality.HistoricalTradeoffs[0].RejectionReasons["alt-1"] = "mut"
+	clonedIR.KnowledgeQuality.RecurringRootCauses[0].AffectedPaths[0] = "mut.go"
+	clonedIR.KnowledgeQuality.ArchitecturalTrend.Status = "improving"
+	clonedIR.KnowledgeQuality.RollbackHotspotModules[0] = "mut-mod"
+	clonedIR.KnowledgeQuality.UnimplementedBaselineRequirements[0] = "MUT-REQ"
+
+	if origIR.Items[0].Alternatives[0] != "extract sub-handlers" ||
+		origIR.Items[0].PotentialSideEffects[0] != "file moves" ||
+		origIR.RankingSummary.ValuableImprovements != 2 ||
+		origIR.DeepModeStages[0].Status != "executed" ||
+		origIR.ModelDisagreements[0].EvidenceRefs[0] != "internal/mcp/server.go:10" ||
+		origIR.PrimaryAdjudications[0].EvidenceRefs[0] != "internal/mcp/server.go:10" ||
+		origIR.SuggestedTasks[0].DependsOnSuggestedIDs[0] != "sug-0" ||
+		origIR.KnowledgeQuality.HistoricalTradeoffs[0].AcceptanceReasons["rec-1"] != "low risk" ||
+		origIR.KnowledgeQuality.HistoricalTradeoffs[0].RejectionReasons["alt-1"] != "high lock contention" ||
+		origIR.KnowledgeQuality.RecurringRootCauses[0].AffectedPaths[0] != "a.go" ||
+		origIR.KnowledgeQuality.ArchitecturalTrend.Status != "degrading" ||
+		origIR.KnowledgeQuality.RollbackHotspotModules[0] != "internal/core" ||
+		origIR.KnowledgeQuality.UnimplementedBaselineRequirements[0] != "REQ-42" {
+		t.Fatalf("mutating cloned ImprovementReport Phase 8 fields mutated original")
+	}
+
+	// 3. ModelReasoningSummary & EngineeringSummary (DeveloperSummary) Phase 8 fields.
+	origMRS := &ModelReasoningSummary{
+		Mode:                "independent_multi_model",
+		StaticFactCount:     10,
+		StaticInferredCount: 4,
+		Disagreements:       origIR.ModelDisagreements,
+		Adjudications:       origIR.PrimaryAdjudications,
+	}
+	clonedMRS := CloneModelReasoningSummary(origMRS)
+	if !reflect.DeepEqual(origMRS, clonedMRS) {
+		t.Fatalf("CloneModelReasoningSummary Phase 8 mismatch")
+	}
+	var decMRS ModelReasoningSummary
+	assertRoundTrip(t, "ModelReasoningSummary(Phase8)", *origMRS, &decMRS)
+	clonedMRS.Disagreements[0].EvidenceRefs[0] = "mut-mrs-dis"
+	clonedMRS.Adjudications[0].EvidenceRefs[0] = "mut-mrs-adj"
+	if origMRS.Disagreements[0].EvidenceRefs[0] != "internal/mcp/server.go:10" ||
+		origMRS.Adjudications[0].EvidenceRefs[0] != "internal/mcp/server.go:10" {
+		t.Fatalf("mutating cloned ModelReasoningSummary Phase 8 slices mutated original")
+	}
+
+	origES := &EngineeringSummary{
+		Understood:             "Analyzed workspace",
+		VerifiedCount:          5,
+		StronglySupportedCount: 3,
+		InferredCount:          2,
+		SpeculativeCount:       1,
+		DisagreementHighlights: []string{"dis-1: caching"},
+		AdjudicationHighlights: []string{"prop-1: refined"},
+	}
+	clonedES := CloneEngineeringSummary(origES)
+	if !reflect.DeepEqual(origES, clonedES) {
+		t.Fatalf("CloneEngineeringSummary Phase 8 mismatch")
+	}
+	var decES EngineeringSummary
+	assertRoundTrip(t, "EngineeringSummary(Phase8)", *origES, &decES)
+	clonedES.DisagreementHighlights[0] = "mut-d"
+	clonedES.AdjudicationHighlights[0] = "mut-a"
+	if origES.DisagreementHighlights[0] != "dis-1: caching" || origES.AdjudicationHighlights[0] != "prop-1: refined" {
+		t.Fatalf("mutating cloned EngineeringSummary Phase 8 slices mutated original")
+	}
+
+	// 4. ProjectKnowledgeGraph.QualityHistory & CrossSessionRef & AcceptedMemoryEntry.
+	origPKG := ProjectKnowledgeGraph{
+		WorkspaceHash: "ws-qh",
+		QualityHistory: []GraphQualitySnapshot{
+			{
+				SyncedAt:                      now,
+				FileCount:                     25,
+				OversizedFileCount:            2,
+				MaxFileLines:                  950,
+				HighCouplingModuleCount:       1,
+				UntestedModuleRatio:           0.2,
+				SemanticEdgeDensity:           1.5,
+				UnresolvedInternalImportRatio: 0.05,
+			},
+		},
+		SyncedAt: now,
+	}
+	clonedPKG := CloneProjectKnowledgeGraph(origPKG)
+	if !reflect.DeepEqual(origPKG, clonedPKG) {
+		t.Fatalf("CloneProjectKnowledgeGraph QualityHistory mismatch")
+	}
+	var decPKG ProjectKnowledgeGraph
+	assertRoundTrip(t, "ProjectKnowledgeGraph(Phase8)", origPKG, &decPKG)
+	clonedPKG.QualityHistory[0].OversizedFileCount = 99
+	if origPKG.QualityHistory[0].OversizedFileCount != 2 {
+		t.Fatalf("mutating cloned QualityHistory mutated original")
+	}
+
+	origRef := CrossSessionRef{
+		Kind:               "finding",
+		SourceAuditID:      "aud-1",
+		CanonicalID:        "f-1",
+		RootCause:          "unchecked error",
+		FindingCategory:    "reliability",
+		LastFailureSummary: "nil deref in handler",
+		RecordedAt:         now,
+	}
+	clonedRef := CloneCrossSessionRef(origRef)
+	if !reflect.DeepEqual(origRef, clonedRef) {
+		t.Fatalf("CloneCrossSessionRef Phase 8 mismatch")
+	}
+	var decRef CrossSessionRef
+	assertRoundTrip(t, "CrossSessionRef(Phase8)", origRef, &decRef)
+
+	origAcc := AcceptedMemoryEntry{
+		DecisionID:       "dec-1",
+		Rationale:        "low risk fix",
+		AcceptanceReason: "approved by lead",
+	}
+	clonedAcc := CloneAcceptedMemoryEntry(origAcc)
+	if !reflect.DeepEqual(origAcc, clonedAcc) {
+		t.Fatalf("CloneAcceptedMemoryEntry Phase 8 mismatch")
+	}
+	var decAcc AcceptedMemoryEntry
+	assertRoundTrip(t, "AcceptedMemoryEntry(Phase8)", origAcc, &decAcc)
+
+	// 5. DecisionRecord.AcceptedRecommendationReasons, ImprovementTask.Milestones & TaskWorkflowCoordination.
+	origDec := DecisionRecord{
+		ID:                            "dec-p8",
+		AuditID:                       "aud-1",
+		Outcome:                       DecisionAccept,
+		Rationale:                     "accepted",
+		AcceptedRecommendationReasons: map[string]string{"rec-1": "clear win"},
+		RecordDigest:                  "dig",
+		CreatedAt:                     now,
+	}
+	clonedDec := CloneDecisionRecord(origDec)
+	if !reflect.DeepEqual(origDec, clonedDec) {
+		t.Fatalf("CloneDecisionRecord Phase 8 mismatch")
+	}
+	clonedDec.AcceptedRecommendationReasons["rec-1"] = "mutated"
+	if origDec.AcceptedRecommendationReasons["rec-1"] != "clear win" {
+		t.Fatalf("mutating cloned DecisionRecord.AcceptedRecommendationReasons mutated original")
+	}
+
+	if got := CloneTaskVerificationMilestones(nil); got != nil {
+		t.Fatalf("CloneTaskVerificationMilestones(nil) = %#v, want nil", got)
+	}
+	if got := CloneTaskWorkflowCoordination(nil); got != nil {
+		t.Fatalf("CloneTaskWorkflowCoordination(nil) = %#v, want nil", got)
+	}
+
+	milestones := &TaskVerificationMilestones{
+		CodeModified:            true,
+		CodeModifiedSnapshotSHA: "snap-1",
+		CodeModifiedRevision:    2,
+		CodeModifiedAt:          &now,
+		TestsStatus:             "passed",
+		TestsPassed:             true,
+		TestsMode:               "materialized_command",
+		TestsSnapshotSHA:        "snap-1",
+		TestsRevision:           2,
+		TestsCommandIDs:         []string{"go-test"},
+		TestsPassedAt:           &t1,
+		IndependentReviewPassed: true,
+		ReReviewAuditID:         "aud-re",
+		ReviewerModel:           "codex-gpt",
+		ReviewSnapshotSHA:       "snap-1",
+		ReviewRevision:          2,
+		ReviewPassedAt:          &t2,
+	}
+	origTask := ImprovementTask{
+		ID:                  "tsk-p8",
+		AuditID:             "aud-1",
+		Revision:            2,
+		Title:               "Task with milestones",
+		VerificationMode:    TaskVerifyServerCommandAndReview,
+		Status:              TaskImplemented,
+		HostLifecycleStatus: "paused",
+		HostLifecycleReason: "waiting on dependency",
+		Milestones:          milestones,
+		CreatedAt:           now,
+		UpdatedAt:           t2,
+	}
+	clonedTask := CloneImprovementTask(origTask)
+	if !reflect.DeepEqual(origTask, clonedTask) {
+		t.Fatalf("CloneImprovementTask Phase 8 mismatch:\n got:  %#v\n want: %#v", clonedTask, origTask)
+	}
+	var decTask ImprovementTask
+	assertRoundTrip(t, "ImprovementTask(Phase8)", origTask, &decTask)
+	if clonedTask.Milestones == origTask.Milestones ||
+		clonedTask.Milestones.CodeModifiedAt == origTask.Milestones.CodeModifiedAt ||
+		clonedTask.Milestones.TestsPassedAt == origTask.Milestones.TestsPassedAt ||
+		clonedTask.Milestones.ReviewPassedAt == origTask.Milestones.ReviewPassedAt {
+		t.Fatalf("expected distinct milestone and timestamp pointers")
+	}
+	clonedTask.Milestones.TestsCommandIDs[0] = "mut-cmd"
+	*clonedTask.Milestones.CodeModifiedAt = now.Add(time.Hour)
+	*clonedTask.Milestones.TestsPassedAt = now.Add(2 * time.Hour)
+	*clonedTask.Milestones.ReviewPassedAt = now.Add(3 * time.Hour)
+	if origTask.Milestones.TestsCommandIDs[0] != "go-test" ||
+		!origTask.Milestones.CodeModifiedAt.Equal(now) ||
+		!origTask.Milestones.TestsPassedAt.Equal(t1) ||
+		!origTask.Milestones.ReviewPassedAt.Equal(t2) {
+		t.Fatalf("mutating cloned ImprovementTask.Milestones mutated original")
+	}
+
+	origCoord := &TaskWorkflowCoordination{
+		ReadyTaskIDs:     []string{"tsk-1"},
+		BlockedTasks:     map[string][]string{"tsk-2": {"tsk-1"}},
+		TopologicalOrder: []string{"tsk-1", "tsk-2"},
+		PerTaskGuidance: map[string]TaskActionGuidance{
+			"tsk-2": {
+				TaskID:           "tsk-2",
+				Status:           TaskOpen,
+				Ready:            false,
+				BlockedBy:        []string{"tsk-1"},
+				Milestones:       milestones,
+				NextStep:         "wait for tsk-1",
+				ReReviewPlanText: "verify tsk-2 changes",
+			},
+		},
+	}
+	clonedCoord := CloneTaskWorkflowCoordination(origCoord)
+	if !reflect.DeepEqual(origCoord, clonedCoord) {
+		t.Fatalf("CloneTaskWorkflowCoordination mismatch:\n got:  %#v\n want: %#v", clonedCoord, origCoord)
+	}
+	var decCoord TaskWorkflowCoordination
+	assertRoundTrip(t, "TaskWorkflowCoordination(Phase8)", *origCoord, &decCoord)
+	clonedCoord.ReadyTaskIDs[0] = "mut-ready"
+	clonedCoord.BlockedTasks["tsk-2"][0] = "mut-blk"
+	clonedCoord.TopologicalOrder[0] = "mut-topo"
+	g2 := clonedCoord.PerTaskGuidance["tsk-2"]
+	g2.BlockedBy[0] = "mut-guidance-blk"
+	g2.Milestones.TestsCommandIDs[0] = "mut-guidance-cmd"
+	clonedCoord.PerTaskGuidance["tsk-2"] = g2
+	if origCoord.ReadyTaskIDs[0] != "tsk-1" ||
+		origCoord.BlockedTasks["tsk-2"][0] != "tsk-1" ||
+		origCoord.TopologicalOrder[0] != "tsk-1" ||
+		origCoord.PerTaskGuidance["tsk-2"].BlockedBy[0] != "tsk-1" ||
+		origCoord.PerTaskGuidance["tsk-2"].Milestones.TestsCommandIDs[0] != "go-test" {
+		t.Fatalf("mutating cloned TaskWorkflowCoordination mutated original")
+	}
+}

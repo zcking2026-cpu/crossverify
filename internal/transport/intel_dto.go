@@ -26,7 +26,7 @@ const (
 // does not support model reasoning options.
 func IsStaticOnlyProjectAction(action string) bool {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery, ProjectActionImprove:
+	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery:
 		return true
 	default:
 		return false
@@ -64,6 +64,7 @@ type ProjectRequest struct {
 	TaskType              types.TaskType       `json:"task_type,omitempty"`
 	Objective             string               `json:"objective,omitempty"`
 	UseModel              bool                 `json:"use_model,omitempty"`
+	DeepMode              bool                 `json:"deep_mode,omitempty"`
 	DisableModel          bool                 `json:"disable_model,omitempty"`
 	AdaptiveReasoning     *bool                `json:"adaptive_reasoning,omitempty"`
 	MaxModelCalls         int                  `json:"max_model_calls,omitempty"`
@@ -195,6 +196,9 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 	if req.UseModel && req.DisableModel {
 		return ProjectRequest{}, errors.New("use_model=true and disable_model=true cannot both be set")
 	}
+	if req.DeepMode && req.DisableModel {
+		return ProjectRequest{}, errors.New("deep_mode=true and disable_model=true cannot both be set")
+	}
 	if req.MaxModelCalls < 0 {
 		return ProjectRequest{}, fmt.Errorf("max_model_calls must be >= 0 (got %d)", req.MaxModelCalls)
 	}
@@ -267,6 +271,10 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 		out.Perspectives = append([]string(nil), req.Perspectives...)
 	} else {
 		out.Perspectives = nil
+	}
+
+	if out.DeepMode && action != ProjectActionImprove {
+		return ProjectRequest{}, errors.New(`deep_mode is only supported for action="improve" (use reasoning_depth="deep" for understand/discover/impact)`)
 	}
 
 	if IsStaticOnlyProjectAction(action) {

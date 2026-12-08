@@ -21,3 +21,15 @@ Each slice preserves its verbatim upstream license file inside its own directory
 - **Pinned Commit SHA:** `3b1f01ec1e1900837158b08651377a41d25e9817`
 - **License:** BSD-3-Clause (`testdata/benchmarks_independent/10_ext_py_starlette/LICENSE.md`)
 - **Files included:** `LICENSE.md`, `pyproject.toml`, `starlette/status.py`, `starlette/exceptions.py`, `starlette/_utils.py`, `starlette/middleware/errors.py`, `starlette/middleware/exceptions.py`, `tests/test_status.py`
+
+## 4. `11_ext_go_asynq` — hibiken/asynq (Go)
+- **Upstream URL:** https://github.com/hibiken/asynq
+- **Pinned Commit SHA:** `b40eda466caf5df82a2a1f89a35fdb4541c92e90`
+- **License:** MIT (`testdata/benchmarks_independent/11_ext_go_asynq/LICENSE`)
+- **Files included:** `LICENSE`, `go.mod`, `asynq.go`, `forwarder.go`, `recoverer.go`, `aggregator.go`, `internal/errors/errors.go`, `internal/errors/errors_test.go`, `internal/rdb/inspect.go`
+
+## 5. `12_ext_py_httpx` — encode/httpx (Python)
+- **Upstream URL:** https://github.com/encode/httpx
+- **Pinned Commit SHA:** `e347fb5e93b91f7cf63a575f595f33db8d90fe20`
+- **License:** BSD-3-Clause (`testdata/benchmarks_independent/12_ext_py_httpx/LICENSE.md`)
+- **Files included:** `LICENSE.md`, `pyproject.toml`, `httpx/__init__.py`, `httpx/_status_codes.py`, `httpx/_exceptions.py`, `httpx/_config.py`, `httpx/_auth.py`, `httpx/_transports/base.py`, `httpx/_transports/default.py`, `tests/test_status_codes.py`

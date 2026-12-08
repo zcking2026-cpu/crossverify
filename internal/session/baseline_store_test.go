@@ -1068,3 +1068,90 @@ func TestBaselineStoreIntentProtocolConcurrentRace(t *testing.T) {
 		t.Fatalf("ActiveLockCount = %d, want 0", got)
 	}
 }
+
+func TestBaselineStoreListReadOnlyArtifactFreeNoLocksOrSidecars(t *testing.T) {
+	// 1. Completely absent baselines directory -> returns nil without creating directory or files.
+	absentSessionsDir := t.TempDir()
+	absentBS := NewBaselineStore(absentSessionsDir)
+	recs, err := absentBS.ListReadOnlyArtifactFree()
+	if err != nil || len(recs) != 0 {
+		t.Fatalf("ListReadOnlyArtifactFree(absent) = (%+v, %v), want (nil, nil)", recs, err)
+	}
+	if _, err := absentBS.LoadReadOnlyArtifactFree("base_absent"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadReadOnlyArtifactFree(absent) = %v, want os.ErrNotExist", err)
+	}
+	if _, err := os.Stat(filepath.Join(absentSessionsDir, "baselines")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("artifact-free baseline reads must not create baselines dir, stat err=%v", err)
+	}
+
+	// 2. Persisted baselines with ALL .lock sidecars explicitly removed -> ListReadOnlyArtifactFree and
+	// LoadReadOnlyArtifactFree return the exact sorted records while creating ZERO .lock or new files.
+	sessionsDir := t.TempDir()
+	bs := NewBaselineStore(sessionsDir)
+	t0 := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	recOld := makeTestBaselineRecord("base_af_001", "/repo/ws1", t0)
+	recNew := makeTestBaselineRecord("base_af_002", "/repo/ws2", t0.Add(time.Minute))
+	if err := bs.SaveNew(recOld); err != nil {
+		t.Fatalf("SaveNew recOld: %v", err)
+	}
+	if err := bs.SaveNew(recNew); err != nil {
+		t.Fatalf("SaveNew recNew: %v", err)
+	}
+	// SaveNew does not retain locks; explicitly remove any .lock sidecars if present to prove none get created.
+	baselinesDir := filepath.Join(sessionsDir, "baselines")
+	entries, err := os.ReadDir(baselinesDir)
+	if err != nil {
+		t.Fatalf("ReadDir baselinesDir: %v", err)
+	}
+	for _, ent := range entries {
+		if strings.HasSuffix(ent.Name(), ".lock") {
+			if err := os.Remove(filepath.Join(baselinesDir, ent.Name())); err != nil {
+				t.Fatalf("Remove lock %s: %v", ent.Name(), err)
+			}
+		}
+	}
+	beforeEntries, err := os.ReadDir(baselinesDir)
+	if err != nil {
+		t.Fatalf("ReadDir before: %v", err)
+	}
+	beforeNames := make([]string, 0, len(beforeEntries))
+	for _, ent := range beforeEntries {
+		if strings.HasSuffix(ent.Name(), ".lock") {
+			t.Fatalf("unexpected .lock file present before test: %s", ent.Name())
+		}
+		beforeNames = append(beforeNames, ent.Name())
+	}
+
+	listed, err := bs.ListReadOnlyArtifactFree()
+	if err != nil {
+		t.Fatalf("ListReadOnlyArtifactFree: %v", err)
+	}
+	if len(listed) != 2 || listed[0].Baseline.ID != "base_af_002" || listed[1].Baseline.ID != "base_af_001" {
+		t.Fatalf("unexpected ListReadOnlyArtifactFree order/results: %+v", listed)
+	}
+	if !reflect.DeepEqual(listed[0], recNew) || !reflect.DeepEqual(listed[1], recOld) {
+		t.Fatalf("listed baseline mismatch:\n got[0]=%+v\n want[0]=%+v\n got[1]=%+v\n want[1]=%+v", listed[0], recNew, listed[1], recOld)
+	}
+	loadedOne, err := bs.LoadReadOnlyArtifactFree("base_af_001")
+	if err != nil || !reflect.DeepEqual(loadedOne, recOld) {
+		t.Fatalf("LoadReadOnlyArtifactFree(base_af_001) = (%+v, %v), want %+v", loadedOne, err, recOld)
+	}
+
+	afterEntries, err := os.ReadDir(baselinesDir)
+	if err != nil {
+		t.Fatalf("ReadDir after: %v", err)
+	}
+	afterNames := make([]string, 0, len(afterEntries))
+	for _, ent := range afterEntries {
+		if strings.HasSuffix(ent.Name(), ".lock") {
+			t.Fatalf("artifact-free baseline read created .lock sidecar: %s", ent.Name())
+		}
+		afterNames = append(afterNames, ent.Name())
+	}
+	if !reflect.DeepEqual(afterNames, beforeNames) {
+		t.Fatalf("baselines directory entries mutated by artifact-free reads: before=%v after=%v", beforeNames, afterNames)
+	}
+	if got := bs.ActiveLockCount(); got != 0 {
+		t.Fatalf("ActiveLockCount = %d, want 0", got)
+	}
+}

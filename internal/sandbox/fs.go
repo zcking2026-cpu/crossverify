@@ -77,6 +77,14 @@ type WorkspaceFileEntry struct {
 	ModTimeUnixNano int64  `json:"mod_time_unix_nano"`
 }
 
+// WalkFilesStats records bounded, count-only exclusion and truncation statistics for a workspace walk.
+// Zero denied paths are ever exposed.
+type WalkFilesStats struct {
+	ObservedDeniedCount int  // observed deny-excluded files/dirs (lower bound when DeniedSubtreePruned is true; zero path leakage)
+	DeniedSubtreePruned bool // true when a denied directory subtree was pruned via filepath.SkipDir
+	TruncatedByBudget   bool
+}
+
 type Sandbox struct {
 	root                    string
 	trustedCmds             map[string]types.VerifyCommand
@@ -661,32 +669,58 @@ func isCrossVerifyAtomicTempFile(name string) bool {
 }
 
 func (s *Sandbox) shouldSkipWalkErrorEntry(relSlash, name string, d fs.DirEntry) bool {
+	skip, _, _ := s.classifyWalkErrorSkip(relSlash, name, d)
+	return skip
+}
+
+func (s *Sandbox) classifyWalkErrorSkip(relSlash, name string, d fs.DirEntry) (skip bool, denied bool, deniedDir bool) {
 	if relSlash == "" || relSlash == "." {
-		return false
+		return false, false, false
 	}
 	if isCrossVerifyAtomicTempFile(name) {
-		return true
+		return true, false, false
 	}
 	segs := strings.Split(relSlash, "/")
 	for i := 0; i < len(segs)-1; i++ {
 		ancRel := strings.Join(segs[:i+1], "/")
-		if s.shouldSkipDir(ancRel, segs[i]) || s.isSensitiveDirSubtree(ancRel, segs[i]) {
-			return true
+		if s.shouldSkipDir(ancRel, segs[i]) {
+			return true, false, false
+		}
+		if s.isSensitiveDirSubtree(ancRel, segs[i]) {
+			return true, true, true
 		}
 	}
 	if d != nil {
 		if d.Type()&os.ModeSymlink != 0 || d.Type()&fs.ModeIrregular != 0 {
-			return true
+			return true, false, false
 		}
 		if d.IsDir() {
-			return s.shouldSkipDir(relSlash, name) || s.isSensitiveDirSubtree(relSlash, name)
+			if s.shouldSkipDir(relSlash, name) {
+				return true, false, false
+			}
+			if s.isSensitiveDirSubtree(relSlash, name) {
+				return true, true, true
+			}
+			return false, false, false
 		}
 		if !d.Type().IsRegular() {
-			return true
+			return true, false, false
 		}
-		return s.isSensitive(relSlash)
+		if s.isSensitive(relSlash) {
+			return true, true, false
+		}
+		return false, false, false
 	}
-	return s.shouldSkipDir(relSlash, name) || s.isSensitiveDirSubtree(relSlash, name) || s.isSensitive(relSlash)
+	if s.shouldSkipDir(relSlash, name) {
+		return true, false, false
+	}
+	if s.isSensitiveDirSubtree(relSlash, name) {
+		return true, true, true
+	}
+	if s.isSensitive(relSlash) {
+		return true, true, false
+	}
+	return false, false, false
 }
 
 // WalkWorkspaceFiles performs a bounded, deny-filtered walk of regular files under s.root.
@@ -696,8 +730,15 @@ func (s *Sandbox) shouldSkipWalkErrorEntry(relSlash, name string, d fs.DirEntry)
 // for an observed entry) are returned rather than silently producing a partial inventory.
 // Returned entries are sorted lexicographically by RelPath.
 func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry, truncated bool, err error) {
+	entries, stats, err := s.WalkWorkspaceFilesWithStats(maxFiles)
+	return entries, stats.TruncatedByBudget, err
+}
+
+// WalkWorkspaceFilesWithStats performs the same bounded, deny-filtered walk as WalkWorkspaceFiles
+// while also returning count-only exclusion and truncation statistics (never leaking denied paths).
+func (s *Sandbox) WalkWorkspaceFilesWithStats(maxFiles int) (entries []WorkspaceFileEntry, stats WalkFilesStats, err error) {
 	if s == nil {
-		return nil, false, errors.New("sandbox is nil")
+		return nil, WalkFilesStats{}, errors.New("sandbox is nil")
 	}
 	if maxFiles <= 0 {
 		maxFiles = defaultWalkMaxFiles
@@ -719,7 +760,13 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 					if d != nil && d.Name() != "" {
 						name = d.Name()
 					}
-					if s.shouldSkipWalkErrorEntry(relSlash, name, d) {
+					if skip, denied, deniedDir := s.classifyWalkErrorSkip(relSlash, name, d); skip {
+						if denied {
+							stats.ObservedDeniedCount++
+							if deniedDir {
+								stats.DeniedSubtreePruned = true
+							}
+						}
 						if d != nil && d.IsDir() {
 							return filepath.SkipDir
 						}
@@ -760,6 +807,8 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 				return filepath.SkipDir
 			}
 			if s.isSensitiveDirSubtree(relSlash, d.Name()) {
+				stats.ObservedDeniedCount++
+				stats.DeniedSubtreePruned = true
 				return filepath.SkipDir
 			}
 			dirInfo, lerr := walkLstatFn(p)
@@ -779,6 +828,7 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 			return nil
 		}
 		if s.isSensitive(relSlash) {
+			stats.ObservedDeniedCount++
 			return nil
 		}
 
@@ -791,7 +841,7 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 		}
 
 		if len(entries) >= maxFiles {
-			truncated = true
+			stats.TruncatedByBudget = true
 			return fs.SkipAll
 		}
 
@@ -806,12 +856,12 @@ func (s *Sandbox) WalkWorkspaceFiles(maxFiles int) (entries []WorkspaceFileEntry
 		walkErr = nil
 	}
 	if walkErr != nil {
-		return nil, false, walkErr
+		return nil, WalkFilesStats{}, walkErr
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].RelPath < entries[j].RelPath
 	})
-	return entries, truncated, nil
+	return entries, stats, nil
 }
 
 // HashWorkspaceTree computes a bounded deterministic SHA-256 digest of non-ignored files

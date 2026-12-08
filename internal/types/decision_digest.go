@@ -216,6 +216,11 @@ func CanonicalizeDecisionRecord(rec DecisionRecord) DecisionRecord {
 	cp.ProposalIDs = canonicalSortedStrings(cp.ProposalIDs)
 	cp.AcceptedRisks = canonicalSortedStrings(cp.AcceptedRisks)
 	cp.AcceptedRecommendations = NormalizeStringSliceTrimmedUnique(cp.AcceptedRecommendations)
+	if len(cp.AcceptedRecommendationReasons) > 0 {
+		cp.AcceptedRecommendationReasons = canonicalStringMapTrimmed(cp.AcceptedRecommendationReasons, "accepted_recommendation_reasons")
+	} else {
+		cp.AcceptedRecommendationReasons = nil
+	}
 	cp.RejectedAlternatives = canonicalSortedStrings(cp.RejectedAlternatives)
 	cp.RejectedAlternativeReasons = canonicalStringMapTrimmed(cp.RejectedAlternativeReasons, "rejected_alternative_reasons")
 	cp.ContractBaseline = canonicalContractBaseline(cp.ContractBaseline)
@@ -235,6 +240,11 @@ func ComputeDecisionRecordDigest(rec DecisionRecord) (string, error) {
 	}
 	if _, err := NormalizeStringMapTrimmed(rec.RejectedAlternativeReasons, "rejected_alternative_reasons"); err != nil {
 		return "", err
+	}
+	if len(rec.AcceptedRecommendationReasons) > 0 {
+		if _, err := NormalizeStringMapTrimmed(rec.AcceptedRecommendationReasons, "accepted_recommendation_reasons"); err != nil {
+			return "", err
+		}
 	}
 	cp := CanonicalizeDecisionRecord(rec)
 	raw, err := json.Marshal(cp)

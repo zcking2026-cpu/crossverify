@@ -167,7 +167,7 @@ func TestMCPPhases3456EndToEndConfigCWorkflow(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "requirements.md"), []byte(reqDoc), 0o600); err != nil {
 		t.Fatalf("write requirements.md: %v", err)
 	}
-	authV1 := "package app\n\nfunc LoginEndpoint(user string) string {\n\t// authenticating credentials and issuing JWT tokens\n\treturn user\n}\n"
+	authV1 := "package app\n\nfunc LoginEndpoint(user string) string {\n\tauthenticating := user != \"\"; jwt := authenticating; tokens := jwt; _ = tokens\n\treturn user\n}\n"
 	if err := os.WriteFile(filepath.Join(ws, "auth.go"), []byte(authV1), 0o600); err != nil {
 		t.Fatalf("write auth.go v1: %v", err)
 	}
@@ -1189,8 +1189,9 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 		},
 	}
 
-	// 1. Compact mode truncates according to Phase 7.2 caps while preserving coverage/abstention metadata.
-	compactResp := compactProjectResponse(fullResp)
+	// 1. Compact mode truncates via the shared orchestrator.CompactProjectResponse path
+	// while preserving coverage/abstention metadata.
+	compactResp := orchestrator.CompactProjectResponse(fullResp)
 	if compactResp == nil || compactResp.Understanding == nil || compactResp.Understanding.BusinessWorkflows == nil {
 		t.Fatalf("expected non-nil compacted BusinessWorkflows")
 	}
@@ -1202,25 +1203,25 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 	if cbw == fbw {
 		t.Fatalf("expected distinct BusinessWorkflowMap pointer in compact response")
 	}
-	if len(cbw.Entities) != 10 {
-		t.Fatalf("compact Entities = %d, want 10", len(cbw.Entities))
+	if len(cbw.Entities) != 5 {
+		t.Fatalf("compact Entities = %d, want 5", len(cbw.Entities))
 	}
-	if len(cbw.StateTransitions) != 15 {
-		t.Fatalf("compact StateTransitions = %d, want 15", len(cbw.StateTransitions))
+	if len(cbw.StateTransitions) != 5 {
+		t.Fatalf("compact StateTransitions = %d, want 5", len(cbw.StateTransitions))
 	}
-	if len(cbw.Workflows) != 8 {
-		t.Fatalf("compact Workflows = %d, want 8", len(cbw.Workflows))
+	if len(cbw.Workflows) != 4 {
+		t.Fatalf("compact Workflows = %d, want 4", len(cbw.Workflows))
 	}
 	for i, wf := range cbw.Workflows {
 		if len(wf.Steps) != 6 {
 			t.Fatalf("compact Workflows[%d].Steps = %d, want 6", i, len(wf.Steps))
 		}
-		if len(wf.StateTransitions) != 6 {
-			t.Fatalf("compact Workflows[%d].StateTransitions = %d, want 6", i, len(wf.StateTransitions))
+		if len(wf.StateTransitions) != 3 {
+			t.Fatalf("compact Workflows[%d].StateTransitions = %d, want 3", i, len(wf.StateTransitions))
 		}
 	}
-	if len(cbw.Gaps) != 10 {
-		t.Fatalf("compact Gaps = %d, want 10", len(cbw.Gaps))
+	if len(cbw.Gaps) != 5 {
+		t.Fatalf("compact Gaps = %d, want 5", len(cbw.Gaps))
 	}
 	if !cbw.CoverageIncomplete || cbw.ScannedFileCount != 77 {
 		t.Fatalf("compact coverage metadata lost: incomplete=%v scanned=%d", cbw.CoverageIncomplete, cbw.ScannedFileCount)
@@ -1268,7 +1269,7 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal fullResp: %v", err)
 	}
-	compactJSON, err := marshalAndRedactResult(compactProjectResponse(fullResp))
+	compactJSON, err := marshalAndRedactResult(orchestrator.CompactProjectResponse(fullResp))
 	if err != nil {
 		t.Fatalf("marshal compactResp: %v", err)
 	}
@@ -1310,7 +1311,7 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 			},
 		},
 	}
-	compactSmall := compactProjectResponse(smallResp)
+	compactSmall := orchestrator.CompactProjectResponse(smallResp)
 	if len(compactSmall.Understanding.BusinessWorkflows.Warnings) != 1 || compactSmall.Understanding.BusinessWorkflows.Warnings[0] != "existing note" {
 		t.Fatalf("untruncated compact BusinessWorkflowMap must not add truncation warning, got: %+v", compactSmall.Understanding.BusinessWorkflows.Warnings)
 	}
@@ -1325,14 +1326,14 @@ func TestMCPCompactBusinessWorkflowsTruncationAndNonMutation(t *testing.T) {
 					ID:               "wf_nested",
 					Name:             "NestedOnlyWF",
 					Steps:            workflows[0].Steps[:2],
-					StateTransitions: workflows[0].StateTransitions, // 8 > 6 local cap
+					StateTransitions: workflows[0].StateTransitions, // 8 > 3 local cap
 				}},
 			},
 		},
 	}
-	compactNested := compactProjectResponse(nestedTruncResp)
-	if len(compactNested.Understanding.BusinessWorkflows.Workflows[0].StateTransitions) != 6 {
-		t.Fatalf("nested local transitions not capped to 6: %d", len(compactNested.Understanding.BusinessWorkflows.Workflows[0].StateTransitions))
+	compactNested := orchestrator.CompactProjectResponse(nestedTruncResp)
+	if len(compactNested.Understanding.BusinessWorkflows.Workflows[0].StateTransitions) != 3 {
+		t.Fatalf("nested local transitions not capped to 3: %d", len(compactNested.Understanding.BusinessWorkflows.Workflows[0].StateTransitions))
 	}
 	if len(compactNested.Understanding.BusinessWorkflows.Warnings) != 1 ||
 		!strings.Contains(compactNested.Understanding.BusinessWorkflows.Warnings[0], `detail="full"`) {

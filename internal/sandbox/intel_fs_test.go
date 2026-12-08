@@ -1337,3 +1337,148 @@ func TestWalkWorkspaceFilesSkipsTransientCrossVerifyAtomicTempFiles(t *testing.T
 		}
 	}
 }
+
+func TestWalkWorkspaceFilesWithStats(t *testing.T) {
+	t.Run("denied_files_only_without_subtree_prune", func(t *testing.T) {
+		ws := t.TempDir()
+		files := map[string]string{
+			".gitignore":             "build_out/\n",
+			".git/HEAD":              "ref: refs/heads/main\n",
+			"build_out/artifact.txt": "ignored\n",
+			".env":                   "SECRET=1\n",
+			"certs/server.pem":       "PEM\n",
+			"src/main.go":            "package main\n",
+			"src/util.go":            "package main\n",
+		}
+		for rel, body := range files {
+			full := filepath.Join(ws, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+
+		sb, err := New(ws, nil, nil)
+		if err != nil {
+			t.Fatalf("New sandbox: %v", err)
+		}
+
+		entries, stats, err := sb.WalkWorkspaceFilesWithStats(0)
+		if err != nil {
+			t.Fatalf("WalkWorkspaceFilesWithStats: %v", err)
+		}
+		legacyEntries, legacyTrunc, err := sb.WalkWorkspaceFiles(0)
+		if err != nil {
+			t.Fatalf("WalkWorkspaceFiles: %v", err)
+		}
+		if !reflect.DeepEqual(entries, legacyEntries) {
+			t.Fatalf("WalkWorkspaceFilesWithStats entries != WalkWorkspaceFiles entries:\n got:  %+v\n want: %+v", entries, legacyEntries)
+		}
+		if stats.TruncatedByBudget != legacyTrunc || stats.TruncatedByBudget {
+			t.Fatalf("TruncatedByBudget = %v (legacy=%v), want false", stats.TruncatedByBudget, legacyTrunc)
+		}
+		if stats.ObservedDeniedCount != 2 {
+			t.Fatalf("ObservedDeniedCount = %d, want 2 (.env and certs/server.pem)", stats.ObservedDeniedCount)
+		}
+		if stats.DeniedSubtreePruned {
+			t.Fatalf("expected DeniedSubtreePruned=false when no denied directory subtree existed")
+		}
+		gotPaths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if strings.Contains(e.RelPath, ".env") || strings.Contains(e.RelPath, ".pem") {
+				t.Fatalf("denied path leaked in entries: %q", e.RelPath)
+			}
+			gotPaths = append(gotPaths, e.RelPath)
+		}
+		wantPaths := []string{".gitignore", "src/main.go", "src/util.go"}
+		if !reflect.DeepEqual(gotPaths, wantPaths) {
+			t.Fatalf("walked paths mismatch: got=%v want=%v", gotPaths, wantPaths)
+		}
+	})
+
+	t.Run("denied_files_and_pruned_subtree_and_budget_truncation", func(t *testing.T) {
+		ws := t.TempDir()
+		files := map[string]string{
+			".env":                    "API_KEY=secret\n",
+			"secrets/key.txt":         "private-key\n",
+			"secrets/nested/deep.txt": "nested-secret\n",
+			"vault/token.txt":         "vault-token\n",
+			"node_modules/pkg/a.js":   "module.exports = 1\n",
+			"a.go":                    "package a\n",
+			"b.go":                    "package b\n",
+			"c.go":                    "package c\n",
+		}
+		for rel, body := range files {
+			full := filepath.Join(ws, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", rel, err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", rel, err)
+			}
+		}
+
+		sb, err := New(ws, nil, []string{"vault/**"})
+		if err != nil {
+			t.Fatalf("New sandbox: %v", err)
+		}
+
+		entries, stats, err := sb.WalkWorkspaceFilesWithStats(0)
+		if err != nil {
+			t.Fatalf("WalkWorkspaceFilesWithStats: %v", err)
+		}
+		legacyEntries, legacyTrunc, err := sb.WalkWorkspaceFiles(0)
+		if err != nil {
+			t.Fatalf("WalkWorkspaceFiles: %v", err)
+		}
+		if !reflect.DeepEqual(entries, legacyEntries) || stats.TruncatedByBudget != legacyTrunc {
+			t.Fatalf("WalkWorkspaceFilesWithStats diverged from WalkWorkspaceFiles")
+		}
+		if stats.ObservedDeniedCount != 3 {
+			t.Fatalf("ObservedDeniedCount = %d, want 3 (.env + secrets/ + vault/)", stats.ObservedDeniedCount)
+		}
+		if !stats.DeniedSubtreePruned {
+			t.Fatalf("expected DeniedSubtreePruned=true when secrets/ and vault/ subtrees were pruned")
+		}
+		if stats.TruncatedByBudget {
+			t.Fatalf("expected TruncatedByBudget=false, got true")
+		}
+		gotPaths := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if strings.Contains(e.RelPath, ".env") || strings.Contains(e.RelPath, "secrets") || strings.Contains(e.RelPath, "vault") {
+				t.Fatalf("denied path leaked in entries: %q", e.RelPath)
+			}
+			gotPaths = append(gotPaths, e.RelPath)
+		}
+		wantPaths := []string{"a.go", "b.go", "c.go"}
+		if !reflect.DeepEqual(gotPaths, wantPaths) {
+			t.Fatalf("walked paths mismatch: got=%v want=%v", gotPaths, wantPaths)
+		}
+
+		// Budget truncation parity with WalkWorkspaceFiles.
+		truncEntries, truncStats, err := sb.WalkWorkspaceFilesWithStats(2)
+		if err != nil {
+			t.Fatalf("WalkWorkspaceFilesWithStats(2): %v", err)
+		}
+		legacyTruncEntries, legacyTrunc2, err := sb.WalkWorkspaceFiles(2)
+		if err != nil {
+			t.Fatalf("WalkWorkspaceFiles(2): %v", err)
+		}
+		if !reflect.DeepEqual(truncEntries, legacyTruncEntries) {
+			t.Fatalf("truncated entries diverged:\n got:  %+v\n want: %+v", truncEntries, legacyTruncEntries)
+		}
+		if !truncStats.TruncatedByBudget || !legacyTrunc2 || len(truncEntries) != 2 {
+			t.Fatalf("expected TruncatedByBudget=true with 2 entries, got stats=%+v legacyTrunc=%v len=%d", truncStats, legacyTrunc2, len(truncEntries))
+		}
+	})
+
+	t.Run("nil_sandbox_fails_closed", func(t *testing.T) {
+		var nilSB *Sandbox
+		entries, stats, err := nilSB.WalkWorkspaceFilesWithStats(10)
+		if err == nil || entries != nil || stats != (WalkFilesStats{}) {
+			t.Fatalf("expected error and zero values for nil sandbox, got entries=%v stats=%+v err=%v", entries, stats, err)
+		}
+	})
+}

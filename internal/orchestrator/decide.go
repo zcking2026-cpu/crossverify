@@ -291,6 +291,11 @@ func (dc *decisionCoordinator) recordDecision(
 		return nil, rerr
 	}
 	req.RejectedAlternativeReasons = normRejectedReasons
+	normAcceptedReasons, aerr := types.NormalizeStringMapTrimmed(req.AcceptedRecommendationReasons, "accepted_recommendation_reasons")
+	if aerr != nil {
+		return nil, aerr
+	}
+	req.AcceptedRecommendationReasons = normAcceptedReasons
 	req.AcceptedRecommendations = types.NormalizeStringSliceTrimmedUnique(req.AcceptedRecommendations)
 
 	idempKey := strings.TrimSpace(req.IdempotencyKey)
@@ -385,6 +390,14 @@ func (dc *decisionCoordinator) recordDecision(
 		}, st.Decisions)
 		if berr != nil {
 			return berr
+		}
+		if len(req.AcceptedRecommendationReasons) > 0 {
+			rec.AcceptedRecommendationReasons = types.CloneStringMap(req.AcceptedRecommendationReasons)
+			digest, digestErr := collab.ComputeDecisionDigest(rec)
+			if digestErr != nil {
+				return digestErr
+			}
+			rec.RecordDigest = digest
 		}
 
 		// Synchronize linked proposal statuses via explicit disposition table (F-006).
@@ -1878,20 +1891,29 @@ func computeDecideRequestFingerprint(req transport.DecideRequest) string {
 			normRejectedReasons = types.CloneStringMap(req.RejectedAlternativeReasons)
 		}
 	}
+	var normAcceptedReasons map[string]string
+	if len(req.AcceptedRecommendationReasons) > 0 {
+		if norm, err := types.NormalizeStringMapTrimmed(req.AcceptedRecommendationReasons, "accepted_recommendation_reasons"); err == nil {
+			normAcceptedReasons = norm
+		} else {
+			normAcceptedReasons = types.CloneStringMap(req.AcceptedRecommendationReasons)
+		}
+	}
 	canonical := transport.DecideRequest{
-		Action:                     strings.ToLower(strings.TrimSpace(req.Action)),
-		AuditID:                    strings.TrimSpace(req.AuditID),
-		DecisionID:                 strings.TrimSpace(req.DecisionID),
-		ThreadID:                   strings.TrimSpace(req.ThreadID),
-		FindingIDs:                 emptyToNil(req.FindingIDs),
-		ProposalIDs:                emptyToNil(req.ProposalIDs),
-		ProposalDispositions:       normDispositions,
-		Outcome:                    types.DecisionOutcome(strings.ToUpper(strings.TrimSpace(string(req.Outcome)))),
-		Rationale:                  strings.TrimSpace(req.Rationale),
-		AcceptedRisks:              emptyToNil(req.AcceptedRisks),
-		AcceptedRecommendations:    types.NormalizeStringSliceTrimmedUnique(req.AcceptedRecommendations),
-		RejectedAlternatives:       emptyToNil(req.RejectedAlternatives),
-		RejectedAlternativeReasons: normRejectedReasons,
+		Action:                        strings.ToLower(strings.TrimSpace(req.Action)),
+		AuditID:                       strings.TrimSpace(req.AuditID),
+		DecisionID:                    strings.TrimSpace(req.DecisionID),
+		ThreadID:                      strings.TrimSpace(req.ThreadID),
+		FindingIDs:                    emptyToNil(req.FindingIDs),
+		ProposalIDs:                   emptyToNil(req.ProposalIDs),
+		ProposalDispositions:          normDispositions,
+		Outcome:                       types.DecisionOutcome(strings.ToUpper(strings.TrimSpace(string(req.Outcome)))),
+		Rationale:                     strings.TrimSpace(req.Rationale),
+		AcceptedRisks:                 emptyToNil(req.AcceptedRisks),
+		AcceptedRecommendations:       types.NormalizeStringSliceTrimmedUnique(req.AcceptedRecommendations),
+		AcceptedRecommendationReasons: normAcceptedReasons,
+		RejectedAlternatives:          emptyToNil(req.RejectedAlternatives),
+		RejectedAlternativeReasons:    normRejectedReasons,
 		Evaluation:                 types.CloneAlternativeEvaluation(req.Evaluation),
 		SupersedesDecisionID:       strings.TrimSpace(req.SupersedesDecisionID),
 		Author:                     strings.TrimSpace(req.Author),

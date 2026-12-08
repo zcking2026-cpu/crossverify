@@ -1564,6 +1564,9 @@ func redactImprovementTaskForCLI(t types.ImprovementTask) types.ImprovementTask 
 	t.ReReviewAuditID = redactCLIString(t.ReReviewAuditID)
 	t.ReReviewEffectiveModel = redactCLIString(t.ReReviewEffectiveModel)
 	t.Status = types.ImprovementTaskStatus(redactCLIString(string(t.Status)))
+	t.HostLifecycleStatus = redactCLIString(t.HostLifecycleStatus)
+	t.HostLifecycleReason = redactCLIString(t.HostLifecycleReason)
+	t.Milestones = redactTaskVerificationMilestonesForCLI(t.Milestones)
 	t.DriftReason = redactCLIString(t.DriftReason)
 	if t.VerificationProofs != nil {
 		proofs := make([]types.TaskVerificationProof, len(t.VerificationProofs))
@@ -1640,8 +1643,71 @@ func redactTasksResponseForCLI(resp *transport.TasksResponse) *transport.TasksRe
 	if resp.RecoveryEntries != nil {
 		cp.RecoveryEntries = redactPromotionRecoveryEntriesForCLI(resp.RecoveryEntries)
 	}
+	cp.PermissionSummary = redactCLIString(cp.PermissionSummary)
+	cp.WorkflowCoordination = redactTaskWorkflowCoordinationForCLI(resp.WorkflowCoordination)
+	if resp.CommandResults != nil {
+		cp.CommandResults = redactExecutedCommandResultsForCLI(resp.CommandResults)
+	}
+	cp.DiagnosisSummary = redactCLIString(cp.DiagnosisSummary)
 	cp.NextAction = redactCLIString(cp.NextAction)
 	cp.Warnings = redactStringSlice(resp.Warnings)
+	return &cp
+}
+
+func redactTaskVerificationMilestonesForCLI(m *types.TaskVerificationMilestones) *types.TaskVerificationMilestones {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.CodeModifiedSnapshotSHA = redactCLIString(cp.CodeModifiedSnapshotSHA)
+	if m.CodeModifiedAt != nil {
+		ts := *m.CodeModifiedAt
+		cp.CodeModifiedAt = &ts
+	}
+	cp.TestsStatus = redactCLIString(cp.TestsStatus)
+	cp.TestsMode = redactCLIString(cp.TestsMode)
+	cp.TestsSnapshotSHA = redactCLIString(cp.TestsSnapshotSHA)
+	cp.TestsCommandIDs = redactStringSlice(m.TestsCommandIDs)
+	if m.TestsPassedAt != nil {
+		ts := *m.TestsPassedAt
+		cp.TestsPassedAt = &ts
+	}
+	cp.ReReviewAuditID = redactCLIString(cp.ReReviewAuditID)
+	cp.ReviewerModel = redactCLIString(cp.ReviewerModel)
+	cp.ReviewSnapshotSHA = redactCLIString(cp.ReviewSnapshotSHA)
+	if m.ReviewPassedAt != nil {
+		ts := *m.ReviewPassedAt
+		cp.ReviewPassedAt = &ts
+	}
+	cp.InvalidatedReason = redactCLIString(cp.InvalidatedReason)
+	return &cp
+}
+
+func redactTaskWorkflowCoordinationForCLI(wc *types.TaskWorkflowCoordination) *types.TaskWorkflowCoordination {
+	if wc == nil {
+		return nil
+	}
+	cp := *wc
+	cp.ReadyTaskIDs = redactStringSlice(wc.ReadyTaskIDs)
+	cp.TopologicalOrder = redactStringSlice(wc.TopologicalOrder)
+	if wc.BlockedTasks != nil {
+		cp.BlockedTasks = make(map[string][]string, len(wc.BlockedTasks))
+		for k, deps := range wc.BlockedTasks {
+			cp.BlockedTasks[redactCLIString(k)] = redactStringSlice(deps)
+		}
+	}
+	if wc.PerTaskGuidance != nil {
+		cp.PerTaskGuidance = make(map[string]types.TaskActionGuidance, len(wc.PerTaskGuidance))
+		for k, g := range wc.PerTaskGuidance {
+			g.TaskID = redactCLIString(g.TaskID)
+			g.Status = types.ImprovementTaskStatus(redactCLIString(string(g.Status)))
+			g.BlockedBy = redactStringSlice(g.BlockedBy)
+			g.Milestones = redactTaskVerificationMilestonesForCLI(g.Milestones)
+			g.NextStep = redactCLIString(g.NextStep)
+			g.ReReviewPlanText = redactCLIString(g.ReReviewPlanText)
+			cp.PerTaskGuidance[redactCLIString(k)] = g
+		}
+	}
 	return &cp
 }
 
@@ -2275,6 +2341,54 @@ func runFindings(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	return 0
 }
 
+func formatTaskMilestoneBadge(t types.ImprovementTask, guidance *types.TaskActionGuidance) string {
+	m := t.Milestones
+	if m == nil && guidance != nil {
+		m = guidance.Milestones
+	}
+	codeBadge := "-"
+	testsBadge := "-"
+	reviewBadge := "-"
+	if t.VerificationMode == types.TaskVerifyIndependentReviewOnly {
+		testsBadge = "n/a"
+	}
+	if m != nil {
+		if m.CodeModified {
+			codeBadge = "ok"
+		}
+		switch m.TestsStatus {
+		case "passed":
+			testsBadge = "pass"
+		case "not_applicable":
+			testsBadge = "n/a"
+		default:
+			if m.TestsPassed {
+				testsBadge = "pass"
+			} else if testsBadge != "n/a" {
+				testsBadge = "-"
+			}
+		}
+		if m.IndependentReviewPassed {
+			reviewBadge = "ok"
+		}
+	}
+	return fmt.Sprintf("[Code:%s|Tests:%s|Review:%s]", codeBadge, testsBadge, reviewBadge)
+}
+
+func formatTaskCommandSummary(results []types.ExecutedCommandResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(results))
+	for _, r := range results {
+		parts = append(parts, fmt.Sprintf("%s:%s(exit=%d)",
+			fallbackDash(singleLineRedacted(r.CommandID)),
+			fallbackDash(singleLineRedacted(r.Status)),
+			r.ExitCode))
+	}
+	return strings.Join(parts, ",")
+}
+
 func printTasksResult(w io.Writer, resp *transport.TasksResponse, asJSON bool) {
 	if w == nil {
 		return
@@ -2288,29 +2402,99 @@ func printTasksResult(w io.Writer, resp *transport.TasksResponse, asJSON bool) {
 		return
 	}
 	writeRedactedf(w, "Audit ID: %s | Collaboration State: %s\n", resp.AuditID, fallbackDash(string(resp.CollaborationState)))
-	if len(resp.Tasks) == 0 {
+	tasks := resp.Tasks
+	if len(tasks) == 0 && resp.Task != nil {
+		tasks = []types.ImprovementTask{*resp.Task}
+	}
+	if len(tasks) == 0 {
 		writeRedacted(w, "\nTasks: (none)\n")
 	} else {
-		writeRedactedf(w, "\nTasks (%d):\n", len(resp.Tasks))
-		writeRedactedf(w, "  %-18s %-5s %-18s %-7s %-26s %-28s %s\n",
-			"ID", "REV", "STATUS", "DRIFT", "MODE", "TITLE", "AFFECTED_FILES")
-		for _, t := range resp.Tasks {
+		writeRedactedf(w, "\nTasks (%d):\n", len(tasks))
+		writeRedactedf(w, "  %-18s %-5s %-18s %-26s %-7s %-26s %-28s %s\n",
+			"ID", "REV", "STATUS", "MILESTONES", "DRIFT", "MODE", "TITLE", "AFFECTED_FILES")
+		for _, t := range tasks {
 			drift := "no"
 			if t.DriftDetected {
 				drift = "YES"
 			}
-			writeRedactedf(w, "  %-18s %-5d %-18s %-7s %-26s %-28s %s\n",
+			var guidancePtr *types.TaskActionGuidance
+			if resp.WorkflowCoordination != nil {
+				if g, ok := resp.WorkflowCoordination.PerTaskGuidance[t.ID]; ok {
+					guidancePtr = &g
+				}
+			}
+			milestonesBadge := formatTaskMilestoneBadge(t, guidancePtr)
+			writeRedactedf(w, "  %-18s %-5d %-18s %-26s %-7s %-26s %-28s %s\n",
 				fallbackDash(singleLineRedacted(t.ID)),
 				t.Revision,
 				fallbackDash(singleLineRedacted(string(t.Status))),
+				milestonesBadge,
 				drift,
 				fallbackDash(singleLineRedacted(string(t.VerificationMode))),
 				fallbackDash(singleLineRedacted(t.Title)),
 				fallbackDash(singleLineRedacted(strings.Join(t.AffectedFiles, ","))))
+			if strings.TrimSpace(t.HostLifecycleStatus) != "" {
+				if reason := singleLineRedacted(t.HostLifecycleReason); reason != "" {
+					writeRedactedf(w, "      host_lifecycle: %s (%s)\n", singleLineRedacted(t.HostLifecycleStatus), reason)
+				} else {
+					writeRedactedf(w, "      host_lifecycle: %s\n", singleLineRedacted(t.HostLifecycleStatus))
+				}
+			}
+			if len(t.DependsOnTaskIDs) > 0 {
+				writeRedactedf(w, "      depends_on: %s\n", singleLineRedacted(strings.Join(t.DependsOnTaskIDs, ",")))
+			}
+			if guidancePtr != nil {
+				readiness := "not_ready"
+				if guidancePtr.Ready {
+					readiness = "READY"
+				} else if len(guidancePtr.BlockedBy) > 0 {
+					readiness = "BLOCKED by " + singleLineRedacted(strings.Join(guidancePtr.BlockedBy, ","))
+				}
+				writeRedactedf(w, "      readiness: %s\n", readiness)
+				if ns := singleLineRedacted(guidancePtr.NextStep); ns != "" {
+					writeRedactedf(w, "      next_step: %s\n", ns)
+				}
+			}
+			if t.Milestones != nil && strings.TrimSpace(t.Milestones.InvalidatedReason) != "" {
+				writeRedactedf(w, "      milestones_invalidated: %s\n", singleLineRedacted(t.Milestones.InvalidatedReason))
+			}
 			if t.DriftDetected && strings.TrimSpace(t.DriftReason) != "" {
 				writeRedactedf(w, "      drift_reason: %s\n", singleLineRedacted(t.DriftReason))
 			}
+			if t.ActiveExecution != nil {
+				ae := t.ActiveExecution
+				execLine := fmt.Sprintf("attempt=%s status=%s", fallbackDash(singleLineRedacted(ae.AttemptID)), fallbackDash(singleLineRedacted(string(ae.Status))))
+				if ae.DiagnosisIterations > 0 || ae.MaxDiagnosisIterations > 0 {
+					execLine += fmt.Sprintf(" diag=%d/%d", ae.DiagnosisIterations, ae.MaxDiagnosisIterations)
+				}
+				if cmdSum := formatTaskCommandSummary(ae.CommandResults); cmdSum != "" {
+					execLine += " cmds=" + cmdSum
+				}
+				writeRedactedf(w, "      execution: %s\n", execLine)
+			}
 		}
+	}
+	if resp.WorkflowCoordination != nil {
+		if len(resp.WorkflowCoordination.TopologicalOrder) > 0 {
+			writeRedactedf(w, "Workflow Order: %s\n", singleLineRedacted(strings.Join(resp.WorkflowCoordination.TopologicalOrder, " -> ")))
+		}
+		if len(resp.WorkflowCoordination.ReadyTaskIDs) > 0 {
+			writeRedactedf(w, "Ready Tasks: %s\n", singleLineRedacted(strings.Join(resp.WorkflowCoordination.ReadyTaskIDs, ", ")))
+		}
+		if len(resp.WorkflowCoordination.BlockedTasks) > 0 {
+			keys := sortedMapKeys(resp.WorkflowCoordination.BlockedTasks)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				parts = append(parts, fmt.Sprintf("%s<-%s", singleLineRedacted(k), singleLineRedacted(strings.Join(resp.WorkflowCoordination.BlockedTasks[k], "+"))))
+			}
+			writeRedactedf(w, "Blocked Tasks: %s\n", strings.Join(parts, "; "))
+		}
+	}
+	if len(resp.CommandResults) > 0 {
+		writeRedactedf(w, "Command Results: %s\n", formatTaskCommandSummary(resp.CommandResults))
+	}
+	if diag := singleLineRedacted(resp.DiagnosisSummary); diag != "" {
+		writeRedactedf(w, "Diagnosis: %s\n", diag)
 	}
 	for _, warn := range resp.Warnings {
 		writeRedactedf(w, "Warning: %s\n", warn)

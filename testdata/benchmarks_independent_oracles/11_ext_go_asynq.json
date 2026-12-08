@@ -1,0 +1,135 @@
+{
+  "project_id": "11_ext_go_asynq",
+  "language": "go",
+  "source_kind": "external_oss_slice",
+  "upstream_repo": "https://github.com/hibiken/asynq",
+  "upstream_commit": "b40eda466caf5df82a2a1f89a35fdb4541c92e90",
+  "license": "MIT",
+  "description": "Pinned MIT-licensed external Go slice from hibiken/asynq (commit b40eda466caf5df82a2a1f89a35fdb4541c92e90): task/forwarder/recoverer/aggregator lifecycle, tested internal/errors control, and internal/rdb/inspect",
+  "control_files": [
+    "internal/errors/errors.go"
+  ],
+  "impact_target_files": [
+    "internal/errors/errors.go"
+  ],
+  "expected_blast_modules": [
+    "internal/rdb"
+  ],
+  "targets": [
+    {
+      "id": "REQ-ASYNQ-1",
+      "kind": "requirement_omission",
+      "target_class": "explicit",
+      "file": "asynq.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["newtask", "breaking", "unfinished requirement", "todo"]
+    },
+    {
+      "id": "REQ-ASYNQ-2",
+      "kind": "requirement_omission",
+      "target_class": "explicit",
+      "file": "internal/rdb/inspect.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["generics", "unfinished requirement", "todo"]
+    },
+    {
+      "id": "FUNC-ASYNQ-1",
+      "kind": "functional_gap",
+      "target_class": "implicit",
+      "file": "aggregator.go",
+      "allowed_perspectives": ["reliability", "functional_completeness"],
+      "keywords": ["untested module", "zero automated tests", "state-mutating"]
+    },
+    {
+      "id": "ARCH-ASYNQ-1",
+      "kind": "architecture_insight",
+      "target_class": "implicit",
+      "file": "aggregator.go",
+      "allowed_perspectives": ["maintainability", "architecture"],
+      "keywords": ["zero test files", "untested module", "safeguard refactoring"]
+    },
+    {
+      "id": "ARCH-ASYNQ-2",
+      "kind": "architecture_insight",
+      "target_class": "implicit",
+      "file": "internal/rdb/inspect.go",
+      "allowed_perspectives": ["maintainability", "architecture"],
+      "keywords": ["zero test files", "hotspot", "safeguard refactoring"]
+    }
+  ],
+  "recommendation_oracle": [
+    {
+      "id": "ORC-ASYNQ-01",
+      "file": "asynq.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["newtask", "breaking", "unfinished requirement", "todo"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Real upstream TODO in NewTaskWithHeaders to fold header handling into NewTask."
+    },
+    {
+      "id": "ORC-ASYNQ-02",
+      "file": "internal/rdb/inspect.go",
+      "allowed_perspectives": ["functional_completeness"],
+      "keywords": ["generics", "unfinished requirement", "todo"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Real upstream TODO in internal/rdb/inspect.go reverse helper; informational deferral."
+    },
+    {
+      "id": "ORC-ASYNQ-03",
+      "file": "aggregator.go",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture", "user_experience"],
+      "keywords": ["untested module", "zero test files", "zero automated tests", "error-feedback tests", "safeguard refactoring"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "Root asynq lifecycle modules (aggregator/forwarder/recoverer) have zero unit tests in this slice."
+    },
+    {
+      "id": "ORC-ASYNQ-04",
+      "file": "internal/rdb/inspect.go",
+      "allowed_perspectives": ["reliability", "maintainability", "architecture", "code_quality", "user_experience"],
+      "keywords": ["untested module", "zero test files", "zero automated tests", "oversized", "safeguard refactoring", "error-feedback tests", "hotspot"],
+      "useful": true,
+      "acceptable": true,
+      "rationale": "internal/rdb/inspect.go is a large (2,100+ line) queue inspection module lacking test files in this slice."
+    },
+    {
+      "id": "ORC-ASYNQ-05",
+      "file": "",
+      "allowed_perspectives": ["compatibility"],
+      "keywords": ["compatibility/contract tests", "golden schema"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional compatibility/contract testing suggestion for Task/RDB APIs; deferred."
+    },
+    {
+      "id": "ORC-ASYNQ-06",
+      "file": "",
+      "allowed_perspectives": ["performance"],
+      "keywords": ["lacks benchmark coverage", "zero benchmark* tests"],
+      "useful": true,
+      "acceptable": false,
+      "rationale": "Optional benchmark suggestion for Redis queue inspection paths; deferred."
+    },
+    {
+      "id": "ORC-ASYNQ-07",
+      "file": "",
+      "allowed_perspectives": ["extensibility", "product_opportunities"],
+      "keywords": ["concrete-only boundary", "interface abstractions", "expose internal capabilities"],
+      "useful": false,
+      "acceptable": false,
+      "rationale": "Internal Redis inspection and worker lifecycle types should not be prematurely abstracted or exposed."
+    }
+  ],
+  "regressions": [
+    {
+      "id": "REG-ASYNQ-1",
+      "file": "internal/errors/errors.go",
+      "old_snippet": "func CanonicalCode(err error) Code {\n\tif err == nil {\n\t\treturn Unspecified\n\t}",
+      "new_snippet": "func CanonicalCode(err error) Code {\n\t// TODO: map wrapped Redis cluster error codes\n\tif err == nil {\n\t\tpanic(\"not implemented\")\n\t}",
+      "expected_blast_modules": ["internal/rdb"],
+      "expected_signal_keywords": ["todo", "not implemented", "stub", "unfinished"]
+    }
+  ]
+}

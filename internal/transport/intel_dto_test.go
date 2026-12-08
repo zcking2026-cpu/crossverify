@@ -179,7 +179,7 @@ func TestProjectRequestUseModelMarshalRoundTrip(t *testing.T) {
 	})
 }
 
-func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
+func TestNormalizeAndValidateProjectRequestImproveAndDeepMode(t *testing.T) {
 	for _, tc := range []struct {
 		action string
 		want   bool
@@ -187,8 +187,8 @@ func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
 		{action: ProjectActionSync, want: true},
 		{action: ProjectActionInvalidate, want: true},
 		{action: ProjectActionQuery, want: true},
-		{action: ProjectActionImprove, want: true},
-		{action: "  IMPROVE ", want: true},
+		{action: ProjectActionImprove, want: false},
+		{action: "  IMPROVE ", want: false},
 		{action: ProjectActionUnderstand, want: false},
 		{action: ProjectActionDiscover, want: false},
 		{action: ProjectActionImpact, want: false},
@@ -200,46 +200,89 @@ func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
 		}
 	}
 
+	const wantDeepModeActionErr = `deep_mode is only supported for action="improve" (use reasoning_depth="deep" for understand/discover/impact)`
+
 	rejectCases := []struct {
 		name    string
 		req     ProjectRequest
 		wantErr string
 	}{
 		{
-			name: "rejects_use_model_true",
+			name: "rejects_improve_disable_model_and_use_model",
 			req: ProjectRequest{
 				Action:        ProjectActionImprove,
 				WorkspacePath: "/repo/demo",
 				UseModel:      true,
+				DisableModel:  true,
 			},
-			wantErr: `action "improve" is strictly static and does not support use_model=true`,
+			wantErr: "use_model=true and disable_model=true cannot both be set",
 		},
 		{
-			name: "rejects_use_model_true_case_insensitive_action",
-			req: ProjectRequest{
-				Action:        "  IMPROVE ",
-				WorkspacePath: "/repo/demo",
-				UseModel:      true,
-			},
-			wantErr: `action "improve" is strictly static and does not support use_model=true`,
-		},
-		{
-			name: "rejects_adaptive_reasoning_true",
-			req: ProjectRequest{
-				Action:            ProjectActionImprove,
-				WorkspacePath:     "/repo/demo",
-				AdaptiveReasoning: boolPtr(true),
-			},
-			wantErr: `action "improve" is strictly static and does not support adaptive_reasoning=true`,
-		},
-		{
-			name: "rejects_max_model_calls_positive",
+			name: "rejects_improve_disable_model_and_deep_mode",
 			req: ProjectRequest{
 				Action:        ProjectActionImprove,
 				WorkspacePath: "/repo/demo",
-				MaxModelCalls: 1,
+				DeepMode:      true,
+				DisableModel:  true,
 			},
-			wantErr: `action "improve" is strictly static and does not support max_model_calls`,
+			wantErr: "deep_mode=true and disable_model=true cannot both be set",
+		},
+		{
+			name: "rejects_deep_mode_on_sync",
+			req: ProjectRequest{
+				Action:        ProjectActionSync,
+				WorkspacePath: "/repo/demo",
+				DeepMode:      true,
+			},
+			wantErr: wantDeepModeActionErr,
+		},
+		{
+			name: "rejects_deep_mode_on_invalidate",
+			req: ProjectRequest{
+				Action:        ProjectActionInvalidate,
+				WorkspacePath: "/repo/demo",
+				DeepMode:      true,
+			},
+			wantErr: wantDeepModeActionErr,
+		},
+		{
+			name: "rejects_deep_mode_on_query",
+			req: ProjectRequest{
+				Action:        ProjectActionQuery,
+				WorkspacePath: "/repo/demo",
+				QueryKind:     "blast_radius",
+				Target:        "x",
+				DeepMode:      true,
+			},
+			wantErr: wantDeepModeActionErr,
+		},
+		{
+			name: "rejects_deep_mode_on_understand",
+			req: ProjectRequest{
+				Action:        ProjectActionUnderstand,
+				WorkspacePath: "/repo/demo",
+				DeepMode:      true,
+			},
+			wantErr: wantDeepModeActionErr,
+		},
+		{
+			name: "rejects_deep_mode_on_discover",
+			req: ProjectRequest{
+				Action:        ProjectActionDiscover,
+				WorkspacePath: "/repo/demo",
+				DeepMode:      true,
+			},
+			wantErr: wantDeepModeActionErr,
+		},
+		{
+			name: "rejects_deep_mode_on_impact",
+			req: ProjectRequest{
+				Action:        ProjectActionImpact,
+				WorkspacePath: "/repo/demo",
+				TargetPaths:   []string{"a.go"},
+				DeepMode:      true,
+			},
+			wantErr: wantDeepModeActionErr,
 		},
 	}
 
@@ -252,6 +295,23 @@ func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
 		})
 	}
 
+	t.Run("accepts_improve_with_deep_mode_and_model_options", func(t *testing.T) {
+		got, err := NormalizeAndValidateProjectRequest(ProjectRequest{
+			Action:            "  IMPROVE ",
+			WorkspacePath:     " /repo/demo ",
+			DeepMode:          true,
+			UseModel:          true,
+			AdaptiveReasoning: boolPtr(true),
+			MaxModelCalls:     4,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error for improve with deep_mode/model options: %v", err)
+		}
+		if got.Action != ProjectActionImprove || !got.DeepMode || !got.UseModel || got.AdaptiveReasoning == nil || !*got.AdaptiveReasoning || got.MaxModelCalls != 4 {
+			t.Fatalf("unexpected normalized improve deep_mode request: %+v", got)
+		}
+	})
+
 	t.Run("accepts_omitted_model_options", func(t *testing.T) {
 		got, err := NormalizeAndValidateProjectRequest(ProjectRequest{
 			Action:        ProjectActionImprove,
@@ -260,7 +320,7 @@ func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error for omitted model options: %v", err)
 		}
-		if got.Action != ProjectActionImprove || got.WorkspacePath != "/repo/demo" || got.UseModel {
+		if got.Action != ProjectActionImprove || got.WorkspacePath != "/repo/demo" || got.UseModel || got.DeepMode {
 			t.Fatalf("unexpected normalized improve request: %+v", got)
 		}
 	})
@@ -298,13 +358,14 @@ func TestNormalizeAndValidateProjectRequestImproveStaticOnly(t *testing.T) {
 }
 
 func TestProjectRequestReasoningPrecedenceTruthTable(t *testing.T) {
-	// Pin every static-only action rejection rule.
-	for _, action := range []string{ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery, ProjectActionImprove} {
+	// Pin every strictly static-only action rejection rule (sync, invalidate, query).
+	for _, action := range []string{ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery} {
 		for _, tc := range []struct {
 			suffix  string
 			payload string
 		}{
 			{"use_model_true", `{"action":"` + action + `","workspace_path":".","query_kind":"blast_radius","target":"x","use_model":true}`},
+			{"deep_mode_true", `{"action":"` + action + `","workspace_path":".","query_kind":"blast_radius","target":"x","deep_mode":true}`},
 			{"adaptive_true", `{"action":"` + action + `","workspace_path":".","query_kind":"blast_radius","target":"x","adaptive_reasoning":true}`},
 			{"max_model_calls_pos", `{"action":"` + action + `","workspace_path":".","query_kind":"blast_radius","target":"x","max_model_calls":1}`},
 		} {

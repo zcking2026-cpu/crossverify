@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,6 +112,19 @@ func RunIndependentIntelligenceBenchmark(
 	}
 
 	aggregateIndependentReport(report)
+
+	wfAcc, wfErr := RunBusinessWorkflowAccuracyBenchmark(independentDir)
+	if wfErr != nil {
+		return nil, fmt.Errorf("run business workflow accuracy benchmark: %w", wfErr)
+	}
+	report.WorkflowAccuracy = wfAcc
+
+	cqRep, cqErr := RunCodingTaskQualityBenchmark()
+	if cqErr != nil {
+		return nil, fmt.Errorf("run coding task quality benchmark: %w", cqErr)
+	}
+	report.CodingTaskQuality = cqRep
+
 	populateIndependentReportDisclosures(report)
 	return report, nil
 }
@@ -230,12 +244,16 @@ func populateIndependentReportDisclosures(report *IndependentIntelligenceReport)
 		report.HumanEvaluation = defaultHumanEvaluationReport()
 	}
 	report.GateCoverage = "Advisory diagnostic benchmark reported alongside, and evaluated separately from, the Phase 5 Release Gate (which gates the deterministic 12D and 7-archetype suite)."
+	humanLim := "Human evaluation has not been conducted (status=not_conducted); automated static fixtures and external OSS slices do NOT establish human-evaluated general engineering intelligence."
+	if he := report.HumanEvaluation; he != nil && he.Executed {
+		humanLim = fmt.Sprintf("Human evaluation status=%s (%d unique evaluator(s), %d blind submission(s)); automated static fixtures remain separate from human rubric scores.", he.Status, he.UniqueEvaluators, he.SubmissionsCount)
+	}
 	report.Limitations = []string{
 		"Offline deterministic static-only evaluation ($0 cost, zero live LLM provider calls); model-assisted reasoning requires explicit --live --enable-live-runner execution with configured credentials and --budget-usd.",
-		fmt.Sprintf("Scope covers %d curated synthetic fixture(s), %d pinned MIT/BSD external open-source project slice(s) (go-chi/chi, honojs/hono, Kludex/starlette), plus %d selected internal Go package slice(s) of CrossVerify.", syntheticCount, externalOSSCount, liveCount),
+		fmt.Sprintf("Scope covers %d curated synthetic fixture(s), %d pinned MIT/BSD external open-source project slice(s) (go-chi/chi, honojs/hono, Kludex/starlette, hibiken/asynq, encode/httpx), plus %d selected internal Go package slice(s) of CrossVerify.", syntheticCount, externalOSSCount, liveCount),
 		"Evidence accuracy verifies that cited workspace paths and line numbers exist on disk (not full semantic runtime equivalence).",
 		"Known static signal bounds: boolean-only connect() methods without concrete resource handles are not flagged as connection leaks, TS/JS and Python extraction uses pure-Go structural parsers (capped below Go AST epistemic CONFIRMED), and Go cross-module resolution supports go.work and single-level local go.mod replace directives.",
-		"Human evaluation has not been conducted (status=not_conducted); automated static fixtures and external OSS slices do NOT establish human-evaluated general engineering intelligence.",
+		humanLim,
 	}
 }
 
@@ -455,6 +473,9 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		ProjectID:                   manifest.ProjectID,
 		Language:                    manifest.Language,
 		SourceKind:                  manifest.SourceKind,
+		UpstreamRepo:                manifest.UpstreamRepo,
+		UpstreamCommit:              manifest.UpstreamCommit,
+		License:                     manifest.License,
 		IsExternalOSSSlice:          manifest.SourceKind == "external_oss_slice",
 		IndexedFiles:                len(graph.Files),
 		IndexedNodes:                len(graph.Nodes),
@@ -483,10 +504,11 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 	res.FlaggedControlFiles = scoreFlaggedControlFiles(discRes.Opportunities, controlSet)
 	res.ControlFilesFlagged = len(res.FlaggedControlFiles)
 
-	// 3. Evaluate Requirement Omission, Functional Completeness, and Architecture Insight targets
+	// 3. Evaluate Requirement Omission, Functional Completeness, Implicit Gaps, and Architecture Insight targets
 	// strictly against non-speculative discovery opportunities (symmetrical with precision scoring;
 	// speculative EvolutionRisks are excluded from both recall and precision).
 	for _, tgt := range manifest.Targets {
+		isImplicit := strings.EqualFold(strings.TrimSpace(tgt.TargetClass), "implicit")
 		switch tgt.Kind {
 		case "requirement_omission":
 			res.RequirementOmissionsTotal++
@@ -494,6 +516,9 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 			res.FunctionalGapsTotal++
 		case "architecture_insight":
 			res.ArchitectureInsightsTotal++
+		}
+		if isImplicit {
+			res.ImplicitGapsTotal++
 		}
 		matched := matchesIndependentTarget(tgt, discRes.Opportunities, understanding)
 		if matched {
@@ -505,12 +530,16 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 			case "architecture_insight":
 				res.ArchitectureInsightsMatched++
 			}
+			if isImplicit {
+				res.ImplicitGapsMatched++
+			}
 		} else {
 			res.MissedTargetIDs = append(res.MissedTargetIDs, tgt.ID)
 		}
 	}
 
-	// Score blast-radius module coverage separately from architecture discovery insights.
+	// Score blast-radius module coverage (recall & precision) separately from architecture discovery insights.
+	res.BlastRadiusEmitted = countDownstreamBlastModulesEmitted(impactReport.RelatedModules.AffectedItems, manifest)
 	for _, wantMod := range manifest.ExpectedBlastModules {
 		res.BlastRadiusTotal++
 		if matchesBlastModule(impactReport.RelatedModules.AffectedItems, wantMod) {
@@ -523,6 +552,7 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 	// 4. Evaluate Useful Recommendation Precision, Architecture Insight Precision, and
 	// Recommendation Acceptance Rate against the independently authored project oracle rubric.
 	res.EmittedRecommendations = len(discRes.Opportunities)
+	res.EmittedFindings = make([]EvaluatedFindingItem, 0, len(discRes.Opportunities))
 	for _, opp := range discRes.Opportunities {
 		useful, accepted := scoreRecommendationAgainstOracle(opp, sb, wsDir, controlSet, manifest.RecommendationOracle)
 		if useful {
@@ -531,7 +561,12 @@ func evaluateIndependentProject(ctx context.Context, projDir, oracleDir string) 
 		if accepted {
 			res.AcceptedRecommendations++
 		}
+		res.EmittedFindings = append(res.EmittedFindings, buildEvaluatedFindingItem(opp, useful, accepted))
 	}
+	res.FindingLevelFPCount = res.EmittedRecommendations - res.UsefulRecommendations
+	res.FindingLevelFNCount = (res.RequirementOmissionsTotal - res.RequirementOmissionsMatched) +
+		(res.FunctionalGapsTotal - res.FunctionalGapsMatched) +
+		(res.ArchitectureInsightsTotal - res.ArchitectureInsightsMatched)
 	res.ArchitectureInsightsEmitted, res.ArchitectureInsightsValid = scoreArchitectureInsightPrecision(
 		discRes.Opportunities, sb, wsDir, controlSet, manifest.Targets, manifest.RecommendationOracle,
 	)
@@ -933,8 +968,10 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 			res.MissedTargetIDs = append(res.MissedTargetIDs, "LIVE-BLAST:"+wantMod)
 		}
 	}
+	res.BlastRadiusEmitted = countDownstreamBlastModulesEmitted(impactReport.RelatedModules.AffectedItems, manifest)
 
 	for _, tgt := range manifest.Targets {
+		isImplicit := strings.EqualFold(strings.TrimSpace(tgt.TargetClass), "implicit")
 		switch tgt.Kind {
 		case "requirement_omission":
 			res.RequirementOmissionsTotal++
@@ -942,6 +979,9 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 			res.FunctionalGapsTotal++
 		case "architecture_insight":
 			res.ArchitectureInsightsTotal++
+		}
+		if isImplicit {
+			res.ImplicitGapsTotal++
 		}
 		if matchesIndependentTarget(tgt, discRes.Opportunities, understanding) {
 			switch tgt.Kind {
@@ -951,6 +991,9 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 				res.FunctionalGapsMatched++
 			case "architecture_insight":
 				res.ArchitectureInsightsMatched++
+			}
+			if isImplicit {
+				res.ImplicitGapsMatched++
 			}
 		} else {
 			res.MissedTargetIDs = append(res.MissedTargetIDs, tgt.ID)
@@ -969,6 +1012,7 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 	res.ControlFilesFlagged = len(res.FlaggedControlFiles)
 
 	res.EmittedRecommendations = len(discRes.Opportunities)
+	res.EmittedFindings = make([]EvaluatedFindingItem, 0, len(discRes.Opportunities))
 	for _, opp := range discRes.Opportunities {
 		useful, accepted := scoreRecommendationAgainstOracle(opp, sb, tmpDir, controlSet, manifest.RecommendationOracle)
 		if useful {
@@ -977,7 +1021,12 @@ func evaluateMaterializedLiveGoSlice(ctx context.Context, tmpDir, oracleDir stri
 		if accepted {
 			res.AcceptedRecommendations++
 		}
+		res.EmittedFindings = append(res.EmittedFindings, buildEvaluatedFindingItem(opp, useful, accepted))
 	}
+	res.FindingLevelFPCount = res.EmittedRecommendations - res.UsefulRecommendations
+	res.FindingLevelFNCount = (res.RequirementOmissionsTotal - res.RequirementOmissionsMatched) +
+		(res.FunctionalGapsTotal - res.FunctionalGapsMatched) +
+		(res.ArchitectureInsightsTotal - res.ArchitectureInsightsMatched)
 	res.ArchitectureInsightsEmitted, res.ArchitectureInsightsValid = scoreArchitectureInsightPrecision(
 		discRes.Opportunities, sb, tmpDir, controlSet, manifest.Targets, manifest.RecommendationOracle,
 	)
@@ -1643,15 +1692,69 @@ func scoreExpectedServiceEdges(g *types.ProjectKnowledgeGraph, expected []Expect
 	return total, matched
 }
 
+func buildEvaluatedFindingItem(opp types.DiscoveryOpportunity, useful, accepted bool) EvaluatedFindingItem {
+	return EvaluatedFindingItem{
+		ID:             opp.ID,
+		Title:          opp.Title,
+		Perspective:    string(opp.Perspective),
+		Classification: string(opp.Classification),
+		EpistemicTier:  string(opp.EpistemicTier),
+		Summary:        opp.WhatIsMissing,
+		Recommendation: opp.RecommendedSolution,
+		EvidenceRefs:   slices.Clone(opp.EvidenceRefs),
+		Useful:         useful,
+		Acceptable:     accepted,
+	}
+}
+
+func countDownstreamBlastModulesEmitted(affectedItems []string, manifest IndependentProjectManifest) int {
+	if len(manifest.ImpactTargetFiles) == 0 && len(manifest.ExpectedBlastModules) == 0 {
+		return 0
+	}
+	expectedSet := make(map[string]bool, len(manifest.ExpectedBlastModules))
+	for _, m := range manifest.ExpectedBlastModules {
+		if nm := normBenchPath(m); nm != "" {
+			expectedSet[strings.ToLower(nm)] = true
+		}
+	}
+	targetModSet := make(map[string]bool, len(manifest.ImpactTargetFiles))
+	for _, tf := range manifest.ImpactTargetFiles {
+		nt := normBenchPath(tf)
+		if nt == "" {
+			continue
+		}
+		dir := normBenchPath(path.Dir(nt))
+		targetModSet[strings.ToLower(dir)] = true
+	}
+	seen := make(map[string]bool, len(affectedItems))
+	emitted := 0
+	for _, item := range affectedItems {
+		norm := strings.ToLower(normBenchPath(item))
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		// Root package "." normalizes to "". Self-target modules are excluded unless explicitly expected.
+		if !expectedSet[norm] && (norm == "" || targetModSet[norm]) {
+			continue
+		}
+		emitted++
+	}
+	return emitted
+}
+
 func summarizeIndependentProjects(projects []IndependentProjectResult) IndependentMetricSummary {
 	var (
 		projectIDs               []string
 		reqTotal, reqHit         int
 		funcTotal, funcHit       int
+		impTotal, impHit         int
 		archTotal, archHit       int
 		archEmitted, archValid   int
 		blastTotal, blastHit     int
+		blastEmitted             int
 		recTotal, recUse, recAcc int
+		fpCount, fnCount         int
 		ctrlTotal, ctrlFlag      int
 		evTotal, evVerified      int
 		regTotal, regDetected    int
@@ -1667,15 +1770,20 @@ func summarizeIndependentProjects(projects []IndependentProjectResult) Independe
 		reqHit += p.RequirementOmissionsMatched
 		funcTotal += p.FunctionalGapsTotal
 		funcHit += p.FunctionalGapsMatched
+		impTotal += p.ImplicitGapsTotal
+		impHit += p.ImplicitGapsMatched
 		archTotal += p.ArchitectureInsightsTotal
 		archHit += p.ArchitectureInsightsMatched
 		archEmitted += p.ArchitectureInsightsEmitted
 		archValid += p.ArchitectureInsightsValid
 		blastTotal += p.BlastRadiusTotal
 		blastHit += p.BlastRadiusMatched
+		blastEmitted += p.BlastRadiusEmitted
 		recTotal += p.EmittedRecommendations
 		recUse += p.UsefulRecommendations
 		recAcc += p.AcceptedRecommendations
+		fpCount += p.FindingLevelFPCount
+		fnCount += p.FindingLevelFNCount
 		ctrlTotal += p.ControlFilesTotal
 		ctrlFlag += p.ControlFilesFlagged
 		evTotal += p.EvidenceRefsTotal
@@ -1687,34 +1795,50 @@ func summarizeIndependentProjects(projects []IndependentProjectResult) Independe
 	}
 	reqRecall, reqApplicable := safeApplicableRatio(reqHit, reqTotal)
 	funcRecall, funcApplicable := safeApplicableRatio(funcHit, funcTotal)
+	impRecall, impApplicable := safeApplicableRatio(impHit, impTotal)
 	archRecall, _ := safeApplicableRatio(archHit, archTotal)
 	archPrec, archPrecApplicable := safeApplicableRatio(archValid, archEmitted)
 	blastRecall, _ := safeApplicableRatio(blastHit, blastTotal)
+	blastPrec, blastPrecApplicable := safeApplicableRatio(blastHit, blastEmitted)
 	usefulPrec, _ := safeApplicableRatio(recUse, recTotal)
 	fpr, _ := safeApplicableRatio(ctrlFlag, ctrlTotal)
 	evAcc, _ := safeApplicableRatio(evVerified, evTotal)
 	recAccept, _ := safeApplicableRatio(recAcc, recTotal)
 	regRate, regApplicable := safeApplicableRatio(regDetected, regTotal)
+	costPerUseful := 0.0
+	costPerUsefulApp := false
+	if recUse > 0 {
+		costPerUseful = totalCost / float64(recUse)
+		costPerUsefulApp = true
+	}
 
 	return IndependentMetricSummary{
-		ProjectCount:                  len(projects),
-		ProjectIDs:                    projectIDs,
-		OmissionApplicable:            reqApplicable,
-		FunctionalApplicable:          funcApplicable,
-		ArchPrecisionApplicable:       archPrecApplicable,
-		RegressionApplicable:          regApplicable,
-		RequirementOmissionRecall:     reqRecall,
-		FunctionalCompletenessRecall:  funcRecall,
-		ArchitectureInsightQuality:    archRecall,
-		ArchitectureInsightPrecision:  archPrec,
-		BlastRadiusRecall:             blastRecall,
-		UsefulRecommendationPrecision: usefulPrec,
-		FalsePositiveRate:             fpr,
-		EvidenceAccuracy:              evAcc,
-		RecommendationAcceptanceRate:  recAccept,
-		RegressionDetectionRate:       regRate,
-		TotalCostUSD:                  totalCost,
-		TotalLatencyMs:                totalLatency,
+		ProjectCount:                   len(projects),
+		ProjectIDs:                     projectIDs,
+		OmissionApplicable:             reqApplicable,
+		FunctionalApplicable:           funcApplicable,
+		ImplicitGapApplicable:          impApplicable,
+		ArchPrecisionApplicable:        archPrecApplicable,
+		BlastRadiusPrecisionApplicable: blastPrecApplicable,
+		RegressionApplicable:           regApplicable,
+		CostPerUsefulApplicable:        costPerUsefulApp,
+		RequirementOmissionRecall:      reqRecall,
+		FunctionalCompletenessRecall:   funcRecall,
+		ImplicitGapRecall:              impRecall,
+		ArchitectureInsightQuality:     archRecall,
+		ArchitectureInsightPrecision:   archPrec,
+		BlastRadiusRecall:              blastRecall,
+		BlastRadiusPrecision:           blastPrec,
+		UsefulRecommendationPrecision:  usefulPrec,
+		FalsePositiveRate:              fpr,
+		EvidenceAccuracy:               evAcc,
+		RecommendationAcceptanceRate:   recAccept,
+		RegressionDetectionRate:        regRate,
+		FindingLevelFPCount:            fpCount,
+		FindingLevelFNCount:            fnCount,
+		CostPerUsefulRecommendation:    costPerUseful,
+		TotalCostUSD:                   totalCost,
+		TotalLatencyMs:                 totalLatency,
 	}
 }
 
@@ -1799,14 +1923,22 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 	sum := summarizeIndependentProjects(r.Projects)
 	r.RequirementOmissionRecall = sum.RequirementOmissionRecall
 	r.FunctionalCompletenessRecall = sum.FunctionalCompletenessRecall
+	r.ImplicitGapApplicable = sum.ImplicitGapApplicable
+	r.ImplicitGapRecall = sum.ImplicitGapRecall
 	r.ArchitectureInsightQuality = sum.ArchitectureInsightQuality
 	r.ArchitectureInsightPrecision = sum.ArchitectureInsightPrecision
 	r.BlastRadiusRecall = sum.BlastRadiusRecall
+	r.BlastRadiusPrecisionApplicable = sum.BlastRadiusPrecisionApplicable
+	r.BlastRadiusPrecision = sum.BlastRadiusPrecision
 	r.UsefulRecommendationPrecision = sum.UsefulRecommendationPrecision
 	r.FalsePositiveRate = sum.FalsePositiveRate
 	r.EvidenceAccuracy = sum.EvidenceAccuracy
 	r.RecommendationAcceptanceRate = sum.RecommendationAcceptanceRate
 	r.RegressionDetectionRate = sum.RegressionDetectionRate
+	r.FindingLevelFPCount = sum.FindingLevelFPCount
+	r.FindingLevelFNCount = sum.FindingLevelFNCount
+	r.CostPerUsefulApplicable = sum.CostPerUsefulApplicable
+	r.CostPerUsefulRecommendation = sum.CostPerUsefulRecommendation
 	r.TotalCostUSD = sum.TotalCostUSD
 	r.TotalLatencyMs = sum.TotalLatencyMs
 	r.CrossLanguageQuality = buildCrossLanguageQualityReport(r.Projects)
@@ -1815,7 +1947,7 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 
 	// Partition static projects into 3 strictly disjoint cohorts:
 	//   1. CuratedFixtures:   !IsExternalOSSSlice && !IsLiveProductionCode (01..05)
-	//   2. ExternalRepos:     IsExternalOSSSlice == true                   (08..10)
+	//   2. ExternalRepos:     IsExternalOSSSlice == true                   (08..12)
 	//   3. LiveInternalRepos: IsLiveProductionCode && !IsExternalOSSSlice  (06..07)
 	var curatedProjects, externalProjects, liveInternalProjects []IndependentProjectResult
 	for _, p := range r.Projects {
@@ -1841,6 +1973,16 @@ func aggregateIndependentReport(r *IndependentIntelligenceReport) {
 			SkipReason:                 "offline_static_only_mode",
 			RegressionPairedApplicable: false,
 			RegressionPairedNote:       RegressionPairedStaticOnlyNote,
+			SingleModel: &ArmBenchmarkSummary{
+				Arm:        "single_model",
+				Executed:   false,
+				SkipReason: "offline_static_only_mode",
+			},
+			MultiModel: &ArmBenchmarkSummary{
+				Arm:        "multi_model",
+				Executed:   false,
+				SkipReason: "offline_static_only_mode",
+			},
 		}
 	} else if !r.ModelAssisted.RegressionPairedApplicable && strings.TrimSpace(r.ModelAssisted.RegressionPairedNote) == "" {
 		r.ModelAssisted.RegressionPairedNote = RegressionPairedStaticOnlyNote

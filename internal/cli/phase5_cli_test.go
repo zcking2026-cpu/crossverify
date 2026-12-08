@@ -578,6 +578,8 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"08_ext_go_chi",
 			"09_ext_ts_hono",
 			"10_ext_py_starlette",
+			"11_ext_go_asynq",
+			"12_ext_py_httpx",
 		}
 		gotProjectIDs := make(map[string]bool, len(report.Independent.Projects))
 		totalArchEmitted := 0
@@ -627,14 +629,23 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 		if report.Independent.CuratedFixtures == nil || report.Independent.CuratedFixtures.ProjectCount != 5 || len(report.Independent.CuratedFixtures.ProjectIDs) != 5 {
 			t.Fatalf("expected CuratedFixtures with 5 projects in Phase 5 JSON, got %+v", report.Independent.CuratedFixtures)
 		}
-		if report.Independent.ExternalRepos == nil || report.Independent.ExternalRepos.ProjectCount != 3 || len(report.Independent.ExternalRepos.ProjectIDs) != 3 {
-			t.Fatalf("expected ExternalRepos with 3 projects in Phase 5 JSON, got %+v", report.Independent.ExternalRepos)
+		if report.Independent.ExternalRepos == nil || report.Independent.ExternalRepos.ProjectCount != 5 || len(report.Independent.ExternalRepos.ProjectIDs) != 5 {
+			t.Fatalf("expected ExternalRepos with 5 projects in Phase 5 JSON, got %+v", report.Independent.ExternalRepos)
 		}
 		if report.Independent.LiveInternalRepos == nil || report.Independent.LiveInternalRepos.ProjectCount != 2 || len(report.Independent.LiveInternalRepos.ProjectIDs) != 2 {
 			t.Fatalf("expected LiveInternalRepos with 2 projects in Phase 5 JSON, got %+v", report.Independent.LiveInternalRepos)
 		}
+		if report.Independent.WorkflowAccuracy == nil || report.Independent.WorkflowAccuracy.Aggregate.AbsenceConfirmedViolations != 0 {
+			t.Fatalf("expected WorkflowAccuracy with 0 absence_confirmed_violations in Phase 5 JSON, got %+v", report.Independent.WorkflowAccuracy)
+		}
+		if report.Independent.CodingTaskQuality == nil || report.Independent.CodingTaskQuality.TasksEvaluated != 2 || !report.Independent.CodingTaskQuality.NegativeControlCaught {
+			t.Fatalf("expected CodingTaskQuality in Phase 5 JSON, got %+v", report.Independent.CodingTaskQuality)
+		}
 		if report.Independent.ModelAssisted == nil || report.Independent.ModelAssisted.Executed || report.Independent.ModelAssisted.RegressionPairedApplicable {
 			t.Fatalf("expected offline ModelAssisted Executed=false and RegressionPairedApplicable=false, got %+v", report.Independent.ModelAssisted)
+		}
+		if report.Independent.ModelAssisted.SingleModel == nil || report.Independent.ModelAssisted.SingleModel.Executed || report.Independent.ModelAssisted.MultiModel == nil || report.Independent.ModelAssisted.MultiModel.Executed {
+			t.Fatalf("expected offline SingleModel & MultiModel Executed=false, got single=%+v multi=%+v", report.Independent.ModelAssisted.SingleModel, report.Independent.ModelAssisted.MultiModel)
 		}
 		if report.Independent.HumanEvaluation == nil || report.Independent.HumanEvaluation.Executed || report.Independent.HumanEvaluation.Status != "not_conducted" {
 			t.Fatalf("expected HumanEvaluation Executed=false Status=not_conducted in Phase 5 JSON, got %+v", report.Independent.HumanEvaluation)
@@ -654,14 +665,16 @@ func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
 			"Impact:",
 			"Conflicts:",
 			"Stale evidence:",
-			"Independent Real-World Intelligence Benchmark (10 project(s)):",
+			"Independent Real-World Intelligence Benchmark (12 project(s)):",
 			"Arch prec:",
 			"CuratedFixtures",
 			"(5 project(s)):",
 			"ExternalRepos",
-			"(3 project(s)):",
+			"(5 project(s)):",
 			"LiveInternalRepos",
 			"(2 project(s)):",
+			"WorkflowAccuracy:",
+			"CodingTaskQuality:",
 			"ModelAssisted:",
 			"regression_paired_applicable=false",
 			"HumanEvaluation:",
@@ -904,8 +917,9 @@ models:
 		}
 	})
 
-	// 4. Invalid --budget-usd, missing --benchmarks-dir, unknown flags, positional args exit 2.
+	// 4. Invalid --budget-usd, missing --benchmarks-dir, incompatible --phase5=false --human-eval-dir, unknown flags, positional args exit 2.
 	t.Run("budget_and_flag_validation_exit_2", func(t *testing.T) {
+		validHumanDir := t.TempDir()
 		badCases := [][]string{
 			{"eval", "--budget-usd", "0"},
 			{"eval", "--budget-usd", "-5"},
@@ -916,6 +930,7 @@ models:
 			{"eval", "--live", "--budget-usd", "-5"},
 			{"eval", "--benchmarks-dir", ""},
 			{"eval", "--benchmarks-dir", filepath.Join(t.TempDir(), "does_not_exist")},
+			{"eval", "--phase5=false", "--human-eval-dir", validHumanDir},
 			{"eval", "--unknown-flag"},
 			{"eval", "extra-positional"},
 		}
@@ -928,6 +943,16 @@ models:
 			if errOut.Len() == 0 {
 				t.Errorf("args=%v expected stderr diagnostic", args)
 			}
+		}
+
+		// F-007: explicit assertion that --phase5=false + --human-eval-dir explains why it is rejected.
+		var p5Out, p5Err bytes.Buffer
+		p5Code := Run(ctx, []string{"eval", "--phase5=false", "--human-eval-dir", validHumanDir, "--benchmarks-dir", repoBenchmarksDir(t)}, strings.NewReader(""), &p5Out, &p5Err)
+		if p5Code != 2 {
+			t.Fatalf("expected exit 2 for --phase5=false --human-eval-dir, got %d (stdout=%q stderr=%q)", p5Code, p5Out.String(), p5Err.String())
+		}
+		if !strings.Contains(p5Err.String(), "--human-eval-dir") || !strings.Contains(p5Err.String(), "--phase5=false") || !strings.Contains(p5Err.String(), "Phase 5") {
+			t.Fatalf("expected clear diagnostic explaining --human-eval-dir attaches to Phase 5 report, got %q", p5Err.String())
 		}
 	})
 }
@@ -958,7 +983,7 @@ func TestPhase7CLIEvalSeparatedCohortsTextAndLiveJSON(t *testing.T) {
 		for _, want := range []string{
 			"Separated Static Cohorts (disjoint):",
 			"CuratedFixtures    (5 project(s)):",
-			"ExternalRepos      (3 project(s)):",
+			"ExternalRepos      (5 project(s)):",
 			"LiveInternalRepos  (2 project(s)):",
 			"omission=n/a",
 			"ModelAssisted:    executed=false skip_reason=offline_static_only_mode regression_paired_applicable=false",
@@ -1041,4 +1066,255 @@ models:
 			t.Fatalf("expected HumanEvaluation Executed=false Status=not_conducted, got %+v", rep.HumanEvaluation)
 		}
 	})
+}
+
+func TestPhase8CLIEvalHumanWorkflowCodingAndThreeArms(t *testing.T) {
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	pDir := filepath.Join(indDir, "p1_cli_p8", "pkg")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatalf("mkdir pDir: %v", err)
+	}
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(indDir, "p1_cli_p8", "go.mod"), []byte("module example.com/p8\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\n// TODO: add audit check\nfunc Run() error { return nil }\n"), 0o600); err != nil {
+		t.Fatalf("write svc.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orcDir, "p1_cli_p8.json"), []byte(`{"project_id":"p1_cli_p8","language":"go","description":"Phase 8 CLI human eval fixture"}`), 0o600); err != nil {
+		t.Fatalf("write oracle: %v", err)
+	}
+
+	humanOutDir := filepath.Join(tmpRoot, "human_out")
+
+	// 1. CLI `eval human export --out <dir> --benchmarks-dir <indDir> --json` succeeds without fabricating scores.
+	var expOut, expErr bytes.Buffer
+	expCode := Run(ctx, []string{"eval", "human", "export", "--out", humanOutDir, "--benchmarks-dir", indDir, "--json"}, strings.NewReader(""), &expOut, &expErr)
+	if expCode != 0 {
+		t.Fatalf("eval human export exit %d, want 0 (stdout=%q stderr=%q)", expCode, expOut.String(), expErr.String())
+	}
+	var expSum eval.HumanEvalExportSummary
+	if err := json.Unmarshal(expOut.Bytes(), &expSum); err != nil {
+		t.Fatalf("unmarshal HumanEvalExportSummary: %v\nraw:\n%s", err, expOut.String())
+	}
+	if expSum.PacketsExported != 1 || len(expSum.ArmsIncluded) != 1 || expSum.ArmsIncluded[0] != "static_only" {
+		t.Fatalf("unexpected export summary: %+v", expSum)
+	}
+
+	// 2. CLI `eval human import --dir <humanOutDir> --json` on empty submissions -> Executed=false Status=not_conducted.
+	var impEmptyOut, impEmptyErr bytes.Buffer
+	impEmptyCode := Run(ctx, []string{"eval", "human", "import", "--dir", humanOutDir, "--min-raters", "2", "--json"}, strings.NewReader(""), &impEmptyOut, &impEmptyErr)
+	if impEmptyCode != 0 {
+		t.Fatalf("eval human import (empty) exit %d, want 0 (stdout=%q stderr=%q)", impEmptyCode, impEmptyOut.String(), impEmptyErr.String())
+	}
+	var emptyHuman eval.HumanEvaluationReport
+	if err := json.Unmarshal(impEmptyOut.Bytes(), &emptyHuman); err != nil {
+		t.Fatalf("unmarshal empty HumanEvaluationReport: %v", err)
+	}
+	if emptyHuman.Executed || emptyHuman.Status != "not_conducted" {
+		t.Fatalf("expected Executed=false Status=not_conducted on empty submissions, got %+v", emptyHuman)
+	}
+
+	// 3. Read exported blind packet and test fail-closed rejection on non-human submission.
+	pktBytes, err := os.ReadFile(filepath.Join(humanOutDir, "packets", "pkt_p1_cli_p8.json"))
+	if err != nil {
+		t.Fatalf("read exported packet: %v", err)
+	}
+	var pkt eval.HumanEvalPacket
+	if err := json.Unmarshal(pktBytes, &pkt); err != nil {
+		t.Fatalf("unmarshal packet: %v", err)
+	}
+	if len(pkt.Arms) == 0 || len(pkt.Arms[0].Items) == 0 {
+		t.Fatalf("expected blinded items in packet: %+v", pkt)
+	}
+
+	makeSub := func(evalType, evalID, ts string, score int) []byte {
+		sub := eval.HumanEvalSubmission{
+			SchemaVersion: eval.HumanEvalPacketSchemaVersion,
+			PacketID:      pkt.PacketID,
+			PacketSHA256:  pkt.PacketSHA256,
+			BlindArmID:    pkt.Arms[0].BlindArmID,
+			EvaluatorType: evalType,
+			EvaluatorID:   evalID,
+			EvaluatedAt:   ts,
+			Scores: map[string]any{
+				"requirement_omission_relevance": score,
+				"business_workflow_accuracy":     "not_applicable",
+				"architecture_tradeoff_quality":  score,
+				"recommendation_actionability":   score,
+				"false_positive_burden":          score,
+			},
+			ItemRatings: []eval.HumanEvalItemRating{
+				{
+					ItemRef:       pkt.Arms[0].Items[0].ItemRef,
+					Verdict:       "valid_useful",
+					Useful:        true,
+					Actionable:    true,
+					EvidenceValid: true,
+				},
+			},
+		}
+		b, _ := json.MarshalIndent(sub, "", "  ")
+		return b
+	}
+
+	forgedPath := filepath.Join(humanOutDir, "submissions", "forged_llm.json")
+	if err := os.WriteFile(forgedPath, makeSub("llm", "bot_1", "2026-12-08T12:00:00Z", 5), 0o600); err != nil {
+		t.Fatalf("write forged submission: %v", err)
+	}
+	// First verify unattested submission fails closed before attestation exists.
+	var impUnattOut, impUnattErr bytes.Buffer
+	if unattCode := Run(ctx, []string{"eval", "human", "import", "--dir", humanOutDir, "--json"}, strings.NewReader(""), &impUnattOut, &impUnattErr); unattCode != 1 || impUnattOut.Len() != 0 || !strings.Contains(impUnattErr.String(), "attestation.json") {
+		t.Fatalf("expected fail-closed exit 1 requiring attestation.json, got code=%d stdout=%q stderr=%q", unattCode, impUnattOut.String(), impUnattErr.String())
+	}
+	// Even after attesting, evaluator_type=llm MUST fail closed.
+	var attBadOut, attBadErr bytes.Buffer
+	if attCode := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer", "--json"}, strings.NewReader(""), &attBadOut, &attBadErr); attCode != 0 {
+		t.Fatalf("eval human attest failed: code=%d stdout=%q stderr=%q", attCode, attBadOut.String(), attBadErr.String())
+	}
+	var impBadOut, impBadErr bytes.Buffer
+	if badCode := Run(ctx, []string{"eval", "human", "import", "--dir", humanOutDir, "--json"}, strings.NewReader(""), &impBadOut, &impBadErr); badCode != 1 || impBadOut.Len() != 0 || !strings.Contains(impBadErr.String(), `evaluator_type must strictly equal "human"`) {
+		t.Fatalf("expected fail-closed exit 1 with empty stdout on evaluator_type=llm, got code=%d stdout=%q stderr=%q", badCode, impBadOut.String(), impBadErr.String())
+	}
+	_ = os.Remove(forgedPath)
+	_ = os.Remove(filepath.Join(humanOutDir, "attestation.json"))
+
+	// 3b. Raw unmodified submission_template.json (even with identity + attestation) MUST fail closed.
+	rawTmplBytes, err := os.ReadFile(expSum.SubmissionTemplatePath)
+	if err != nil {
+		t.Fatalf("read submission_template.json: %v", err)
+	}
+	var rawTmpl eval.HumanEvalSubmission
+	if err := json.Unmarshal(rawTmplBytes, &rawTmpl); err != nil {
+		t.Fatalf("unmarshal submission_template.json: %v", err)
+	}
+	rawTmpl.EvaluatorID = "eng_alice"
+	rawTmpl.EvaluatedAt = "2026-12-08T12:00:00Z"
+	rawTmplOutBytes, _ := json.MarshalIndent(rawTmpl, "", "  ")
+	rawTmplSubPath := filepath.Join(humanOutDir, "submissions", "raw_tmpl.json")
+	if err := os.WriteFile(rawTmplSubPath, rawTmplOutBytes, 0o600); err != nil {
+		t.Fatalf("write raw_tmpl.json: %v", err)
+	}
+	var attTmplOut, attTmplErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer"}, strings.NewReader(""), &attTmplOut, &attTmplErr); code != 0 {
+		t.Fatalf("attest raw_tmpl failed: code=%d stderr=%q", code, attTmplErr.String())
+	}
+	var impTmplOut, impTmplErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "import", "--dir", humanOutDir, "--json"}, strings.NewReader(""), &impTmplOut, &impTmplErr); code != 1 || impTmplOut.Len() != 0 {
+		t.Fatalf("expected raw template to fail closed on eval human import, got code=%d stdout=%q stderr=%q", code, impTmplOut.String(), impTmplErr.String())
+	}
+	_ = os.Remove(rawTmplSubPath)
+	_ = os.Remove(filepath.Join(humanOutDir, "attestation.json"))
+
+	// 4. Write 2 valid human evaluator submissions + operator attestation -> `eval human import` returns Status=completed & InterRaterApplicable=true.
+	if err := os.WriteFile(filepath.Join(humanOutDir, "submissions", "alice.json"), makeSub("human", "eng_alice", "2026-12-08T12:00:00Z", 4), 0o600); err != nil {
+		t.Fatalf("write alice submission: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(humanOutDir, "submissions", "bob.json"), makeSub("human", "eng_bob", "2026-12-08T12:05:00Z", 5), 0o600); err != nil {
+		t.Fatalf("write bob submission: %v", err)
+	}
+	var attOKOut, attOKErr bytes.Buffer
+	if attCode := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer", "--evaluators", "eng_alice,eng_bob", "--json"}, strings.NewReader(""), &attOKOut, &attOKErr); attCode != 0 {
+		t.Fatalf("eval human attest (valid) exit %d, want 0 (stdout=%q stderr=%q)", attCode, attOKOut.String(), attOKErr.String())
+	}
+
+	var impOKOut, impOKErr bytes.Buffer
+	if okCode := Run(ctx, []string{"eval", "human", "import", "--dir", humanOutDir, "--min-raters", "2", "--json"}, strings.NewReader(""), &impOKOut, &impOKErr); okCode != 0 {
+		t.Fatalf("eval human import (completed) exit %d, want 0 (stdout=%q stderr=%q)", okCode, impOKOut.String(), impOKErr.String())
+	}
+	var completedHuman eval.HumanEvaluationReport
+	if err := json.Unmarshal(impOKOut.Bytes(), &completedHuman); err != nil {
+		t.Fatalf("unmarshal completed HumanEvaluationReport: %v", err)
+	}
+	if !completedHuman.Executed || completedHuman.Status != "completed" || !completedHuman.InterRaterApplicable || completedHuman.UniqueEvaluators != 2 {
+		t.Fatalf("unexpected completed HumanEvaluationReport: %+v", completedHuman)
+	}
+	if completedHuman.ProvenanceMode != eval.HumanEvalProvenanceModeOperatorAttested || completedHuman.AttestedBy != "ops-reviewer" || completedHuman.AttestedAt == "" || !completedHuman.EnrolledRosterUsed {
+		t.Fatalf("expected operator-attested provenance fields on completed HumanEvaluationReport, got %+v", completedHuman)
+	}
+	// Verify text summary also discloses operator-attested provenance.
+	var impTextOut, impTextErr bytes.Buffer
+	if textCode := Run(ctx, []string{"eval", "human", "import", "--dir", humanOutDir, "--min-raters", "2"}, strings.NewReader(""), &impTextOut, &impTextErr); textCode != 0 {
+		t.Fatalf("eval human import (text) exit %d, want 0 (stderr=%q)", textCode, impTextErr.String())
+	}
+	for _, wantTok := range []string{"provenance=operator_attested_human_intake", "attested_by=ops-reviewer", "roster=true"} {
+		if !strings.Contains(impTextOut.String(), wantTok) {
+			t.Fatalf("expected text import summary to include %q, got:\n%s", wantTok, impTextOut.String())
+		}
+	}
+
+	// 5. Merge `--human-eval-dir` into live CLI eval (fast isolated 1-project mock live run with two distinct-family models).
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-p8-cli","choices":[{"index":0,"message":{"role":"assistant","content":"{\"opportunities\":[],\"evolution_risks\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":250,"completion_tokens":20,"total_tokens":270}}`))
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(tmpRoot, "p8_live_config.yaml")
+	cfgYAML := fmt.Sprintf(`providers:
+  mocka:
+    type: openai_compat
+    base_url: %q
+    api_key: "sk-test-a"
+  mockb:
+    type: openai_compat
+    base_url: %q
+    api_key: "sk-test-b"
+models:
+  - alias: model-gpt
+    family: openai
+    provider: mocka
+    model: "gpt-mock"
+    pricing:
+      input_per_1m: 0.5
+      output_per_1m: 0.5
+      fixed_per_call_usd: 0.001
+  - alias: model-claude
+    family: anthropic
+    provider: mockb
+    model: "claude-mock"
+    pricing:
+      input_per_1m: 0.5
+      output_per_1m: 0.5
+      fixed_per_call_usd: 0.001
+`, srv.URL, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write live config: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+
+	var liveOut, liveErr bytes.Buffer
+	liveCode := Run(ctx, []string{"eval", "--live", "--phase5=false", "--enable-live-runner", "--budget-usd", "1.0", "--benchmarks-dir", indDir, "--human-eval-dir", humanOutDir, "--json"}, strings.NewReader(""), &liveOut, &liveErr)
+	if liveCode != 0 {
+		t.Fatalf("live eval with --phase5=false --human-eval-dir exit %d, want 0 (stdout=%q stderr=%q)", liveCode, liveOut.String(), liveErr.String())
+	}
+	var liveRep eval.IndependentIntelligenceReport
+	if err := json.Unmarshal(liveOut.Bytes(), &liveRep); err != nil {
+		t.Fatalf("unmarshal Phase 8 live JSON: %v\nraw:\n%s", err, liveOut.String())
+	}
+	if liveRep.ModelAssisted == nil || liveRep.ModelAssisted.SingleModel == nil || liveRep.ModelAssisted.MultiModel == nil {
+		t.Fatalf("expected 3-arm SingleModel & MultiModel structures in live JSON, got %+v", liveRep.ModelAssisted)
+	}
+	if !liveRep.ModelAssisted.SingleModel.Executed || !liveRep.ModelAssisted.MultiModel.Executed {
+		t.Fatalf("expected both SingleModel & MultiModel executed with 2 distinct-family mock models, got single=%+v multi=%+v", liveRep.ModelAssisted.SingleModel, liveRep.ModelAssisted.MultiModel)
+	}
+	if liveRep.ModelAssisted.ExercisedAction != "discover" {
+		t.Fatalf("expected ExercisedAction=discover, got %q", liveRep.ModelAssisted.ExercisedAction)
+	}
+	if liveRep.WorkflowAccuracy == nil || liveRep.CodingTaskQuality == nil || !liveRep.CodingTaskQuality.ScriptedReviewerOffline {
+		t.Fatalf("expected WorkflowAccuracy & offline-disclosed CodingTaskQuality in live JSON: wf=%+v cq=%+v", liveRep.WorkflowAccuracy, liveRep.CodingTaskQuality)
+	}
+	if liveRep.HumanEvaluation == nil || !liveRep.HumanEvaluation.Executed || liveRep.HumanEvaluation.Status != "completed" || liveRep.HumanEvaluation.UniqueEvaluators != 2 || liveRep.HumanEvaluation.ProvenanceMode != eval.HumanEvalProvenanceModeOperatorAttested {
+		t.Fatalf("expected merged operator-attested HumanEvaluation Status=completed UniqueEvaluators=2, got %+v", liveRep.HumanEvaluation)
+	}
+	if calls.Load() < 3 {
+		t.Fatalf("expected >= 3 live provider calls across SingleModel + MultiModel arms, got %d", calls.Load())
+	}
 }

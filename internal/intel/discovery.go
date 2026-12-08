@@ -62,12 +62,41 @@ type DiscoverResult struct {
 	Warnings                  []string                         `json:"warnings,omitempty"`
 }
 
+// ValidateDiscoveryOpportunity enforces strict Phase 8 validation on a DiscoveryOpportunity,
+// enforcing all structural, epistemic, scoring, explanation, secret-redaction, deny-policy,
+// workspace-grounding invariants, AND non-empty, non-filler Alternatives, PotentialSideEffects,
+// and VerificationMethod for model-generated Mandatory/Valuable/Product proposals.
+func ValidateDiscoveryOpportunity(
+	sb *sandbox.Sandbox,
+	g *types.ProjectKnowledgeGraph,
+	opp types.DiscoveryOpportunity,
+) (types.DiscoveryOpportunity, error) {
+	cp, err := validateOpportunityCore(sb, g, opp, false)
+	if err != nil {
+		return types.DiscoveryOpportunity{}, err
+	}
+	if err := validateOpportunityPhase8Fields(&cp, true); err != nil {
+		return types.DiscoveryOpportunity{}, err
+	}
+	EnsureRecommendationNineFields(&cp)
+	return cp, nil
+}
+
 // ValidateOpportunity enforces all structural, epistemic, scoring, explanation, secret-redaction,
 // deny-policy, and workspace-grounding invariants on a single DiscoveryOpportunity (F-011, F-017).
 func ValidateOpportunity(
 	sb *sandbox.Sandbox,
 	g *types.ProjectKnowledgeGraph,
 	opp types.DiscoveryOpportunity,
+) (types.DiscoveryOpportunity, error) {
+	return validateOpportunityCore(sb, g, opp, true)
+}
+
+func validateOpportunityCore(
+	sb *sandbox.Sandbox,
+	g *types.ProjectKnowledgeGraph,
+	opp types.DiscoveryOpportunity,
+	autofillNine bool,
 ) (types.DiscoveryOpportunity, error) {
 	if sb == nil {
 		return types.DiscoveryOpportunity{}, errors.New("sandbox is nil")
@@ -84,6 +113,13 @@ func ValidateOpportunity(
 	if !cp.EpistemicTier.IsValid() {
 		return types.DiscoveryOpportunity{}, fmt.Errorf("invalid epistemic tier %q", cp.EpistemicTier)
 	}
+	if rawBucket := strings.TrimSpace(string(cp.Bucket)); rawBucket != "" {
+		if normBucket := types.NormalizeRecommendationBucket(rawBucket); normBucket == "" {
+			return types.DiscoveryOpportunity{}, fmt.Errorf("invalid recommendation_bucket %q", rawBucket)
+		} else {
+			cp.Bucket = normBucket
+		}
+	}
 
 	// Sanitize and redact all scalar text fields before non-empty enforcement.
 	cp.ID = discRedactTrim(cp.ID)
@@ -95,6 +131,10 @@ func ValidateOpportunity(
 	cp.RecommendedSolution = discRedactTrim(cp.RecommendedSolution)
 	cp.EstimatedCost = discRedactTrim(cp.EstimatedCost)
 	cp.ExpectedBenefit = discRedactTrim(cp.ExpectedBenefit)
+	cp.Problem = discRedactTrim(cp.Problem)
+	cp.ImpactScope = discRedactTrim(cp.ImpactScope)
+	cp.WhyWorthHandling = discRedactTrim(cp.WhyWorthHandling)
+	cp.VerificationMethod = discRedactTrim(cp.VerificationMethod)
 
 	if cp.Title == "" {
 		return types.DiscoveryOpportunity{}, errors.New("missing mandatory field: title")
@@ -121,6 +161,11 @@ func ValidateOpportunity(
 	}
 	if cp.ExpectedBenefit == "" {
 		return types.DiscoveryOpportunity{}, errors.New("missing mandatory field: expected_benefit")
+	}
+
+	// Reject explicit low-effort filler tokens when supplied on Phase 8 fields.
+	if err := validateOptionalPhase8NonFiller(cp); err != nil {
+		return types.DiscoveryOpportunity{}, err
 	}
 
 	// Sanitize/redact assumptions.
@@ -203,9 +248,10 @@ func ValidateOpportunity(
 	sort.Strings(normalizedRefs)
 	cp.EvidenceRefs = normalizedRefs
 
-	// Normalize canonical 5-bucket classification and 3-tier action tier honoring epistemic & model bounds.
+	// Normalize canonical 5-bucket classification, 4-bucket RecommendationBucket, and 3-tier ActionTier.
 	cp.Classification = ClassifyDiscoveryOpportunity(cp)
-	cp.ActionTier = ActionTierForOpportunity(cp)
+	cp.Bucket = RecommendationBucketForOpportunity(cp)
+	cp.ActionTier = ActionTierForRecommendationBucket(cp.Bucket)
 
 	// Derive missing dependency_impact and long_term_maintenance_benefit deterministically from KG + perspective.
 	if cp.DependencyImpact == 0 {
@@ -229,6 +275,13 @@ func ValidateOpportunity(
 	// Assign a stable deterministic ID if omitted.
 	if cp.ID == "" {
 		cp.ID = discDeterministicID(cp)
+	}
+
+	if autofillNine {
+		EnsureRecommendationNineFields(&cp)
+	} else {
+		cp.Alternatives = cleanRedactedUniqueSlice(cp.Alternatives, 220)
+		cp.PotentialSideEffects = cleanRedactedUniqueSlice(cp.PotentialSideEffects, 220)
 	}
 
 	return cp, nil
@@ -452,7 +505,9 @@ func RunDiscovery(
 			}
 		}
 		validRisks, riskRejected := ValidateAndRankOpportunities(sb, g, rawRisks, maxDiscoveryMaxItems)
-		prunedRisks, preCapRisks, prunedRiskKeys, _ := pruneLowValueEvolutionRisksDetailed(validRisks, opts.MaxOpportunities)
+		filteredRisks, suppressedRisks := ApplyEvolutionRiskFeedback(validRisks, opts.RejectionMemory, opts.AcceptedMemory)
+		res.SuppressedRecommendations = mergeSuppressedRecommendations(res.SuppressedRecommendations, suppressedRisks)
+		prunedRisks, preCapRisks, prunedRiskKeys, _ := pruneLowValueEvolutionRisksDetailed(filteredRisks, opts.MaxOpportunities)
 		res.EvolutionRisks = prunedRisks
 		res.PreCapEvolutionRisks = preCapRisks
 		res.RejectedCount += riskRejected
@@ -492,12 +547,13 @@ func BuildDiscoveryModelPrompt(
 	sys.WriteString("1. Cite ONLY exact workspace file paths listed in the Indexed Workspace Files section below (optional :line or #Lstart-Lend suffix).\n")
 	sys.WriteString("2. NEVER fabricate paths, never cite sensitive/secret files (e.g. .env, *.key, *.pem), and never emit ungrounded boilerplate.\n")
 	sys.WriteString("3. Model-generated opportunities MUST use epistemic_tier \"INFERRED\" (or \"SPECULATIVE\"); NEVER emit \"CONFIRMED\".\n")
-	sys.WriteString("4. Classify each item explicitly via \"classification\" (\"required_omission\" | \"strongly_supported_opportunity\" | \"inferred_opportunity\" | \"speculative_future_idea\"; NEVER emit \"confirmed_defect\" from tool-free inference) and NEVER auto-implement proposals.\n")
-	sys.WriteString("5. Every item in evolution_risks MUST set evolution_category, epistemic_tier \"SPECULATIVE\", classification \"speculative_future_idea\", and a non-empty assumptions array.\n")
-	sys.WriteString("6. Every opportunity and evolution risk MUST populate ALL 8 mandatory explanation fields (non-empty):\n")
-	sys.WriteString("   what_is_missing, why_it_matters, affected_workflow, evidence_refs (non-empty array), consequence_if_unresolved, recommended_solution, estimated_cost, expected_benefit.\n")
+	sys.WriteString("4. Classify each item explicitly via \"classification\" (\"required_omission\" | \"strongly_supported_opportunity\" | \"inferred_opportunity\" | \"speculative_future_idea\"; NEVER emit \"confirmed_defect\" from tool-free inference) and \"recommendation_bucket\" (\"mandatory_correction\" | \"valuable_improvement\" | \"product_opportunity\" | \"speculative_idea\"), and NEVER auto-implement proposals.\n")
+	sys.WriteString("5. Every item in evolution_risks MUST set evolution_category, epistemic_tier \"SPECULATIVE\", classification \"speculative_future_idea\", recommendation_bucket \"speculative_idea\", and a non-empty assumptions array.\n")
+	sys.WriteString("6. Every opportunity and evolution risk MUST populate ALL 9 structured recommendation fields (non-empty):\n")
+	sys.WriteString("   problem (plus what_is_missing), evidence_refs (non-empty array), impact_scope (plus affected_workflow), why_worth_handling (plus why_it_matters, consequence_if_unresolved, expected_benefit), recommended_solution, alternatives (non-empty concrete options array), implementation_cost (1-5) + estimated_cost, potential_side_effects (non-empty tradeoffs array), verification_method (concrete test/check command or invariant).\n")
+	sys.WriteString("   Mandatory, Valuable Improvement, and Product Opportunity proposals MUST provide non-empty, substantive (no TODO/TBD/N/A/none filler) alternatives, potential_side_effects, and verification_method.\n")
 	sys.WriteString("7. Every item MUST include bounded scores: user_value (1-5), engineering_impact (1-5), implementation_cost (1-5), technical_risk (1-5), confidence (0.0-1.0), and optional dependency_impact (1-5) & long_term_maintenance_benefit (1-5).\n")
-	sys.WriteString("   priority_score and action_tier (mandatory_correction|optional_improvement|speculative_idea) are recomputed deterministically server-side across all 7 criteria.\n\n")
+	sys.WriteString("   priority_score, recommendation_bucket, and action_tier (mandatory_correction|optional_improvement|speculative_idea) are validated/recomputed deterministically server-side.\n\n")
 	sys.WriteString("ALLOWED PERSPECTIVES: " + strings.Join(perspNames, ", ") + "\n")
 	sys.WriteString("ALLOWED EVOLUTION CATEGORIES: " + strings.Join(riskCatNames, ", ") + "\n\n")
 	sys.WriteString("REQUIRED JSON OUTPUT SCHEMA:\n")
@@ -507,15 +563,22 @@ func BuildDiscoveryModelPrompt(
 	sys.WriteString("      \"id\": \"optional-unique-id\",\n")
 	sys.WriteString("      \"title\": \"Concrete title naming the affected module/file\",\n")
 	sys.WriteString("      \"perspective\": \"<allowed perspective>\",\n")
+	sys.WriteString("      \"recommendation_bucket\": \"valuable_improvement\",\n")
 	sys.WriteString("      \"epistemic_tier\": \"INFERRED\",\n")
+	sys.WriteString("      \"problem\": \"Concise problem statement grounded in cited files\",\n")
 	sys.WriteString("      \"what_is_missing\": \"...\",\n")
 	sys.WriteString("      \"why_it_matters\": \"...\",\n")
+	sys.WriteString("      \"impact_scope\": \"Modules/workflows affected\",\n")
 	sys.WriteString("      \"affected_workflow\": \"...\",\n")
+	sys.WriteString("      \"why_worth_handling\": \"Synthesized value, risk if deferred, and benefit\",\n")
 	sys.WriteString("      \"evidence_refs\": [\"path/to/file.go:10\"],\n")
 	sys.WriteString("      \"consequence_if_unresolved\": \"...\",\n")
 	sys.WriteString("      \"recommended_solution\": \"...\",\n")
+	sys.WriteString("      \"alternatives\": [\"Minimal targeted workaround\", \"Full structural solution\"],\n")
 	sys.WriteString("      \"estimated_cost\": \"...\",\n")
 	sys.WriteString("      \"expected_benefit\": \"...\",\n")
+	sys.WriteString("      \"potential_side_effects\": [\"Concrete migration, compatibility, or performance tradeoff\"],\n")
+	sys.WriteString("      \"verification_method\": \"go test -race ./... plus targeted failure-mode regression test\",\n")
 	sys.WriteString("      \"user_value\": 4,\n")
 	sys.WriteString("      \"engineering_impact\": 4,\n")
 	sys.WriteString("      \"implementation_cost\": 2,\n")
@@ -528,16 +591,23 @@ func BuildDiscoveryModelPrompt(
 	sys.WriteString("      \"id\": \"optional-unique-id\",\n")
 	sys.WriteString("      \"title\": \"Concrete forward-looking risk title\",\n")
 	sys.WriteString("      \"perspective\": \"<allowed perspective>\",\n")
+	sys.WriteString("      \"recommendation_bucket\": \"speculative_idea\",\n")
 	sys.WriteString("      \"evolution_category\": \"<allowed evolution category>\",\n")
 	sys.WriteString("      \"epistemic_tier\": \"SPECULATIVE\",\n")
+	sys.WriteString("      \"problem\": \"...\",\n")
 	sys.WriteString("      \"what_is_missing\": \"...\",\n")
 	sys.WriteString("      \"why_it_matters\": \"...\",\n")
+	sys.WriteString("      \"impact_scope\": \"...\",\n")
 	sys.WriteString("      \"affected_workflow\": \"...\",\n")
+	sys.WriteString("      \"why_worth_handling\": \"...\",\n")
 	sys.WriteString("      \"evidence_refs\": [\"path/to/file.go\"],\n")
 	sys.WriteString("      \"consequence_if_unresolved\": \"...\",\n")
 	sys.WriteString("      \"recommended_solution\": \"...\",\n")
+	sys.WriteString("      \"alternatives\": [\"Defer and monitor metrics\", \"Introduce interface seam early\"],\n")
 	sys.WriteString("      \"estimated_cost\": \"...\",\n")
 	sys.WriteString("      \"expected_benefit\": \"...\",\n")
+	sys.WriteString("      \"potential_side_effects\": [\"Modest abstraction or maintenance overhead\"],\n")
+	sys.WriteString("      \"verification_method\": \"Run benchmark/compatibility checks covering cited modules\",\n")
 	sys.WriteString("      \"assumptions\": [\"Explicit growth or evolution assumption\"],\n")
 	sys.WriteString("      \"user_value\": 3,\n")
 	sys.WriteString("      \"engineering_impact\": 4,\n")
@@ -704,7 +774,7 @@ func BuildDiscoveryModelPrompt(
 	}
 
 	if len(opts.RejectionMemory) > 0 {
-		usr.WriteString("\n## Prior Rejected Alternatives (verified decisions; do not repeat unchanged rejections)\n")
+		usr.WriteString("\n## Prior Rejected Alternatives (read-only historical advisory — live workspace code & latest requirements always take precedence; do not re-suggest unchanged rejections without new evidence)\n")
 		shownRej := 0
 		for _, mem := range opts.RejectionMemory {
 			if shownRej >= 15 {
@@ -724,19 +794,100 @@ func BuildDiscoveryModelPrompt(
 			var safeAlts []string
 			for _, alt := range mem.RejectedAlternatives {
 				if s := sanitizeText(alt, 120); s != "" {
-					safeAlts = append(safeAlts, s)
+					if r := lookupRejectedAlternativeReason(mem.RejectedAlternativeReasons, alt, types.DiscoveryOpportunity{ID: alt}); r != "" {
+						safeAlts = append(safeAlts, fmt.Sprintf("%s (reason: %s)", s, sanitizeText(r, 140)))
+					} else {
+						safeAlts = append(safeAlts, s)
+					}
+				}
+			}
+			// Include any standalone reasons if RejectedAlternatives was sparse.
+			if len(safeAlts) == 0 && len(mem.RejectedAlternativeReasons) > 0 {
+				keys := make([]string, 0, len(mem.RejectedAlternativeReasons))
+				for k := range mem.RejectedAlternativeReasons {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					r := sanitizeText(mem.RejectedAlternativeReasons[k], 140)
+					if r != "" {
+						safeAlts = append(safeAlts, fmt.Sprintf("%s (reason: %s)", sanitizeText(k, 80), r))
+					}
 				}
 			}
 			if len(safePaths) == 0 && len(safeAlts) == 0 {
 				continue
 			}
 			status := "active_verified"
-			if mem.Stale || mem.ContractChanged || !mem.FreshnessVerified {
+			if mem.Stale || mem.RequirementsChanged || mem.ContractChanged || !mem.FreshnessVerified {
 				status = "reconsideration_allowed"
 			}
 			usr.WriteString(fmt.Sprintf("- decision=%s [%s] paths=[%s] rejected=[%s]\n",
 				sanitizeText(mem.DecisionID, 48), status, strings.Join(safePaths, ", "), strings.Join(safeAlts, "; ")))
 			shownRej++
+		}
+	}
+
+	if len(opts.AcceptedMemory) > 0 {
+		usr.WriteString("\n## Prior Accepted Decisions & Outcomes (read-only historical advisory — live workspace code & latest requirements always take precedence; do not re-suggest unchanged accepted solutions)\n")
+		shownAcc := 0
+		for _, acc := range opts.AcceptedMemory {
+			if shownAcc >= 15 {
+				break
+			}
+			if acc.SupersededBy != "" {
+				continue
+			}
+			var safePaths []string
+			for _, p := range acc.SafePaths {
+				norm := normalizeSlashPath(p)
+				if norm == "" || discIsDefaultSensitivePath(norm) {
+					continue
+				}
+				safePaths = append(safePaths, norm)
+			}
+			var safeRecs []string
+			for _, rec := range acc.AcceptedRecommendations {
+				if s := sanitizeText(rec, 120); s != "" {
+					safeRecs = append(safeRecs, s)
+				}
+			}
+			rationale := sanitizeText(acc.Rationale, 160)
+			accReason := sanitizeText(acc.AcceptanceReason, 160)
+			revReason := sanitizeText(acc.RevertedReason, 140)
+			if len(safePaths) == 0 && len(safeRecs) == 0 && rationale == "" && accReason == "" {
+				continue
+			}
+			status := "active_verified"
+			if acc.Reverted {
+				status = "reverted_reconsideration_allowed"
+			} else if acc.Stale || acc.RequirementsChanged || acc.ContractChanged || !acc.FreshnessVerified {
+				status = "reconsideration_allowed"
+			}
+			var extraParts []string
+			if rationale != "" {
+				extraParts = append(extraParts, "rationale="+rationale)
+			}
+			if accReason != "" {
+				extraParts = append(extraParts, "acceptance_reason="+accReason)
+			}
+			if acc.LatestTaskStatus != "" {
+				extraParts = append(extraParts, "task_status="+sanitizeText(acc.LatestTaskStatus, 40))
+			}
+			if acc.Reverted {
+				if revReason != "" {
+					extraParts = append(extraParts, "reverted_reason="+revReason)
+				} else {
+					extraParts = append(extraParts, "reverted=true")
+				}
+			}
+			extraSuffix := ""
+			if len(extraParts) > 0 {
+				extraSuffix = " " + strings.Join(extraParts, " ")
+			}
+			usr.WriteString(fmt.Sprintf("- decision=%s [%s] paths=[%s] accepted=[%s]%s\n",
+				sanitizeText(acc.DecisionID, 48), status, strings.Join(safePaths, ", "), strings.Join(safeRecs, "; "), extraSuffix))
+			shownAcc++
 		}
 	}
 
@@ -769,7 +920,7 @@ func MergeModelDiscovery(
 		return DiscoverResult{}, err
 	}
 
-	modelOpps, modelRisks, err := discParseStrictModelJSON(rawModelJSON)
+	modelOppItems, modelRiskItems, err := discParseModelPayloadItems(rawModelJSON)
 	if err != nil {
 		return DiscoverResult{}, err
 	}
@@ -787,7 +938,7 @@ func MergeModelDiscovery(
 	if len(baseOpps) == 0 {
 		baseOpps = base.Opportunities
 	}
-	combinedOpps := make([]types.DiscoveryOpportunity, 0, len(baseOpps)+len(modelOpps))
+	combinedOpps := make([]types.DiscoveryOpportunity, 0, len(baseOpps)+len(modelOppItems))
 	for _, opp := range baseOpps {
 		combinedOpps = append(combinedOpps, types.CloneDiscoveryOpportunity(opp))
 	}
@@ -797,7 +948,7 @@ func MergeModelDiscovery(
 		if len(baseRisks) == 0 {
 			baseRisks = base.EvolutionRisks
 		}
-		combinedRisks = make([]types.DiscoveryOpportunity, 0, len(baseRisks)+len(modelRisks))
+		combinedRisks = make([]types.DiscoveryOpportunity, 0, len(baseRisks)+len(modelRiskItems))
 		for _, risk := range baseRisks {
 			combinedRisks = append(combinedRisks, types.CloneDiscoveryOpportunity(risk))
 		}
@@ -806,8 +957,12 @@ func MergeModelDiscovery(
 	extraRejected := 0
 	filterPersp := len(opts.Perspectives) > 0
 
-	for _, item := range modelOpps {
-		cp := types.CloneDiscoveryOpportunity(item)
+	for _, parsedItem := range modelOppItems {
+		if parsedItem.invalidBucket {
+			extraRejected++
+			continue
+		}
+		cp := types.CloneDiscoveryOpportunity(parsedItem.opp)
 		cp.SourceKind = "model_inference"
 		if filterPersp && !perspSet[cp.Perspective] {
 			extraRejected++
@@ -818,21 +973,44 @@ func MergeModelDiscovery(
 				extraRejected++
 				continue
 			}
+			discBridgePhase8ToLegacyFields(&cp)
 			// Model emitted an evolution risk under opportunities: clamp to SPECULATIVE and route to risks.
 			cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
 			cp.Classification = types.DiscoverySpeculativeFutureIdea
+			cp.Bucket = types.BucketSpeculativeIdea
+			if parsedItem.hasPhase8Fields {
+				val, verr := ValidateDiscoveryOpportunity(sb, g, cp)
+				if verr != nil {
+					extraRejected++
+					continue
+				}
+				cp = val
+			}
 			combinedRisks = append(combinedRisks, cp)
 			continue
 		}
 		cp.EpistemicTier = discClampModelOpportunityTier(cp.EpistemicTier)
+		if parsedItem.hasPhase8Fields {
+			discBridgePhase8ToLegacyFields(&cp)
+			val, verr := ValidateDiscoveryOpportunity(sb, g, cp)
+			if verr != nil {
+				extraRejected++
+				continue
+			}
+			cp = val
+		}
 		combinedOpps = append(combinedOpps, cp)
 	}
 
 	if !opts.IncludeEvolutionRisks {
-		extraRejected += len(modelRisks)
+		extraRejected += len(modelRiskItems)
 	} else {
-		for _, item := range modelRisks {
-			cp := types.CloneDiscoveryOpportunity(item)
+		for _, parsedItem := range modelRiskItems {
+			if parsedItem.invalidBucket {
+				extraRejected++
+				continue
+			}
+			cp := types.CloneDiscoveryOpportunity(parsedItem.opp)
 			cp.SourceKind = "model_inference"
 			if filterPersp && !perspSet[cp.Perspective] {
 				extraRejected++
@@ -843,8 +1021,18 @@ func MergeModelDiscovery(
 				extraRejected++
 				continue
 			}
+			discBridgePhase8ToLegacyFields(&cp)
 			cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
 			cp.Classification = types.DiscoverySpeculativeFutureIdea
+			cp.Bucket = types.BucketSpeculativeIdea
+			if parsedItem.hasPhase8Fields {
+				val, verr := ValidateDiscoveryOpportunity(sb, g, cp)
+				if verr != nil {
+					extraRejected++
+					continue
+				}
+				cp = val
+			}
 			combinedRisks = append(combinedRisks, cp)
 		}
 	}
@@ -857,8 +1045,10 @@ func MergeModelDiscovery(
 	riskRejected := 0
 	var prunedRiskKeys []string
 	var modelPrunedRiskKeys []string
+	var suppressedRisks []types.SuppressedRecommendation
 	if opts.IncludeEvolutionRisks {
 		validRisks, riskRejected = ValidateAndRankOpportunities(sb, g, combinedRisks, maxDiscoveryMaxItems)
+		validRisks, suppressedRisks = ApplyEvolutionRiskFeedback(validRisks, opts.RejectionMemory, opts.AcceptedMemory)
 		validRisks, preCapRisks, prunedRiskKeys, modelPrunedRiskKeys = pruneLowValueEvolutionRisksDetailed(validRisks, opts.MaxOpportunities)
 	}
 
@@ -873,7 +1063,8 @@ func MergeModelDiscovery(
 	merged.EvolutionRisks = validRisks
 	merged.PreCapOpportunities = preCapOpps
 	merged.PreCapEvolutionRisks = preCapRisks
-	merged.SuppressedRecommendations = mergeSuppressedRecommendations(base.SuppressedRecommendations, mergedSuppressed)
+	mergedSuppressedAll := mergeSuppressedRecommendations(mergedSuppressed, suppressedRisks)
+	merged.SuppressedRecommendations = mergeSuppressedRecommendations(base.SuppressedRecommendations, mergedSuppressedAll)
 	merged.ModelPrunedKeys = modelPrunedKeys
 	merged.ModelPrunedCount = len(modelPrunedKeys)
 	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, basePruned+len(prunedOppKeys)+len(prunedRiskKeys))
@@ -1029,7 +1220,247 @@ func discStripJSONFences(raw string) string {
 	return body
 }
 
-func discParseStrictModelJSON(raw string) ([]types.DiscoveryOpportunity, []types.DiscoveryOpportunity, error) {
+var discFillerPhrases = map[string]bool{
+	"n/a":                   true,
+	"na":                    true,
+	"none":                  true,
+	"nil":                   true,
+	"null":                  true,
+	"tbd":                   true,
+	"todo":                  true,
+	"fixme":                 true,
+	"unknown":               true,
+	"placeholder":           true,
+	"unspecified":           true,
+	"not applicable":        true,
+	"no side effects":       true,
+	"no side effect":        true,
+	"no known side effects": true,
+	"no alternatives":       true,
+	"no alternative":        true,
+	"same as above":         true,
+	"ditto":                 true,
+	"...":                   true,
+	"-":                     true,
+	"--":                    true,
+}
+
+func discIsExplicitFillerToken(s string) bool {
+	trimmed := strings.TrimSpace(redactText(s))
+	if trimmed == "" {
+		return true
+	}
+	low := strings.ToLower(strings.TrimRight(trimmed, ".:;!?"))
+	if low == "" || discFillerPhrases[low] {
+		return true
+	}
+	for _, tok := range strings.Fields(low) {
+		cleanTok := strings.Trim(tok, ".,:;!?()[]{}\"'`")
+		if cleanTok == "-" || cleanTok == "--" || cleanTok == "..." {
+			continue
+		}
+		if discFillerPhrases[cleanTok] && len(strings.Fields(low)) <= 4 {
+			return true
+		}
+	}
+	hasAlphaNum := false
+	for _, r := range low {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			hasAlphaNum = true
+			break
+		}
+	}
+	return !hasAlphaNum
+}
+
+func discIsLowEffortProseFiller(s string) bool {
+	trimmed := strings.TrimSpace(redactText(s))
+	if trimmed == "" {
+		return true
+	}
+	low := strings.ToLower(strings.TrimRight(trimmed, ".:;!?"))
+	switch low {
+	case "run tests", "test it", "check it", "fix it", "verify", "tests pass", "looks good", "no impact",
+		"improve it", "handle it", "update it", "address it", "resolve it", "refactor it", "clean it up", "make it better":
+		return true
+	}
+	return false
+}
+
+func discIsSubstantivePhase8Text(s string) bool {
+	trimmed := strings.TrimSpace(redactText(s))
+	if discIsExplicitFillerToken(trimmed) || discIsLowEffortProseFiller(trimmed) {
+		return false
+	}
+	if len([]rune(trimmed)) < 8 {
+		return false
+	}
+	return true
+}
+
+func validateOptionalPhase8NonFiller(opp types.DiscoveryOpportunity) error {
+	for _, pair := range []struct {
+		name string
+		val  string
+	}{
+		{"problem", opp.Problem},
+		{"impact_scope", opp.ImpactScope},
+		{"why_worth_handling", opp.WhyWorthHandling},
+		{"expected_benefit", opp.ExpectedBenefit},
+		{"recommended_solution", opp.RecommendedSolution},
+		{"estimated_cost", opp.EstimatedCost},
+		{"verification_method", opp.VerificationMethod},
+	} {
+		if strings.TrimSpace(pair.val) != "" && discIsExplicitFillerToken(pair.val) {
+			return fmt.Errorf("low-effort filler rejected for field %s: %q", pair.name, pair.val)
+		}
+	}
+	if strings.TrimSpace(opp.RecommendedSolution) != "" && discIsLowEffortProseFiller(opp.RecommendedSolution) {
+		return fmt.Errorf("low-effort filler rejected for field recommended_solution: %q", opp.RecommendedSolution)
+	}
+	for _, arrPair := range []struct {
+		name string
+		vals []string
+	}{
+		{"alternatives", opp.Alternatives},
+		{"potential_side_effects", opp.PotentialSideEffects},
+	} {
+		for _, v := range arrPair.vals {
+			if strings.TrimSpace(v) != "" && discIsExplicitFillerToken(v) {
+				return fmt.Errorf("low-effort filler rejected in %s: %q", arrPair.name, v)
+			}
+		}
+	}
+	return nil
+}
+
+func validateOpportunityPhase8Fields(opp *types.DiscoveryOpportunity, requireStrictSubstantive bool) error {
+	if opp == nil {
+		return errors.New("opportunity is nil")
+	}
+	if err := validateOptionalPhase8NonFiller(*opp); err != nil {
+		return err
+	}
+	if requireStrictSubstantive && strings.EqualFold(strings.TrimSpace(opp.SourceKind), "model_inference") {
+		if rs := discRedactTrim(opp.RecommendedSolution); rs != "" && !discIsSubstantivePhase8Text(rs) {
+			return fmt.Errorf("low-effort filler rejected in recommended_solution: %q", rs)
+		}
+	}
+	bucket := opp.Bucket
+	if !bucket.IsValid() {
+		bucket = RecommendationBucketForOpportunity(*opp)
+	}
+	requireNine := strings.EqualFold(strings.TrimSpace(opp.SourceKind), "model_inference") &&
+		(bucket == types.BucketMandatoryCorrection ||
+			bucket == types.BucketValuableImprovement ||
+			bucket == types.BucketProductOpportunity)
+	if !requireNine {
+		return nil
+	}
+
+	cleanAlts := make([]string, 0, len(opp.Alternatives))
+	for _, a := range opp.Alternatives {
+		t := discRedactTrim(a)
+		if t == "" {
+			return errors.New("low-effort empty entry rejected in alternatives")
+		}
+		if requireStrictSubstantive && !discIsSubstantivePhase8Text(t) {
+			return fmt.Errorf("low-effort filler rejected in alternatives: %q", t)
+		}
+		cleanAlts = append(cleanAlts, t)
+	}
+	if len(cleanAlts) == 0 {
+		return errors.New("missing mandatory field for model proposal: alternatives")
+	}
+	opp.Alternatives = cleanAlts
+
+	cleanSideEffects := make([]string, 0, len(opp.PotentialSideEffects))
+	for _, s := range opp.PotentialSideEffects {
+		t := discRedactTrim(s)
+		if t == "" {
+			return errors.New("low-effort empty entry rejected in potential_side_effects")
+		}
+		if requireStrictSubstantive && !discIsSubstantivePhase8Text(t) {
+			return fmt.Errorf("low-effort filler rejected in potential_side_effects: %q", t)
+		}
+		cleanSideEffects = append(cleanSideEffects, t)
+	}
+	if len(cleanSideEffects) == 0 {
+		return errors.New("missing mandatory field for model proposal: potential_side_effects")
+	}
+	opp.PotentialSideEffects = cleanSideEffects
+
+	vm := discRedactTrim(opp.VerificationMethod)
+	if vm == "" {
+		return errors.New("missing mandatory field for model proposal: verification_method")
+	}
+	if requireStrictSubstantive && !discIsSubstantivePhase8Text(vm) {
+		return fmt.Errorf("low-effort filler rejected in verification_method: %q", vm)
+	}
+	opp.VerificationMethod = vm
+	return nil
+}
+
+type discParsedModelItem struct {
+	opp             types.DiscoveryOpportunity
+	hasPhase8Fields bool
+	invalidBucket   bool
+	rawBucket       string
+}
+
+var discPhase8JSONKeys = []string{
+	"recommendation_bucket",
+	"problem",
+	"impact_scope",
+	"why_worth_handling",
+	"alternatives",
+	"potential_side_effects",
+	"verification_method",
+}
+
+func discParseModelArrayItems(rawArr json.RawMessage) ([]discParsedModelItem, error) {
+	if len(rawArr) == 0 || strings.TrimSpace(string(rawArr)) == "null" {
+		return nil, nil
+	}
+	var rawObjs []json.RawMessage
+	if err := json.Unmarshal(rawArr, &rawObjs); err != nil {
+		return nil, err
+	}
+	items := make([]discParsedModelItem, 0, len(rawObjs))
+	for _, objRaw := range rawObjs {
+		var opp types.DiscoveryOpportunity
+		if err := json.Unmarshal(objRaw, &opp); err != nil {
+			return nil, err
+		}
+		var rawMap map[string]json.RawMessage
+		_ = json.Unmarshal(objRaw, &rawMap)
+		hasPhase8 := false
+		for _, k := range discPhase8JSONKeys {
+			if _, ok := rawMap[k]; ok {
+				hasPhase8 = true
+				break
+			}
+		}
+		rawBucket := strings.TrimSpace(string(opp.Bucket))
+		invalidBucket := false
+		if rawBucket != "" {
+			if norm := types.NormalizeRecommendationBucket(rawBucket); norm == "" {
+				invalidBucket = true
+			} else {
+				opp.Bucket = norm
+			}
+		}
+		items = append(items, discParsedModelItem{
+			opp:             opp,
+			hasPhase8Fields: hasPhase8,
+			invalidBucket:   invalidBucket,
+			rawBucket:       rawBucket,
+		})
+	}
+	return items, nil
+}
+
+func discParseModelPayloadItems(raw string) ([]discParsedModelItem, []discParsedModelItem, error) {
 	cleaned := discStripJSONFences(raw)
 	if cleaned == "" {
 		return nil, nil, errors.New("empty model discovery JSON")
@@ -1054,20 +1485,107 @@ func discParseStrictModelJSON(raw string) ([]types.DiscoveryOpportunity, []types
 		return nil, nil, errors.New("model discovery JSON must include \"opportunities\" or \"evolution_risks\"")
 	}
 
-	var opps []types.DiscoveryOpportunity
-	if hasOpps && strings.TrimSpace(string(rawOpps)) != "null" {
-		if err := json.Unmarshal(rawOpps, &opps); err != nil {
-			return nil, nil, fmt.Errorf("parse model opportunities: %w", err)
-		}
+	opps, err := discParseModelArrayItems(rawOpps)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse model opportunities: %w", err)
+	}
+	risks, err := discParseModelArrayItems(rawRisks)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse model evolution_risks: %w", err)
+	}
+	return opps, risks, nil
+}
+
+func discBridgePhase8ToLegacyFields(cp *types.DiscoveryOpportunity) {
+	if cp == nil {
+		return
+	}
+	if strings.TrimSpace(cp.WhatIsMissing) == "" && strings.TrimSpace(cp.Problem) != "" {
+		cp.WhatIsMissing = cp.Problem
+	}
+	if strings.TrimSpace(cp.AffectedWorkflow) == "" && strings.TrimSpace(cp.ImpactScope) != "" {
+		cp.AffectedWorkflow = cp.ImpactScope
+	}
+	if strings.TrimSpace(cp.WhyItMatters) == "" && strings.TrimSpace(cp.WhyWorthHandling) != "" {
+		cp.WhyItMatters = cp.WhyWorthHandling
+	}
+}
+
+// ParseDiscoveryModelResponse strictly parses a model discovery JSON payload, validates
+// recommendation_bucket values and Phase 8 mandatory recommendation fields (requiring
+// non-empty, non-filler alternatives, potential_side_effects, and verification_method on
+// Mandatory/Valuable/Product proposals), clamps model epistemic tiers, and populates all
+// 9 structured fields.
+func ParseDiscoveryModelResponse(raw string) ([]types.DiscoveryOpportunity, []types.DiscoveryOpportunity, error) {
+	oppItems, riskItems, err := discParseModelPayloadItems(raw)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	var risks []types.DiscoveryOpportunity
-	if hasRisks && strings.TrimSpace(string(rawRisks)) != "null" {
-		if err := json.Unmarshal(rawRisks, &risks); err != nil {
-			return nil, nil, fmt.Errorf("parse model evolution_risks: %w", err)
+	opps := make([]types.DiscoveryOpportunity, 0, len(oppItems))
+	for i, item := range oppItems {
+		if item.invalidBucket {
+			return nil, nil, fmt.Errorf("opportunities[%d]: invalid recommendation_bucket %q", i, item.rawBucket)
 		}
+		cp := types.CloneDiscoveryOpportunity(item.opp)
+		cp.SourceKind = "model_inference"
+		discBridgePhase8ToLegacyFields(&cp)
+		if cp.EvolutionCategory != "" {
+			cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
+			cp.Classification = types.DiscoverySpeculativeFutureIdea
+			cp.Bucket = types.BucketSpeculativeIdea
+			if err := validateOpportunityPhase8Fields(&cp, true); err != nil {
+				return nil, nil, fmt.Errorf("opportunities[%d]: %w", i, err)
+			}
+			EnsureRecommendationNineFields(&cp)
+			riskItems = append(riskItems, discParsedModelItem{opp: cp, hasPhase8Fields: true})
+			continue
+		}
+		cp.EpistemicTier = discClampModelOpportunityTier(cp.EpistemicTier)
+		cp.Classification = ClassifyDiscoveryOpportunity(cp)
+		cp.Bucket = RecommendationBucketForOpportunity(cp)
+		cp.ActionTier = ActionTierForRecommendationBucket(cp.Bucket)
+		if err := validateOpportunityPhase8Fields(&cp, true); err != nil {
+			return nil, nil, fmt.Errorf("opportunities[%d]: %w", i, err)
+		}
+		EnsureRecommendationNineFields(&cp)
+		opps = append(opps, cp)
 	}
 
+	risks := make([]types.DiscoveryOpportunity, 0, len(riskItems))
+	for i, item := range riskItems {
+		if item.invalidBucket {
+			return nil, nil, fmt.Errorf("evolution_risks[%d]: invalid recommendation_bucket %q", i, item.rawBucket)
+		}
+		cp := types.CloneDiscoveryOpportunity(item.opp)
+		cp.SourceKind = "model_inference"
+		discBridgePhase8ToLegacyFields(&cp)
+		cp.EpistemicTier = discClampModelRiskTier(cp.EpistemicTier)
+		cp.Classification = types.DiscoverySpeculativeFutureIdea
+		cp.Bucket = types.BucketSpeculativeIdea
+		cp.ActionTier = types.ActionTierSpeculativeIdea
+		if err := validateOpportunityPhase8Fields(&cp, true); err != nil {
+			return nil, nil, fmt.Errorf("evolution_risks[%d]: %w", i, err)
+		}
+		EnsureRecommendationNineFields(&cp)
+		risks = append(risks, cp)
+	}
+	return opps, risks, nil
+}
+
+func discParseStrictModelJSON(raw string) ([]types.DiscoveryOpportunity, []types.DiscoveryOpportunity, error) {
+	oppItems, riskItems, err := discParseModelPayloadItems(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	opps := make([]types.DiscoveryOpportunity, len(oppItems))
+	for i := range oppItems {
+		opps[i] = oppItems[i].opp
+	}
+	risks := make([]types.DiscoveryOpportunity, len(riskItems))
+	for i := range riskItems {
+		risks[i] = riskItems[i].opp
+	}
 	return opps, risks, nil
 }
 
@@ -1525,10 +2043,28 @@ func discBuildWorkspaceIndex(
 				impIn[toMod] = map[string]bool{}
 			}
 			impIn[toMod][fromMod] = true
-			// Credit cross-directory test files (e.g. Python tests/test_*.py importing pipeline/*)
-			// as covering the imported target module so multi-language projects aren't falsely flagged untested.
+			// Credit cross-directory test files (e.g. Python tests/test_*.py importing pipeline/*,
+			// or dedicated tests/integration/e2e directories) as covering the imported target module,
+			// while NOT crediting a Go subpackage's own unit test (e.g. middleware/request_id_test.go)
+			// as unit test coverage for an imported parent/sibling package.
+			isDedicatedTestMod := func(mod string) bool {
+				low := strings.ToLower(strings.Trim(mod, "/"))
+				if low == "" || low == "." {
+					return false
+				}
+				for _, seg := range strings.Split(low, "/") {
+					switch seg {
+					case "test", "tests", "__tests__", "spec", "specs", "integration", "e2e":
+						return true
+					}
+				}
+				return false
+			}
 			for _, sp := range e.SourcePaths {
 				if isTestFocusPath(sp) {
+					if strings.HasSuffix(strings.ToLower(sp), "_test.go") && !isDedicatedTestMod(fromMod) {
+						continue
+					}
 					targetMod := idx.modules[toMod]
 					if !discSliceContains(targetMod.TestFiles, sp) {
 						targetMod.TestFiles = append(targetMod.TestFiles, sp)

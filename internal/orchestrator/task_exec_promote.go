@@ -58,6 +58,44 @@ func ensureAttemptLeaseSafeForStateChange(
 	return nil
 }
 
+// ensureTaskLeaseSafeForMetadataChange verifies that no live or quarantined execution lease
+// currently owns (auditID, taskID) before applying metadata-only host lifecycle changes.
+// Uses LoadLeaseArtifactFree so missing locks/ directories are never created.
+func ensureTaskLeaseSafeForMetadataChange(
+	execLease *session.ExecutionLeaseStore,
+	sess *persistence.Session,
+	auditID, taskID, action string,
+) error {
+	if execLease == nil {
+		return nil
+	}
+	wsHash, werr := resolveTaskWorkspaceHashStrict(sess, action)
+	if werr != nil {
+		return werr
+	}
+	if wsHash == "" {
+		return nil
+	}
+	lease, lerr := execLease.LoadLeaseArtifactFree(wsHash)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect workspace execution lease before %s: %w", action, lerr)
+	}
+	if lease != nil && lease.AuditID == auditID && lease.TaskID == taskID {
+		if lease.Status == types.WorkspaceLeaseQuarantined ||
+			(lease.PromotionIntent != nil && (lease.PromotionIntent.Status == types.PromotionIntentPromoting ||
+				lease.PromotionIntent.Status == types.PromotionIntentInterrupted)) {
+			return fmt.Errorf("%w: cannot %s task %s while workspace execution lease is %s or PROMOTING", session.ErrWorkspaceLeaseQuarantined, action, taskID, lease.Status)
+		}
+		if lease.Status == types.WorkspaceLeaseActive {
+			return fmt.Errorf("%w: cannot %s task %s while active execution holds workspace lease (%s)", session.ErrWorkspaceLeaseBusy, action, taskID, lease.AttemptID)
+		}
+	}
+	return nil
+}
+
 func (tc *tasksCoordinator) rollbackTask(
 	ctx context.Context,
 	auditID string,
@@ -384,6 +422,7 @@ func (tc *tasksCoordinator) rollbackTask(
 				t.ImplementedMetadataHashes = nil
 				t.DriftDetected = true
 				t.DriftReason = rollbackReason
+				invalidateTaskMilestones(t, true, rollbackReason)
 				t.History = append(t.History, types.TaskTransition{
 					FromStatus:   prevStatus,
 					ToStatus:     types.TaskReReviewPending,
@@ -406,6 +445,7 @@ func (tc *tasksCoordinator) rollbackTask(
 				t.ImplementedMetadataHashes = nil
 				t.DriftDetected = false
 				t.DriftReason = ""
+				invalidateTaskMilestones(t, true, rollbackReason)
 				t.History = append(t.History, types.TaskTransition{
 					FromStatus:   prevStatus,
 					ToStatus:     types.TaskInProgress,
@@ -423,6 +463,8 @@ func (tc *tasksCoordinator) rollbackTask(
 						st.CollaborationState = types.CollabImplementationRunning
 					}
 				}
+			} else if t.Milestones != nil {
+				invalidateTaskMilestones(t, true, rollbackReason)
 			}
 
 			t.Revision++

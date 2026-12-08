@@ -377,6 +377,86 @@ func (b *BaselineStore) Load(baselineID string) (*persistence.StandaloneBaseline
 	return decodeStandaloneBaselineRecord(raw, baselineID)
 }
 
+// LoadReadOnlyArtifactFree reads and validates <sessionsDir>/baselines/<baselineID>.json
+// without acquiring or creating any .lock file, sidecar, or baselines directory (F-009).
+// Returns os.ErrNotExist when the baselines directory or record file does not exist.
+func (b *BaselineStore) LoadReadOnlyArtifactFree(baselineID string) (*persistence.StandaloneBaselineRecord, error) {
+	if err := b.requireInit(); err != nil {
+		return nil, err
+	}
+	target, err := b.Path(baselineID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkExistingNoSymlinkDir(b.dir, "baselines"); err != nil {
+		return nil, err
+	}
+	raw, err := readFileArtifactFree(target, "baseline")
+	if err != nil {
+		return nil, err
+	}
+	return decodeStandaloneBaselineRecord(raw, baselineID)
+}
+
+// ListReadOnlyArtifactFree lists all valid standalone baseline records under
+// <sessionsDir>/baselines/*.json without creating <sessionsDir>/baselines/, lock files,
+// or any sidecar files on disk, sorted newest-first with deterministic ID tie-breaking (F-009).
+func (b *BaselineStore) ListReadOnlyArtifactFree() ([]*persistence.StandaloneBaselineRecord, error) {
+	if err := b.requireInit(); err != nil {
+		return nil, err
+	}
+	if err := checkExistingNoSymlinkDir(b.dir, "baselines"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	entries, err := os.ReadDir(b.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read baselines dir %s: %w", b.dir, err)
+	}
+
+	var recs []*persistence.StandaloneBaselineRecord
+	for _, ent := range entries {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json") || strings.EqualFold(name, baselineIdempotencyFile) {
+			continue
+		}
+		baselineID := strings.TrimSuffix(name, ".json")
+		if err := validateBaselineID(baselineID); err != nil {
+			continue
+		}
+		rec, rerr := b.LoadReadOnlyArtifactFree(baselineID)
+		if rerr != nil || rec == nil {
+			continue
+		}
+		recs = append(recs, cloneStandaloneBaselineRecord(rec))
+	}
+
+	sort.Slice(recs, func(i, j int) bool {
+		ti := recs[i].Baseline.CreatedAt
+		if ti.IsZero() {
+			ti = recs[i].CreatedAt
+		}
+		tj := recs[j].Baseline.CreatedAt
+		if tj.IsZero() {
+			tj = recs[j].CreatedAt
+		}
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return recs[i].Baseline.ID > recs[j].Baseline.ID
+	})
+	return recs, nil
+}
+
 // ListForWorkspace scans <sessionsDir>/baselines/*.json (ignoring idempotency.json and
 // individual invalid/corrupt/symlink entries) and returns all valid baselines whose
 // NormalizedWorkspacePath matches normWS, sorted newest-first.

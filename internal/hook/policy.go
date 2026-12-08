@@ -90,7 +90,7 @@ func matchesProtectedLocalBranch(policy EffectiveHookPolicy, branch string) bool
 	return config.MatchesProtectedRef("refs/heads/"+b, policy.ProtectedBranches, policy.ProtectedRefPatterns)
 }
 
-func shouldGateCommit(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) bool {
+func shouldGateLocalBranchOp(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) bool {
 	if resolved == nil {
 		return true
 	}
@@ -116,20 +116,12 @@ func shouldGateCommit(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) b
 	}
 }
 
+func shouldGateCommit(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) bool {
+	return shouldGateLocalBranchOp(policy, resolved)
+}
+
 func shouldGateMerge(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) bool {
-	if resolved == nil {
-		return true
-	}
-	switch policy.Mode {
-	case config.GitPolicyModeAdvisory:
-		return false
-	case config.GitPolicyModeStrict:
-		return true
-	case config.GitPolicyModeProtected:
-		return resolved.ResolutionErr != "" || resolved.BranchState != BranchStateNamed || matchesProtectedLocalBranch(policy, resolved.Branch)
-	default: // config.GitPolicyModeLegacy
-		return resolved.ResolutionErr != "" || !resolved.BranchKnown || matchesProtectedLocalBranch(policy, resolved.Branch)
-	}
+	return shouldGateLocalBranchOp(policy, resolved)
 }
 
 func evaluatePushPolicy(policy EffectiveHookPolicy, resolved *ResolvedGitTarget) (gated bool, deleteProtected bool) {

@@ -5,9 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -921,14 +926,21 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 	if herr != nil {
 		return nil, fmt.Errorf("compute workspace fingerprint for baseline comparison: %w", herr)
 	}
-	implementedFiles, corpus := collectWorkspaceImplementationCorpus(sb, target.RequirementsSource)
+	var extraNonLive []string
+	if sess != nil && strings.TrimSpace(sess.Request.PlanText) != "" {
+		extraNonLive = append(extraNonLive, sess.Request.PlanText)
+	}
+	scan := CollectBaselineCoverageScan(sb, target.RequirementsSource, 0, extraNonLive...)
+	if scan.Incomplete && scan.IncompleteReason != "" {
+		warnings = appendUniqueWarnings(warnings, scan.IncompleteReason)
+	}
 
 	var existingEnrichments map[string]types.FindingEnrichment
 	if cs != nil {
 		existingEnrichments = cs.Enrichments
 	}
 
-	missingIDs, gapRationales := evaluateBaselineCoverage(target.Items, implementedFiles, corpus, sess, existingEnrichments)
+	missingIDs, gapRationales, _ := evaluateBaselineCoverage(target.Items, scan, existingEnrichments)
 	now := time.Now().UTC()
 
 	if auditID != "" && bc.collab != nil {
@@ -957,24 +969,26 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 				st.ActiveBaselineID = target.ID
 			}
 
-			gaps, gwarn := collab.CompareBaselineToImplementation(collab.BaselineGapInput{
-				Baseline:         *target,
-				ImplementedFiles: implementedFiles,
-				ExistingFindings: st.Enrichments,
-				MissingItemIDs:   missingIDs,
-				GapRationales:    gapRationales,
-				SnapshotSHA:      snapshotSHA,
-				Now:              now,
-			})
-			cmpWarnings = append(cmpWarnings, gwarn...)
-			if len(gaps) > 0 {
-				if st.Enrichments == nil {
-					st.Enrichments = map[string]types.FindingEnrichment{}
+			if len(missingIDs) > 0 {
+				gaps, gwarn := collab.CompareBaselineToImplementation(collab.BaselineGapInput{
+					Baseline:         *target,
+					ImplementedFiles: scan.LiveCodeFiles,
+					ExistingFindings: st.Enrichments,
+					MissingItemIDs:   missingIDs,
+					GapRationales:    gapRationales,
+					SnapshotSHA:      snapshotSHA,
+					Now:              now,
+				})
+				cmpWarnings = append(cmpWarnings, gwarn...)
+				if len(gaps) > 0 {
+					if st.Enrichments == nil {
+						st.Enrichments = map[string]types.FindingEnrichment{}
+					}
+					for _, g := range gaps {
+						st.Enrichments[g.FindingID] = types.CloneFindingEnrichment(g)
+					}
+					newGaps = gaps
 				}
-				for _, g := range gaps {
-					st.Enrichments[g.FindingID] = types.CloneFindingEnrichment(g)
-				}
-				newGaps = gaps
 			}
 			return nil
 		})
@@ -982,7 +996,7 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 			return nil, uerr
 		}
 		warnings = appendUniqueWarnings(warnings, cmpWarnings...)
-		if len(newGaps) == 0 && updatedCS != nil {
+		if len(missingIDs) > 0 && len(newGaps) == 0 && updatedCS != nil {
 			newGaps = collectExistingBaselineGaps(updatedCS.Enrichments, target.ID)
 		}
 		var cp *types.AnalysisBaseline
@@ -1001,15 +1015,21 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 		}, nil
 	}
 
-	gaps, cmpWarnings := collab.CompareBaselineToImplementation(collab.BaselineGapInput{
-		Baseline:         *target,
-		ImplementedFiles: implementedFiles,
-		ExistingFindings: existingEnrichments,
-		MissingItemIDs:   missingIDs,
-		GapRationales:    gapRationales,
-		SnapshotSHA:      snapshotSHA,
-		Now:              now,
-	})
+	var (
+		gaps        []types.FindingEnrichment
+		cmpWarnings []string
+	)
+	if len(missingIDs) > 0 {
+		gaps, cmpWarnings = collab.CompareBaselineToImplementation(collab.BaselineGapInput{
+			Baseline:         *target,
+			ImplementedFiles: scan.LiveCodeFiles,
+			ExistingFindings: existingEnrichments,
+			MissingItemIDs:   missingIDs,
+			GapRationales:    gapRationales,
+			SnapshotSHA:      snapshotSHA,
+			Now:              now,
+		})
+	}
 	warnings = appendUniqueWarnings(warnings, cmpWarnings...)
 	var cp *types.AnalysisBaseline
 	if detailMode == "full" {
@@ -1095,102 +1115,2054 @@ func readWorkspaceTextFull(sb *sandbox.Sandbox, relPath string, maxBytes int) (s
 	return out.String(), nil
 }
 
-func collectWorkspaceImplementationCorpus(sb *sandbox.Sandbox, requirementsSource string) ([]string, string) {
+// BaselineCoverageOutcome classifies baseline requirement live-code coverage strictly
+// across four mutually exclusive outcomes (F-006).
+type BaselineCoverageOutcome string
+
+const (
+	BaselineCoverageImplemented          BaselineCoverageOutcome = "implemented_in_live_code"
+	BaselineCoverageCandidateMatchOnly   BaselineCoverageOutcome = "candidate_match_only"
+	BaselineCoverageNoQualifyingMatch    BaselineCoverageOutcome = "no_qualifying_match_advisory"
+	BaselineCoverageInsufficientCoverage BaselineCoverageOutcome = "insufficient_coverage"
+)
+
+// BaselineItemCoverageResult summarizes the 4-outcome live-code evaluation of a single
+// BaselineRequirementItem.
+type BaselineItemCoverageResult struct {
+	ItemID           string
+	RequirementClass types.RequirementClass
+	Outcome          BaselineCoverageOutcome
+	MatchedCriteria  []string
+	MissingCriteria  []string
+	MatchedLiveFiles []string
+	MatchedNonLive   []string
+	Rationale        string
+}
+
+type liveCodeFunc struct {
+	name          string
+	bodyTokens    map[string]bool
+	lowerBodyText string
+}
+
+type liveCodeUnit struct {
+	relPath       string
+	lowerPath     string
+	execTokens    map[string]bool
+	lowerExecCode string
+	funcs         []liveCodeFunc
+}
+
+// BaselineCoverageScan holds read-only, comment/stub/doc/test-stripped workspace evidence
+// plus deterministic completeness flags for the 4-outcome baseline coverage evaluator.
+type BaselineCoverageScan struct {
+	LiveCodeFiles    []string
+	liveUnits        []liveCodeUnit
+	liveTokenGlobal  map[string]bool
+	liveBodyGlobal   string
+	nonLiveCorpus    string
+	nonLiveTokens    map[string]bool
+	Truncated        bool
+	SizeCapHit       bool
+	DeniedExcluded   bool
+	ReadErrors       int
+	Incomplete       bool
+	IncompleteReason string
+}
+
+const (
+	defaultBaselineScanMaxFiles    = 500
+	maxBaselineScanFileBytes       = 512 * 1024
+	maxBaselineScanTotalBytes      = 4 * 1024 * 1024
+)
+
+var todoStubLineRe = regexp.MustCompile(`(?i)\b(todo|fixme|xxx|not[ _]?implemented|unimplemented!|todo!|notimplementederror)\b`)
+
+// CollectBaselineCoverageScan walks sb read-only without mutating disk or cache and separates
+// stripped live executable source code from comments, docstrings, TODO/stub bodies, tests, docs,
+// and extra non-live text (such as PlanText).
+func CollectBaselineCoverageScan(
+	sb *sandbox.Sandbox,
+	requirementsSource string,
+	maxFiles int,
+	extraNonLiveCorpus ...string,
+) BaselineCoverageScan {
+	var scan BaselineCoverageScan
+	scan.liveTokenGlobal = map[string]bool{}
+	scan.nonLiveTokens = map[string]bool{}
+
+	var nonLiveBuf strings.Builder
+	for _, extra := range extraNonLiveCorpus {
+		if t := strings.TrimSpace(extra); t != "" {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(strings.ToLower(t))
+		}
+	}
+
 	if sb == nil {
-		return nil, ""
+		scan.Incomplete = true
+		scan.IncompleteReason = "workspace sandbox is nil; coverage cannot be established"
+		scan.nonLiveCorpus = nonLiveBuf.String()
+		scan.nonLiveTokens = tokenizeCoverageCorpus(scan.nonLiveCorpus)
+		return scan
 	}
-	files, err := sb.GlobFiles("**/*")
-	if err != nil || len(files) == 0 {
-		return nil, ""
+
+	if maxFiles <= 0 {
+		maxFiles = defaultBaselineScanMaxFiles
 	}
-	sort.Strings(files)
+	entries, stats, walkErr := sb.WalkWorkspaceFilesWithStats(maxFiles)
+	if walkErr != nil {
+		scan.ReadErrors++
+		scan.Incomplete = true
+		scan.IncompleteReason = fmt.Sprintf("workspace walk failed (%v); coverage incomplete", walkErr)
+	}
+	if stats.TruncatedByBudget {
+		scan.Truncated = true
+		scan.Incomplete = true
+		if scan.IncompleteReason == "" {
+			scan.IncompleteReason = fmt.Sprintf("workspace scan hit %d-file cap; coverage incomplete", maxFiles)
+		}
+	}
+	if stats.ObservedDeniedCount > 0 || stats.DeniedSubtreePruned {
+		scan.DeniedExcluded = true
+		scan.Incomplete = true
+		if scan.IncompleteReason == "" {
+			scan.IncompleteReason = "workspace scan excluded files/directories matching active deny policy; coverage incomplete"
+		}
+	}
+
 	reqSrcNorm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(requirementsSource)), "./")
+	var liveGlobalBuf strings.Builder
+	var totalBytesRead int64
 
-	var implFiles []string
-	var corpus strings.Builder
-	const maxCorpusBytes = 512 * 1024
-	const maxFilesRead = 48
-
-	filesRead := 0
-	for _, f := range files {
-		slashed := filepath.ToSlash(strings.TrimSpace(f))
+	for _, ent := range entries {
+		slashed := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(ent.RelPath)), "./")
 		if slashed == "" || sb.IsSensitivePath(slashed) {
+			if slashed != "" && sb.IsSensitivePath(slashed) {
+				scan.DeniedExcluded = true
+				scan.Incomplete = true
+			}
 			continue
 		}
 		if reqSrcNorm != "" && (slashed == reqSrcNorm || strings.EqualFold(slashed, reqSrcNorm)) {
 			continue
 		}
-		implFiles = append(implFiles, slashed)
-		corpus.WriteByte('\n')
-		corpus.WriteString(strings.ToLower(slashed))
-		if filesRead < maxFilesRead && corpus.Len() < maxCorpusBytes {
-			if txt, rerr := readWorkspaceTextFull(sb, slashed, 64*1024); rerr == nil {
-				corpus.WriteByte('\n')
-				corpus.WriteString(strings.ToLower(txt))
-				filesRead++
+
+		isDoc := isBaselineNonLiveDocPath(slashed)
+		isTest := isBaselineTestOrFixturePath(slashed)
+		isCode := isBaselineSourceCodePath(slashed)
+		if !isDoc && !isTest && !isCode {
+			continue
+		}
+
+		if ent.Size > maxBaselineScanFileBytes || totalBytesRead >= maxBaselineScanTotalBytes {
+			scan.SizeCapHit = true
+			scan.Incomplete = true
+			if scan.IncompleteReason == "" {
+				scan.IncompleteReason = fmt.Sprintf("workspace scan hit byte cap scanning %q; coverage incomplete", slashed)
+			}
+			continue
+		}
+
+		raw, _, normRel, tooLarge, rerr := sb.ReadWorkspaceBytesLimited(slashed, maxBaselineScanFileBytes)
+		if rerr != nil {
+			scan.ReadErrors++
+			scan.Incomplete = true
+			if scan.IncompleteReason == "" {
+				scan.IncompleteReason = fmt.Sprintf("workspace scan failed reading %q; coverage incomplete", slashed)
+			}
+			continue
+		}
+		if tooLarge {
+			scan.SizeCapHit = true
+			scan.Incomplete = true
+			if scan.IncompleteReason == "" {
+				scan.IncompleteReason = fmt.Sprintf("workspace file %q exceeded scan byte cap; coverage incomplete", slashed)
+			}
+			continue
+		}
+		totalBytesRead += int64(len(raw))
+		if normRel != "" {
+			slashed = normRel
+		}
+
+		redacted, _ := sandbox.RedactSecrets(string(raw))
+		if isDoc || isTest || isGeneratedSourceHeader(redacted) {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(strings.ToLower(slashed))
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(strings.ToLower(redacted))
+			continue
+		}
+
+		execText, nonLivePart, funcs := extractLiveExecutableCode(slashed, []byte(redacted))
+		if strings.TrimSpace(nonLivePart) != "" {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(strings.ToLower(slashed))
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(strings.ToLower(nonLivePart))
+		}
+		if strings.TrimSpace(execText) == "" && len(funcs) == 0 {
+			// File contained only package/imports/comments/stubs.
+			scan.LiveCodeFiles = append(scan.LiveCodeFiles, slashed)
+			continue
+		}
+
+		scan.LiveCodeFiles = append(scan.LiveCodeFiles, slashed)
+		lowerExec := strings.ToLower(execText)
+		unitTokens := tokenizeCoverageCorpus(lowerExec)
+		for tok := range unitTokens {
+			scan.liveTokenGlobal[tok] = true
+		}
+		liveGlobalBuf.WriteByte('\n')
+		liveGlobalBuf.WriteString(lowerExec)
+
+		scan.liveUnits = append(scan.liveUnits, liveCodeUnit{
+			relPath:       slashed,
+			lowerPath:     strings.ToLower(slashed),
+			execTokens:    unitTokens,
+			lowerExecCode: lowerExec,
+			funcs:         funcs,
+		})
+	}
+
+	sort.Strings(scan.LiveCodeFiles)
+	scan.liveBodyGlobal = liveGlobalBuf.String()
+	scan.nonLiveCorpus = nonLiveBuf.String()
+	scan.nonLiveTokens = tokenizeCoverageCorpus(scan.nonLiveCorpus)
+	return scan
+}
+
+func isBaselineNonLiveDocPath(relSlash string) bool {
+	lower := strings.ToLower(strings.TrimSpace(relSlash))
+	base := path.Base(lower)
+	ext := path.Ext(lower)
+	switch ext {
+	case ".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".org",
+		".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".conf",
+		".xml", ".csv", ".lock", ".sum", ".mod":
+		return true
+	}
+	for _, prefix := range []string{"readme", "changelog", "license", "todo", "spec", "prd", "design", "notes", "plan"} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	for _, dir := range strings.Split(lower, "/") {
+		if dir == "docs" || dir == "doc" {
+			return true
+		}
+	}
+	return false
+}
+
+func isBaselineTestOrFixturePath(relSlash string) bool {
+	lower := strings.ToLower(strings.TrimSpace(relSlash))
+	base := path.Base(lower)
+	if strings.HasSuffix(base, "_test.go") ||
+		strings.Contains(base, ".test.") ||
+		strings.Contains(base, ".spec.") ||
+		strings.HasPrefix(base, "test_") ||
+		strings.Contains(base, "_test.") ||
+		strings.Contains(base, "_mock.") ||
+		strings.HasPrefix(base, "mock_") ||
+		strings.Contains(base, ".mock.") {
+		return true
+	}
+	for _, seg := range strings.Split(lower, "/") {
+		switch seg {
+		case "test", "tests", "__tests__", "__mocks__", "testdata", "fixtures", "mocks":
+			return true
+		}
+	}
+	return false
+}
+
+func isBaselineSourceCodePath(relSlash string) bool {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(relSlash)))
+	switch ext {
+	case ".go", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+		".rs", ".java", ".kt", ".cs", ".rb", ".php", ".c", ".cc", ".cpp",
+		".h", ".hpp", ".swift", ".scala", ".sql":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGeneratedSourceHeader(src string) bool {
+	limit := len(src)
+	if limit > 512 {
+		limit = 512
+	}
+	head := strings.ToLower(src[:limit])
+	return strings.Contains(head, "do not edit") && strings.Contains(head, "code generated")
+}
+
+func extractLiveExecutableCode(relSlash string, raw []byte) (execCode string, nonLive string, funcs []liveCodeFunc) {
+	lower := strings.ToLower(relSlash)
+	if strings.HasSuffix(lower, ".go") {
+		if e, nl, f, ok := extractGoLiveExecutableCode(relSlash, raw); ok {
+			return e, nl, f
+		}
+	}
+	if strings.HasSuffix(lower, ".py") {
+		return extractPythonLiveExecutableCode(string(raw))
+	}
+	return extractGenericLiveExecutableCode(string(raw))
+}
+
+func extractGoLiveExecutableCode(relSlash string, raw []byte) (string, string, []liveCodeFunc, bool) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, relSlash, raw, parser.ParseComments)
+	if err != nil || file == nil {
+		return "", "", nil, false
+	}
+
+	var nonLiveBuf strings.Builder
+	for _, cg := range file.Comments {
+		if cg != nil {
+			nonLiveBuf.WriteString(cg.Text())
+			nonLiveBuf.WriteByte('\n')
+		}
+	}
+
+	srcStr := string(raw)
+	offsetOf := func(p token.Pos) int {
+		if !p.IsValid() {
+			return -1
+		}
+		off := fset.Position(p).Offset
+		if off < 0 || off > len(srcStr) {
+			return -1
+		}
+		return off
+	}
+
+	var liveBuf strings.Builder
+	var liveFuncs []liveCodeFunc
+
+	appendLiveFuncBody := func(sigName string, body *ast.BlockStmt, fullDeclText string) {
+		if body == nil || isGoBlockStub(body, srcStr, fset) {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(fullDeclText)
+			return
+		}
+		bodyStart := offsetOf(body.Pos())
+		bodyEnd := offsetOf(body.End())
+		if bodyStart < 0 || bodyEnd <= bodyStart {
+			return
+		}
+		strippedBody, removedTodo := stripGoBlockCommentsAndTodoLines(srcStr[bodyStart:bodyEnd])
+		if strings.TrimSpace(removedTodo) != "" {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(removedTodo)
+		}
+		if strings.TrimSpace(strippedBody) == "" || isBraceBlockTrivial(strippedBody) {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(fullDeclText)
+			return
+		}
+		lowerBody := strings.ToLower(strippedBody)
+		liveBuf.WriteByte('\n')
+		if sigName != "" {
+			liveBuf.WriteString("func ")
+			liveBuf.WriteString(sigName)
+			liveBuf.WriteByte(' ')
+		}
+		liveBuf.WriteString(strippedBody)
+		liveFuncs = append(liveFuncs, liveCodeFunc{
+			name:          sigName,
+			bodyTokens:    tokenizeCoverageCorpus(lowerBody),
+			lowerBodyText: lowerBody,
+		})
+	}
+
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			start := offsetOf(d.Pos())
+			end := offsetOf(d.End())
+			if start < 0 || end <= start {
+				continue
+			}
+			fullDeclText := srcStr[start:end]
+			sigName := ""
+			if d.Name != nil {
+				sigName = d.Name.Name
+			}
+			if isGoFuncStub(d, srcStr, fset) {
+				nonLiveBuf.WriteByte('\n')
+				nonLiveBuf.WriteString(fullDeclText)
+				continue
+			}
+			appendLiveFuncBody(sigName, d.Body, fullDeclText)
+
+		case *ast.GenDecl:
+			if d.Tok == token.IMPORT {
+				continue
+			}
+			start := offsetOf(d.Pos())
+			end := offsetOf(d.End())
+			if start < 0 || end <= start {
+				continue
+			}
+			fullDeclText := srcStr[start:end]
+			// Standalone type/interface/struct declarations and non-executable const/var
+			// declarations are candidate matches only, never live executable implementations.
+			if d.Tok == token.TYPE || d.Tok == token.CONST {
+				nonLiveBuf.WriteByte('\n')
+				nonLiveBuf.WriteString(fullDeclText)
+				continue
+			}
+			// For var declarations, only qualifying non-stub FuncLit initializers count as
+			// live executable units; everything else stays in candidateTokens (nonLiveBuf).
+			extractedFuncLit := false
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, val := range vs.Values {
+					fl, ok := val.(*ast.FuncLit)
+					if !ok {
+						continue
+					}
+					specStart := offsetOf(vs.Pos())
+					specEnd := offsetOf(vs.End())
+					specText := fullDeclText
+					if specStart >= 0 && specEnd > specStart {
+						specText = srcStr[specStart:specEnd]
+					}
+					sigName := ""
+					if i < len(vs.Names) && vs.Names[i] != nil && vs.Names[i].Name != "_" {
+						sigName = vs.Names[i].Name
+					}
+					if sigName == "" || isGoBlockStub(fl.Body, srcStr, fset) {
+						nonLiveBuf.WriteByte('\n')
+						nonLiveBuf.WriteString(specText)
+						continue
+					}
+					appendLiveFuncBody(sigName, fl.Body, specText)
+					extractedFuncLit = true
+				}
+			}
+			if !extractedFuncLit {
+				nonLiveBuf.WriteByte('\n')
+				nonLiveBuf.WriteString(fullDeclText)
 			}
 		}
 	}
-	return implFiles, corpus.String()
+
+	return liveBuf.String(), nonLiveBuf.String(), liveFuncs, true
 }
 
-func evaluateBaselineCoverage(
-	items []types.BaselineRequirementItem,
-	implementedFiles []string,
-	lowerCorpus string,
-	sess *persistence.Session,
-	existing map[string]types.FindingEnrichment,
-) ([]string, map[string]string) {
-	if len(items) == 0 {
-		return nil, nil
+func isGoFuncStub(fn *ast.FuncDecl, srcStr string, fset *token.FileSet) bool {
+	if fn == nil || fn.Body == nil {
+		return true
 	}
+	return isGoBlockStub(fn.Body, srcStr, fset)
+}
 
-	var corpusBuf strings.Builder
-	corpusBuf.WriteString(lowerCorpus)
-	if sess != nil {
-		if txt := strings.TrimSpace(sess.Request.PlanText); txt != "" {
-			corpusBuf.WriteByte('\n')
-			corpusBuf.WriteString(strings.ToLower(txt))
+func isGoBlockStub(body *ast.BlockStmt, srcStr string, fset *token.FileSet) bool {
+	if body == nil || len(body.List) == 0 {
+		return true
+	}
+	if len(body.List) == 1 {
+		switch stmt := body.List[0].(type) {
+		case *ast.ReturnStmt:
+			if isTrivialGoReturnStmt(stmt) {
+				return true
+			}
+		case *ast.ExprStmt:
+			if isStubPanicCall(stmt.X) {
+				return true
+			}
+		case *ast.AssignStmt:
+			if isBlankOnlyGoAssign(stmt) {
+				return true
+			}
+		case *ast.EmptyStmt:
+			return true
 		}
 	}
-	fullLower := corpusBuf.String()
+	// If every statement in the body is trivial blank assign, empty stmt, or trivial return/panic stub, treat as stub.
+	allTrivial := true
+	for _, st := range body.List {
+		switch stmt := st.(type) {
+		case *ast.ReturnStmt:
+			if !isTrivialGoReturnStmt(stmt) {
+				allTrivial = false
+			}
+		case *ast.AssignStmt:
+			if !isBlankOnlyGoAssign(stmt) {
+				allTrivial = false
+			}
+		case *ast.ExprStmt:
+			if !isStubPanicCall(stmt.X) {
+				allTrivial = false
+			}
+		case *ast.EmptyStmt:
+			// trivial
+		default:
+			allTrivial = false
+		}
+		if !allTrivial {
+			break
+		}
+	}
+	if allTrivial {
+		return true
+	}
+	// Check if stripped body contains no real statements after removing TODO lines.
+	bodyStart := fset.Position(body.Pos()).Offset
+	bodyEnd := fset.Position(body.End()).Offset
+	if bodyStart >= 0 && bodyEnd > bodyStart && bodyEnd <= len(srcStr) {
+		stripped, _ := stripGoBlockCommentsAndTodoLines(srcStr[bodyStart:bodyEnd])
+		if isBraceBlockTrivial(stripped) {
+			return true
+		}
+	}
+	return false
+}
 
-	var missingIDs []string
-	rationales := map[string]string{}
+func isStubMarkerString(s string) bool {
+	msg := strings.ToLower(s)
+	return strings.Contains(msg, "not implemented") ||
+		strings.Contains(msg, "not_implemented") ||
+		strings.Contains(msg, "todo") ||
+		strings.Contains(msg, "stub") ||
+		strings.Contains(msg, "unimplemented")
+}
 
-	for _, item := range items {
-		covered := false
-		if len(implementedFiles) > 0 && strings.TrimSpace(fullLower) != "" {
-			idLower := strings.ToLower(strings.TrimSpace(item.ID))
-			if idLower != "" && strings.Contains(fullLower, idLower) {
-				covered = true
+func isStubErrorExpr(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	for {
+		switch x := expr.(type) {
+		case *ast.ParenExpr:
+			expr = x.X
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				expr = x.X
+				continue
+			}
+			return false
+		default:
+			goto doneUnwrap
+		}
+	}
+doneUnwrap:
+	switch v := expr.(type) {
+	case *ast.Ident:
+		low := strings.ToLower(v.Name)
+		return strings.Contains(low, "notimplemented") ||
+			strings.Contains(low, "not_implemented") ||
+			strings.Contains(low, "unimplemented") ||
+			strings.Contains(low, "todo")
+	case *ast.SelectorExpr:
+		if v.Sel == nil {
+			return false
+		}
+		low := strings.ToLower(v.Sel.Name)
+		return strings.Contains(low, "notimplemented") ||
+			strings.Contains(low, "not_implemented") ||
+			strings.Contains(low, "unimplemented") ||
+			strings.Contains(low, "todo")
+	case *ast.CallExpr:
+		isErrCtor := false
+		switch fn := v.Fun.(type) {
+		case *ast.SelectorExpr:
+			if fn.Sel != nil {
+				selLow := strings.ToLower(fn.Sel.Name)
+				if selLow == "new" || strings.Contains(selLow, "error") {
+					isErrCtor = true
+				}
+			}
+		case *ast.Ident:
+			idLow := strings.ToLower(fn.Name)
+			if strings.Contains(idLow, "error") {
+				isErrCtor = true
+			}
+		}
+		if !isErrCtor {
+			return false
+		}
+		for _, arg := range v.Args {
+			if lit, ok := arg.(*ast.BasicLit); ok && lit.Kind == token.STRING && isStubMarkerString(lit.Value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTrivialGoReturnStmt(ret *ast.ReturnStmt) bool {
+	if ret == nil {
+		return true
+	}
+	if len(ret.Results) == 0 {
+		return true
+	}
+	for _, r := range ret.Results {
+		if isStubErrorExpr(r) {
+			return true
+		}
+	}
+	for _, r := range ret.Results {
+		switch v := r.(type) {
+		case *ast.Ident:
+			if v.Name != "nil" && v.Name != "true" && v.Name != "false" && v.Name != "err" {
+				return false
+			}
+		case *ast.BasicLit:
+			if v.Value != `""` && v.Value != "``" && v.Value != "0" && v.Value != "0.0" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isBlankOnlyGoAssign(as *ast.AssignStmt) bool {
+	if as == nil || len(as.Lhs) == 0 {
+		return false
+	}
+	for _, l := range as.Lhs {
+		id, ok := l.(*ast.Ident)
+		if !ok || id.Name != "_" {
+			return false
+		}
+	}
+	return true
+}
+
+func isStubPanicCall(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok || id.Name != "panic" || len(call.Args) == 0 {
+		return false
+	}
+	if lit, ok := call.Args[0].(*ast.BasicLit); ok {
+		return isStubMarkerString(lit.Value)
+	}
+	return isStubErrorExpr(call.Args[0])
+}
+
+func stripGoBlockCommentsAndTodoLines(text string) (kept string, stripped string) {
+	cleaned, comments := stripCLikeCommentsAndDocstrings(text)
+	var keepBuf, dropBuf strings.Builder
+	dropBuf.WriteString(comments)
+	for _, line := range strings.Split(cleaned, "\n") {
+		if todoStubLineRe.MatchString(line) {
+			dropBuf.WriteByte('\n')
+			dropBuf.WriteString(line)
+			continue
+		}
+		if keepBuf.Len() > 0 {
+			keepBuf.WriteByte('\n')
+		}
+		keepBuf.WriteString(line)
+	}
+	return keepBuf.String(), dropBuf.String()
+}
+
+func isBraceBlockTrivial(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	trimmed = strings.TrimPrefix(trimmed, "{")
+	trimmed = strings.TrimSuffix(trimmed, "}")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" || trimmed == ";" {
+		return true
+	}
+	switch strings.ToLower(trimmed) {
+	case "return", "return;", "return nil", "return nil;", "return err", "return err;", "return null", "return null;", "return none", "return none;", "return undefined", "return undefined;", "pass", "...":
+		return true
+	}
+	return false
+}
+
+var (
+	pyDefLineRe          = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	pyClassLineRe        = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
+	pyImportLineRe       = regexp.MustCompile(`^(?:import\s+|from\s+\S+\s+import\s+)`)
+	genericImportLineRe  = regexp.MustCompile(`^import\s+(?:type\s+)?(?:[*{"']|[A-Za-z_$])`)
+	genericAmbientDeclRe = regexp.MustCompile(`(?i)^(?:export\s+)?(?:default\s+)?declare\s+(?:global\b|(?:abstract\s+)?class\b|(?:const\s+)?enum\b|(?:async\s+)?function\b|const\b|let\b|var\b|namespace\b|module\b|interface\b|type\b)`)
+	genericAmbientBlkRe  = regexp.MustCompile(`(?i)^(?:export\s+)?(?:default\s+)?declare\s+(?:global\b|(?:abstract\s+)?class\b|(?:const\s+)?enum\b|namespace\b|module\b|interface\b)`)
+	genericInterfaceRe   = regexp.MustCompile(`(?i)^(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|internal\s+)?interface\s+[A-Za-z_$][A-Za-z0-9_$]*\b`)
+	genericTypeAliasRe   = regexp.MustCompile(`(?i)^(?:export\s+)?type\s+[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[^=]*>)?\s*=`)
+	genericClassDeclRe   = regexp.MustCompile(`(?i)^(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|internal\s+)?(?:abstract\s+)?class\s+[A-Za-z_$][A-Za-z0-9_$]*\b`)
+	genericFuncKwDeclRe  = regexp.MustCompile(`(?i)^(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|internal\s+|override\s+|pub(?:\([^)]*\))?\s+)?(?:static\s+)?(?:readonly\s+)?(?:async\s+)?(?:(?:abstract\s+(?:async\s+)?(?:function\s+|get\s+|set\s+)?[A-Za-z_$][A-Za-z0-9_$]*)|(?:function\s*\*?\s*[A-Za-z_$][A-Za-z0-9_$]*)|(?:fn\s+[A-Za-z_][A-Za-z0-9_]*))\b`)
+	genericMethodDeclRe  = regexp.MustCompile(`^(?:(?:public|private|protected|internal|override|static|readonly|async)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^()]*>\s*)?\(`)
+	genericModifierKwRe  = regexp.MustCompile(`^(?:public|private|protected|internal|override|abstract)\b`)
+)
+
+func countLeadingIndent(line string) int {
+	n := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			n++
+		case '\t':
+			n += 4
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+func isPythonStubStatement(stmt string) bool {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(stmt), ";"))
+	if trimmed == "" {
+		return true
+	}
+	if todoStubLineRe.MatchString(trimmed) {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "pass", "...", "return", "return none":
+		return true
+	}
+	return strings.HasPrefix(lower, "raise notimplementederror")
+}
+
+func isPythonBlockAllStub(stmts []string) bool {
+	for _, rawLine := range stmts {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		for _, part := range strings.Split(trimmed, ";") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			if !isPythonStubStatement(p) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// findPythonHeaderColon returns the index of the header-terminating ':' in header
+// (outside parentheses/brackets/braces and quotes, and after ')' when requireCloseParen is true).
+func findPythonHeaderColon(header string, requireCloseParen bool) int {
+	depth := 0
+	seenCloseParen := !requireCloseParen
+	inQuote := byte(0)
+	for i := 0; i < len(header); i++ {
+		c := header[i]
+		if inQuote != 0 {
+			if c == '\\' && i+1 < len(header) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			inQuote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+				if c == ')' && depth == 0 {
+					seenCloseParen = true
+				}
+			}
+		case ':':
+			if depth == 0 && seenCloseParen {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func extractPythonLines(lines []string, liveBuf, nonLiveBuf *strings.Builder, liveFuncs *[]liveCodeFunc) {
+	var pendingDecorators []string
+	flushDecoratorsTo := func(dst *strings.Builder) {
+		for _, dec := range pendingDecorators {
+			dst.WriteByte('\n')
+			dst.WriteString(dec)
+		}
+		pendingDecorators = nil
+	}
+
+	i := 0
+	for i < len(lines) {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(trimmed, "@") {
+			pendingDecorators = append(pendingDecorators, line)
+			i++
+			continue
+		}
+		if pyImportLineRe.MatchString(trimmed) {
+			flushDecoratorsTo(nonLiveBuf)
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(line)
+			i++
+			continue
+		}
+
+		if m := pyDefLineRe.FindStringSubmatch(trimmed); m != nil {
+			funcName := m[1]
+			defIndent := countLeadingIndent(line)
+			headerLines := []string{line}
+			headerJoined := line
+			colonIdx := findPythonHeaderColon(headerJoined, true)
+			j := i + 1
+			for colonIdx < 0 && j < len(lines) {
+				headerLines = append(headerLines, lines[j])
+				headerJoined += "\n" + lines[j]
+				colonIdx = findPythonHeaderColon(headerJoined, true)
+				j++
+			}
+			inlineBody := ""
+			if colonIdx >= 0 && colonIdx+1 < len(headerJoined) {
+				inlineBody = strings.TrimSpace(headerJoined[colonIdx+1:])
+			}
+			var bodyLines []string
+			if inlineBody != "" {
+				bodyLines = []string{inlineBody}
 			} else {
-				keywords := extractCoverageKeywords(item.Title, item.AcceptanceCriteria)
-				if len(keywords) > 0 {
-					matched := 0
-					for _, kw := range keywords {
-						if strings.Contains(fullLower, kw) {
-							matched++
+				for j < len(lines) {
+					bt := strings.TrimSpace(lines[j])
+					if bt == "" {
+						j++
+						continue
+					}
+					if countLeadingIndent(lines[j]) <= defIndent {
+						break
+					}
+					bodyLines = append(bodyLines, lines[j])
+					j++
+				}
+			}
+
+			if isPythonBlockAllStub(bodyLines) {
+				flushDecoratorsTo(nonLiveBuf)
+				for _, hl := range headerLines {
+					nonLiveBuf.WriteByte('\n')
+					nonLiveBuf.WriteString(hl)
+				}
+				if inlineBody == "" {
+					for _, bl := range bodyLines {
+						nonLiveBuf.WriteByte('\n')
+						nonLiveBuf.WriteString(bl)
+					}
+				}
+				i = j
+				continue
+			}
+
+			// Qualifying non-stub Python function: emit header + non-stub body lines to liveBuf.
+			var keptBody strings.Builder
+			flushDecoratorsTo(liveBuf)
+			for _, hl := range headerLines {
+				liveBuf.WriteByte('\n')
+				liveBuf.WriteString(hl)
+			}
+			if inlineBody != "" {
+				keptBody.WriteString(inlineBody)
+			} else {
+				for _, bl := range bodyLines {
+					if isPythonStubStatement(bl) {
+						nonLiveBuf.WriteByte('\n')
+						nonLiveBuf.WriteString(bl)
+						continue
+					}
+					liveBuf.WriteByte('\n')
+					liveBuf.WriteString(bl)
+					if keptBody.Len() > 0 {
+						keptBody.WriteByte('\n')
+					}
+					keptBody.WriteString(bl)
+				}
+			}
+			lowerBody := strings.ToLower(keptBody.String())
+			*liveFuncs = append(*liveFuncs, liveCodeFunc{
+				name:          funcName,
+				bodyTokens:    tokenizeCoverageCorpus(lowerBody),
+				lowerBodyText: lowerBody,
+			})
+			i = j
+			continue
+		}
+
+		if pyClassLineRe.MatchString(trimmed) {
+			classIndent := countLeadingIndent(line)
+			headerLines := []string{line}
+			headerJoined := line
+			colonIdx := findPythonHeaderColon(headerJoined, false)
+			j := i + 1
+			for colonIdx < 0 && j < len(lines) {
+				headerLines = append(headerLines, lines[j])
+				headerJoined += "\n" + lines[j]
+				colonIdx = findPythonHeaderColon(headerJoined, false)
+				j++
+			}
+			inlineBody := ""
+			if colonIdx >= 0 && colonIdx+1 < len(headerJoined) {
+				inlineBody = strings.TrimSpace(headerJoined[colonIdx+1:])
+			}
+			var bodyLines []string
+			if inlineBody != "" {
+				bodyLines = []string{inlineBody}
+			} else {
+				for j < len(lines) {
+					bt := strings.TrimSpace(lines[j])
+					if bt == "" {
+						j++
+						continue
+					}
+					if countLeadingIndent(lines[j]) <= classIndent {
+						break
+					}
+					bodyLines = append(bodyLines, lines[j])
+					j++
+				}
+			}
+
+			var subLive, subNonLive strings.Builder
+			var subFuncs []liveCodeFunc
+			extractPythonLines(bodyLines, &subLive, &subNonLive, &subFuncs)
+			if strings.TrimSpace(subLive.String()) == "" && len(subFuncs) == 0 {
+				flushDecoratorsTo(nonLiveBuf)
+				for _, hl := range headerLines {
+					nonLiveBuf.WriteByte('\n')
+					nonLiveBuf.WriteString(hl)
+				}
+				if subNonLive.Len() > 0 {
+					nonLiveBuf.WriteString(subNonLive.String())
+				} else if inlineBody == "" {
+					for _, bl := range bodyLines {
+						nonLiveBuf.WriteByte('\n')
+						nonLiveBuf.WriteString(bl)
+					}
+				}
+			} else {
+				flushDecoratorsTo(liveBuf)
+				for _, hl := range headerLines {
+					liveBuf.WriteByte('\n')
+					liveBuf.WriteString(hl)
+				}
+				liveBuf.WriteString(subLive.String())
+				if subNonLive.Len() > 0 {
+					nonLiveBuf.WriteString(subNonLive.String())
+				}
+				*liveFuncs = append(*liveFuncs, subFuncs...)
+			}
+			i = j
+			continue
+		}
+
+		flushDecoratorsTo(liveBuf)
+		if isPythonStubStatement(trimmed) {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(line)
+			i++
+			continue
+		}
+		liveBuf.WriteByte('\n')
+		liveBuf.WriteString(line)
+		i++
+	}
+	flushDecoratorsTo(nonLiveBuf)
+}
+
+func extractPythonLiveExecutableCode(src string) (string, string, []liveCodeFunc) {
+	cleaned, comments := stripCLikeCommentsAndDocstrings(src)
+	var liveBuf strings.Builder
+	var nonLiveBuf strings.Builder
+	var liveFuncs []liveCodeFunc
+	nonLiveBuf.WriteString(comments)
+	extractPythonLines(strings.Split(cleaned, "\n"), &liveBuf, &nonLiveBuf, &liveFuncs)
+	live := liveBuf.String()
+	if strings.TrimSpace(live) == "" || isBraceBlockTrivial(live) {
+		if strings.TrimSpace(live) != "" {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(live)
+		}
+		return "", nonLiveBuf.String(), nil
+	}
+	return live, nonLiveBuf.String(), liveFuncs
+}
+
+func extractGenericLiveExecutableCode(src string) (string, string, []liveCodeFunc) {
+	cleaned, comments := stripCLikeCommentsAndDocstrings(src)
+	var liveBuf strings.Builder
+	var nonLiveBuf strings.Builder
+	var liveFuncs []liveCodeFunc
+	nonLiveBuf.WriteString(comments)
+
+	lines := strings.Split(cleaned, "\n")
+	for i := 0; i < len(lines); {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			i++
+			continue
+		}
+		// Handle Python-style def blocks even if passed through generic extraction.
+		if pyDefLineRe.MatchString(trimmed) {
+			defIndent := countLeadingIndent(line)
+			endIdx := i + 1
+			colonIdx := findPythonHeaderColon(line, true)
+			headerJoined := line
+			for colonIdx < 0 && endIdx < len(lines) {
+				headerJoined += "\n" + lines[endIdx]
+				colonIdx = findPythonHeaderColon(headerJoined, true)
+				endIdx++
+			}
+			inlineBody := ""
+			if colonIdx >= 0 && colonIdx+1 < len(headerJoined) {
+				inlineBody = strings.TrimSpace(headerJoined[colonIdx+1:])
+			}
+			if inlineBody == "" {
+				for endIdx < len(lines) {
+					bt := strings.TrimSpace(lines[endIdx])
+					if bt != "" && countLeadingIndent(lines[endIdx]) <= defIndent {
+						break
+					}
+					endIdx++
+				}
+			}
+			extractPythonLines(lines[i:endIdx], &liveBuf, &nonLiveBuf, &liveFuncs)
+			i = endIdx
+			continue
+		}
+
+		// Route static import declarations to candidateTokens (nonLiveBuf) only.
+		if genericImportLineRe.MatchString(trimmed) {
+			endIdx, endCol := scanGenericDeclStatement(lines, i, false)
+			appendGenericSpan(&nonLiveBuf, lines, i, endIdx, endCol)
+			i = advanceGenericLineCursor(lines, endIdx, endCol)
+			continue
+		}
+
+		// Route ambient TypeScript declarations (declare function/const/let/var/class/namespace/module/enum/type/interface/global)
+		// strictly to candidateTokens (nonLiveBuf), never liveBuf.
+		if genericAmbientDeclRe.MatchString(trimmed) {
+			stopOnBrace := genericAmbientBlkRe.MatchString(trimmed)
+			endIdx, endCol := scanGenericDeclStatement(lines, i, stopOnBrace)
+			appendGenericSpan(&nonLiveBuf, lines, i, endIdx, endCol)
+			i = advanceGenericLineCursor(lines, endIdx, endCol)
+			continue
+		}
+
+		// Route standalone interface declarations and TypeScript type aliases strictly to nonLiveBuf.
+		if genericInterfaceRe.MatchString(trimmed) {
+			endIdx, endCol := scanGenericDeclStatement(lines, i, true)
+			appendGenericSpan(&nonLiveBuf, lines, i, endIdx, endCol)
+			i = advanceGenericLineCursor(lines, endIdx, endCol)
+			continue
+		}
+		if genericTypeAliasRe.MatchString(trimmed) {
+			endIdx, endCol := scanGenericDeclStatement(lines, i, false)
+			appendGenericSpan(&nonLiveBuf, lines, i, endIdx, endCol)
+			i = advanceGenericLineCursor(lines, endIdx, endCol)
+			continue
+		}
+
+		// Route class / abstract class declarations containing zero live executable members strictly to nonLiveBuf.
+		if genericClassDeclRe.MatchString(trimmed) {
+			if openIdx, openCol, blockEnd, closeCol, innerBody, ok := scanBalancedBraceBlock(lines, i); ok {
+				subLive, subNonLive, subFuncs := extractGenericLiveExecutableCode(innerBody)
+				if strings.TrimSpace(subLive) == "" && len(subFuncs) == 0 {
+					appendGenericSpan(&nonLiveBuf, lines, i, blockEnd, closeCol)
+				} else {
+					appendGenericSpan(&liveBuf, lines, i, openIdx, openCol)
+					liveBuf.WriteByte('\n')
+					liveBuf.WriteString(subLive)
+					liveBuf.WriteString("\n}")
+					if strings.TrimSpace(subNonLive) != "" {
+						nonLiveBuf.WriteByte('\n')
+						nonLiveBuf.WriteString(subNonLive)
+					}
+					liveFuncs = append(liveFuncs, subFuncs...)
+				}
+				i = advanceGenericLineCursor(lines, blockEnd, closeCol)
+				continue
+			}
+		}
+
+		// Handle function/fn/abstract declarations and TypeScript method overload signatures:
+		// signature-only declarations ending in ';' (without a '{ ... }' body) and stub bodies
+		// go strictly to nonLiveBuf; real executable bodies remain in liveBuf.
+		if isGenericCallableCandidate(trimmed) {
+			hasDeclKeyword := genericFuncKwDeclRe.MatchString(trimmed) || genericModifierKwRe.MatchString(trimmed)
+			kind, endIdx, endCol, innerBody, hasReturnType := inspectGenericCallableDecl(lines, i, hasDeclKeyword)
+			if kind == "signature_only" && (hasDeclKeyword || hasReturnType) {
+				appendGenericSpan(&nonLiveBuf, lines, i, endIdx, endCol)
+				i = advanceGenericLineCursor(lines, endIdx, endCol)
+				continue
+			}
+			if kind == "body" {
+				if isGenericBraceBodyStub(innerBody) {
+					appendGenericSpan(&nonLiveBuf, lines, i, endIdx, endCol)
+					i = advanceGenericLineCursor(lines, endIdx, endCol)
+					continue
+				}
+				appendGenericSpan(&liveBuf, lines, i, endIdx, endCol)
+				lowerBody := strings.ToLower(innerBody)
+				liveFuncs = append(liveFuncs, liveCodeFunc{
+					bodyTokens:    tokenizeCoverageCorpus(lowerBody),
+					lowerBodyText: lowerBody,
+				})
+				i = advanceGenericLineCursor(lines, endIdx, endCol)
+				continue
+			}
+		}
+
+		if todoStubLineRe.MatchString(trimmed) || isGenericStubLine(trimmed) {
+			nonLiveBuf.WriteByte('\n')
+			nonLiveBuf.WriteString(line)
+			i++
+			continue
+		}
+		liveBuf.WriteByte('\n')
+		liveBuf.WriteString(line)
+		i++
+	}
+	live := liveBuf.String()
+	if isBraceBlockTrivial(live) {
+		nonLiveBuf.WriteByte('\n')
+		nonLiveBuf.WriteString(live)
+		return "", nonLiveBuf.String(), nil
+	}
+	return live, nonLiveBuf.String(), liveFuncs
+}
+
+func isGenericCallableCandidate(trimmed string) bool {
+	if genericFuncKwDeclRe.MatchString(trimmed) {
+		return true
+	}
+	m := genericMethodDeclRe.FindStringSubmatch(trimmed)
+	if len(m) < 2 {
+		return false
+	}
+	switch strings.ToLower(m[1]) {
+	case "if", "for", "while", "switch", "catch", "return", "throw", "await",
+		"yield", "new", "typeof", "delete", "void", "case", "default", "else",
+		"do", "try", "finally", "import", "export", "const", "let", "var",
+		"class", "interface", "type", "enum", "namespace", "module", "declare",
+		"function", "fn", "def":
+		return false
+	}
+	return true
+}
+
+func nextNonEmptyTrimmedLine(lines []string, afterIdx int) string {
+	for k := afterIdx + 1; k < len(lines); k++ {
+		if t := strings.TrimSpace(lines[k]); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func appendGenericSpan(dst *strings.Builder, lines []string, startIdx, endIdx, endCol int) {
+	for k := startIdx; k <= endIdx && k < len(lines); k++ {
+		dst.WriteByte('\n')
+		if k == endIdx && endCol >= 0 && endCol < len(lines[k]) {
+			dst.WriteString(lines[k][:endCol+1])
+		} else {
+			dst.WriteString(lines[k])
+		}
+	}
+}
+
+func advanceGenericLineCursor(lines []string, endIdx, endCol int) int {
+	if endIdx >= 0 && endIdx < len(lines) && endCol >= 0 && endCol+1 < len(lines[endIdx]) {
+		rest := strings.TrimSpace(lines[endIdx][endCol+1:])
+		if rest != "" {
+			lines[endIdx] = rest
+			return endIdx
+		}
+	}
+	return endIdx + 1
+}
+
+func scanGenericDeclStatement(lines []string, startIdx int, stopOnTopBraceClose bool) (int, int) {
+	braceDepth := 0
+	parenDepth := 0
+	bracketDepth := 0
+	seenTopBrace := false
+	inQuote := byte(0)
+
+	for i := startIdx; i < len(lines); i++ {
+		line := lines[i]
+		for j := 0; j < len(line); j++ {
+			c := line[j]
+			if inQuote != 0 {
+				if c == '\\' && inQuote != '`' && j+1 < len(line) {
+					j++
+					continue
+				}
+				if c == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			switch c {
+			case '"', '\'', '`':
+				inQuote = c
+			case '{':
+				braceDepth++
+			case '}':
+				if braceDepth > 0 {
+					braceDepth--
+					if braceDepth == 0 && parenDepth == 0 && bracketDepth == 0 {
+						seenTopBrace = true
+						if stopOnTopBraceClose {
+							return i, j
 						}
 					}
-					if matched*10 >= len(keywords)*6 {
-						covered = true
+				}
+			case '(':
+				parenDepth++
+			case ')':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			case '[':
+				bracketDepth++
+			case ']':
+				if bracketDepth > 0 {
+					bracketDepth--
+				}
+			case ';':
+				if braceDepth == 0 && parenDepth == 0 && bracketDepth == 0 {
+					return i, j
+				}
+			}
+		}
+
+		if inQuote == 0 && braceDepth == 0 && parenDepth == 0 && bracketDepth == 0 {
+			if stopOnTopBraceClose && seenTopBrace {
+				return i, len(line) - 1
+			}
+			t := strings.TrimSpace(line)
+			if strings.HasSuffix(t, ";") {
+				return i, len(line) - 1
+			}
+			continues := strings.HasSuffix(t, "=") || strings.HasSuffix(t, "|") ||
+				strings.HasSuffix(t, "&") || strings.HasSuffix(t, ",") ||
+				strings.HasSuffix(t, ":") || strings.HasSuffix(t, "=>") ||
+				strings.HasSuffix(t, "extends") || strings.HasSuffix(t, "implements")
+			if !continues {
+				nextT := nextNonEmptyTrimmedLine(lines, i)
+				if strings.HasPrefix(nextT, "|") || strings.HasPrefix(nextT, "&") || (!seenTopBrace && strings.HasPrefix(nextT, "{")) {
+					continues = true
+				}
+			}
+			if !continues {
+				return i, len(line) - 1
+			}
+		}
+	}
+	last := len(lines) - 1
+	return last, len(lines[last]) - 1
+}
+
+// inspectGenericCallableDecl distinguishes signature-only declarations (ending in ';'
+// without a '{ ... }' body) from implemented callables with a '{ ... }' body, correctly
+// handling inline object parameter/return types such as `fn(x: { id: string }): { ok: boolean };`.
+func inspectGenericCallableDecl(lines []string, startIdx int, hasDeclKeyword bool) (kind string, endIdx int, endCol int, innerBody string, hasReturnType bool) {
+	inQuote := byte(0)
+	seenParams := false
+	paramParenDepth := 0
+	preAngleDepth := 0
+	preBraceDepth := 0
+	preBracketDepth := 0
+
+	inReturnType := false
+	expectTypeAtom := false
+	typeBraceDepth := 0
+	typeParenDepth := 0
+	typeBracketDepth := 0
+	typeAngleDepth := 0
+
+	for i := startIdx; i < len(lines); i++ {
+		line := lines[i]
+		for j := 0; j < len(line); j++ {
+			c := line[j]
+			if inQuote != 0 {
+				if c == '\\' && inQuote != '`' && j+1 < len(line) {
+					j++
+					continue
+				}
+				if c == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' || c == '`' {
+				inQuote = c
+				continue
+			}
+
+			if !seenParams {
+				if paramParenDepth == 0 {
+					switch c {
+					case '<':
+						preAngleDepth++
+					case '>':
+						if preAngleDepth > 0 && !(j > 0 && line[j-1] == '=') {
+							preAngleDepth--
+						}
+					case '{':
+						if preAngleDepth > 0 || preBracketDepth > 0 {
+							preBraceDepth++
+						} else {
+							return "", startIdx, -1, "", false
+						}
+					case '}':
+						if preBraceDepth > 0 {
+							preBraceDepth--
+						}
+					case '[':
+						preBracketDepth++
+					case ']':
+						if preBracketDepth > 0 {
+							preBracketDepth--
+						}
+					case '(':
+						if preAngleDepth == 0 && preBraceDepth == 0 && preBracketDepth == 0 {
+							paramParenDepth = 1
+						}
+					case ';':
+						if preAngleDepth == 0 && preBraceDepth == 0 && preBracketDepth == 0 && hasDeclKeyword {
+							return "signature_only", i, j, "", false
+						}
+					}
+					continue
+				}
+				switch c {
+				case '(':
+					paramParenDepth++
+				case ')':
+					paramParenDepth--
+					if paramParenDepth == 0 {
+						seenParams = true
+					}
+				}
+				continue
+			}
+
+			// After parameter list ')': inspect return type vs body '{' vs ';'.
+			if typeBraceDepth > 0 {
+				switch c {
+				case '{':
+					typeBraceDepth++
+				case '}':
+					typeBraceDepth--
+					if typeBraceDepth == 0 {
+						expectTypeAtom = false
+					}
+				}
+				continue
+			}
+			if typeParenDepth > 0 || typeBracketDepth > 0 || typeAngleDepth > 0 {
+				switch c {
+				case '(':
+					typeParenDepth++
+				case ')':
+					if typeParenDepth > 0 {
+						typeParenDepth--
+					}
+				case '[':
+					typeBracketDepth++
+				case ']':
+					if typeBracketDepth > 0 {
+						typeBracketDepth--
+					}
+				case '<':
+					typeAngleDepth++
+				case '>':
+					if typeAngleDepth > 0 && !(j > 0 && line[j-1] == '=') {
+						typeAngleDepth--
+					}
+				case '{':
+					typeBraceDepth++
+				}
+				if typeParenDepth == 0 && typeBracketDepth == 0 && typeAngleDepth == 0 && typeBraceDepth == 0 {
+					expectTypeAtom = false
+				}
+				continue
+			}
+
+			switch c {
+			case ' ', '\t', '\r':
+				continue
+			case ';':
+				return "signature_only", i, j, "", inReturnType
+			case ':':
+				if !inReturnType {
+					inReturnType = true
+					expectTypeAtom = true
+				}
+			case '-':
+				if !inReturnType && j+1 < len(line) && line[j+1] == '>' {
+					inReturnType = true
+					expectTypeAtom = true
+					j++
+				}
+			case '=':
+				if inReturnType && j+1 < len(line) && line[j+1] == '>' {
+					expectTypeAtom = true
+					j++
+				} else if !inReturnType {
+					return "", startIdx, -1, "", false
+				}
+			case '|', '&':
+				if inReturnType {
+					expectTypeAtom = true
+				}
+			case '(':
+				if inReturnType {
+					typeParenDepth = 1
+				} else {
+					return "", startIdx, -1, "", false
+				}
+			case '[':
+				if inReturnType {
+					typeBracketDepth = 1
+				}
+			case '<':
+				if inReturnType {
+					typeAngleDepth = 1
+				}
+			case '{':
+				if inReturnType && expectTypeAtom {
+					typeBraceDepth = 1
+					continue
+				}
+				_, _, bodyEnd, closeCol, bodyInner, ok := scanBalancedBraceBlockFrom(lines, i, j)
+				if !ok {
+					return "", startIdx, -1, "", inReturnType
+				}
+				return "body", bodyEnd, closeCol, bodyInner, inReturnType
+			default:
+				if inReturnType && (unicode.IsLetter(rune(c)) || c == '_' || c == '$') {
+					k := j + 1
+					for k < len(line) && (unicode.IsLetter(rune(line[k])) || unicode.IsDigit(rune(line[k])) || line[k] == '_' || line[k] == '$') {
+						k++
+					}
+					word := strings.ToLower(line[j:k])
+					j = k - 1
+					switch word {
+					case "is", "asserts", "readonly", "keyof", "typeof", "infer", "unique":
+						expectTypeAtom = true
+					default:
+						expectTypeAtom = false
 					}
 				}
 			}
 		}
-		if !covered {
-			missingIDs = append(missingIDs, item.ID)
-			if len(implementedFiles) == 0 {
-				rationales[item.ID] = fmt.Sprintf("No implemented workspace files found covering requirement %s (%s)", item.ID, item.Title)
-			} else {
-				rationales[item.ID] = fmt.Sprintf("Missing confirmed implementation evidence for requirement %s (%s) across %d scanned file(s)", item.ID, item.Title, len(implementedFiles))
+
+		// End of line check when we already parsed params and aren't inside a nested construct.
+		if seenParams && inQuote == 0 && typeBraceDepth == 0 && typeParenDepth == 0 && typeBracketDepth == 0 && typeAngleDepth == 0 {
+			nextT := nextNonEmptyTrimmedLine(lines, i)
+			if strings.HasPrefix(nextT, "{") || strings.HasPrefix(nextT, "|") || strings.HasPrefix(nextT, "&") || strings.HasPrefix(nextT, "=>") || strings.HasPrefix(nextT, ":") || strings.HasPrefix(nextT, "->") {
+				continue
+			}
+			t := strings.TrimSpace(line)
+			if strings.HasSuffix(t, ":") || strings.HasSuffix(t, "->") || strings.HasSuffix(t, "=>") || strings.HasSuffix(t, "|") || strings.HasSuffix(t, "&") || strings.HasSuffix(t, ",") {
+				continue
+			}
+			if hasDeclKeyword && inReturnType {
+				return "signature_only", i, len(line) - 1, "", true
+			}
+			return "", startIdx, -1, "", inReturnType
+		}
+	}
+	if seenParams && hasDeclKeyword && inReturnType {
+		last := len(lines) - 1
+		return "signature_only", last, len(lines[last]) - 1, "", true
+	}
+	return "", startIdx, -1, "", inReturnType
+}
+
+func scanBalancedBraceBlock(lines []string, startIdx int) (openIdx, openCol, endIdx, closeCol int, inner string, ok bool) {
+	return scanBalancedBraceBlockFrom(lines, startIdx, 0)
+}
+
+func scanBalancedBraceBlockFrom(lines []string, startIdx, startCol int) (openIdx, openCol, endIdx, closeCol int, inner string, ok bool) {
+	depth := 0
+	opened := false
+	openIdx = -1
+	openCol = -1
+	inQuote := byte(0)
+	var innerBuf strings.Builder
+	for i := startIdx; i < len(lines); i++ {
+		line := lines[i]
+		j := 0
+		if i == startIdx && startCol > 0 {
+			j = startCol
+		}
+		for ; j < len(line); j++ {
+			c := line[j]
+			if inQuote != 0 {
+				if opened {
+					innerBuf.WriteByte(c)
+				}
+				if c == '\\' && inQuote != '`' && j+1 < len(line) {
+					j++
+					if opened {
+						innerBuf.WriteByte(line[j])
+					}
+					continue
+				}
+				if c == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			switch c {
+			case '"', '\'', '`':
+				inQuote = c
+				if opened {
+					innerBuf.WriteByte(c)
+				}
+			case '{':
+				if opened {
+					innerBuf.WriteByte(c)
+				} else {
+					openIdx = i
+					openCol = j
+				}
+				depth++
+				opened = true
+			case '}':
+				depth--
+				if depth == 0 && opened {
+					return openIdx, openCol, i, j, innerBuf.String(), true
+				}
+				if opened {
+					innerBuf.WriteByte(c)
+				}
+			default:
+				if opened {
+					innerBuf.WriteByte(c)
+				}
+			}
+		}
+		if opened {
+			innerBuf.WriteByte('\n')
+		}
+	}
+	return -1, -1, startIdx, -1, "", false
+}
+
+func isGenericBraceBodyStub(inner string) bool {
+	if isBraceBlockTrivial(inner) {
+		return true
+	}
+	for _, rawLine := range strings.Split(inner, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		for _, part := range strings.Split(trimmed, ";") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			if todoStubLineRe.MatchString(p) || isGenericStubLine(p) || isPythonStubStatement(p) {
+				continue
+			}
+			low := strings.ToLower(p)
+			switch low {
+			case "return", "return nil", "return null", "return undefined", "return none":
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func isGenericStubLine(trimmed string) bool {
+	lower := strings.ToLower(strings.TrimSpace(trimmed))
+	switch lower {
+	case "pass", "...", "todo!()", "todo!();", "unimplemented!()", "unimplemented!();":
+		return true
+	}
+	return strings.Contains(lower, "raise notimplementederror") ||
+		strings.Contains(lower, `throw new error("not implemented`) ||
+		strings.Contains(lower, `throw new error('not implemented`)
+}
+
+func stripCLikeCommentsAndDocstrings(src string) (cleaned string, stripped string) {
+	var cleanBuf, dropBuf strings.Builder
+	n := len(src)
+	i := 0
+	for i < n {
+		// Python/multiline triple-quoted strings (""" or ''') -> move docstrings to stripped.
+		if i+2 < n && ((src[i] == '"' && src[i+1] == '"' && src[i+2] == '"') || (src[i] == '\'' && src[i+1] == '\'' && src[i+2] == '\'')) {
+			q := src[i]
+			end := i + 3
+			for end+2 < n {
+				if src[end] == q && src[end+1] == q && src[end+2] == q {
+					end += 3
+					break
+				}
+				end++
+			}
+			if end+2 >= n && end < n {
+				end = n
+			}
+			dropBuf.WriteString(src[i:end])
+			dropBuf.WriteByte('\n')
+			i = end
+			continue
+		}
+		// Block comment /* ... */
+		if i+1 < n && src[i] == '/' && src[i+1] == '*' {
+			end := strings.Index(src[i+2:], "*/")
+			if end < 0 {
+				dropBuf.WriteString(src[i:])
+				break
+			}
+			dropBuf.WriteString(src[i : i+2+end+2])
+			dropBuf.WriteByte('\n')
+			i = i + 2 + end + 2
+			continue
+		}
+		// Line comment // ... or SQL -- ... or # ...
+		if (i+1 < n && src[i] == '/' && src[i+1] == '/') ||
+			(i+1 < n && src[i] == '-' && src[i+1] == '-') ||
+			src[i] == '#' {
+			nl := strings.IndexByte(src[i:], '\n')
+			if nl < 0 {
+				dropBuf.WriteString(src[i:])
+				break
+			}
+			dropBuf.WriteString(src[i : i+nl])
+			dropBuf.WriteByte('\n')
+			cleanBuf.WriteByte('\n')
+			i += nl + 1
+			continue
+		}
+		// Preserve string literals so // or # inside strings aren't stripped.
+		if src[i] == '"' || src[i] == '\'' || src[i] == '`' {
+			q := src[i]
+			cleanBuf.WriteByte(q)
+			i++
+			for i < n {
+				c := src[i]
+				cleanBuf.WriteByte(c)
+				if c == '\\' && q != '`' && i+1 < n {
+					i++
+					cleanBuf.WriteByte(src[i])
+					i++
+					continue
+				}
+				if c == q {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		cleanBuf.WriteByte(src[i])
+		i++
+	}
+	return cleanBuf.String(), dropBuf.String()
+}
+
+// EvaluateBaselineItemCoverage evaluates one BaselineRequirementItem against scan
+// and returns one of the 4 strict coverage outcomes (F-006).
+func EvaluateBaselineItemCoverage(item types.BaselineRequirementItem, scan BaselineCoverageScan) BaselineItemCoverageResult {
+	res := BaselineItemCoverageResult{
+		ItemID:           strings.TrimSpace(item.ID),
+		RequirementClass: item.Class,
+	}
+
+	materialCriteria := extractMaterialBaselineCriteria(item)
+	titleTokens := normalizeCoverageTermList(item.Title)
+
+	matchedCriteria := make([]string, 0, len(materialCriteria))
+	missingCriteria := make([]string, 0, len(materialCriteria))
+	matchedLiveFileSet := map[string]bool{}
+	matchedNonLiveFlag := false
+
+	// Check live executable non-stub evidence per material criterion.
+	for _, crit := range materialCriteria {
+		critTokens := normalizeCoverageTermList(crit)
+		matched, unitPath := matchCriterionInLiveUnits(critTokens, titleTokens, scan)
+		if matched {
+			matchedCriteria = append(matchedCriteria, crit)
+			if unitPath != "" {
+				matchedLiveFileSet[unitPath] = true
+			}
+		} else {
+			missingCriteria = append(missingCriteria, crit)
+			if matchCriterionInNonLive(critTokens, scan) {
+				matchedNonLiveFlag = true
 			}
 		}
 	}
 
+	// Check symbol/title/ID presence across live symbols or non-live docs/stubs/tests/plans
+	// to distinguish pure zero-match from partial candidate hits.
+	if len(matchedCriteria) == 0 && !matchedNonLiveFlag {
+		for _, tok := range titleTokens {
+			if scan.liveTokenGlobal[tok] || scan.nonLiveTokens[tok] {
+				matchedNonLiveFlag = true
+				break
+			}
+		}
+		if !matchedNonLiveFlag {
+			idLower := strings.ToLower(strings.TrimSpace(item.ID))
+			if idLower != "" && (strings.Contains(scan.liveBodyGlobal, idLower) || strings.Contains(scan.nonLiveCorpus, idLower)) {
+				matchedNonLiveFlag = true
+			}
+		}
+	}
+
+	for fp := range matchedLiveFileSet {
+		res.MatchedLiveFiles = append(res.MatchedLiveFiles, fp)
+	}
+	sort.Strings(res.MatchedLiveFiles)
+	res.MatchedCriteria = matchedCriteria
+	res.MissingCriteria = missingCriteria
+
+	allCriteriaMatched := len(materialCriteria) > 0 && len(missingCriteria) == 0
+	switch {
+	case allCriteriaMatched:
+		res.Outcome = BaselineCoverageImplemented
+		res.Rationale = fmt.Sprintf("Positive live-code evidence matched all %d material acceptance criterion/criteria for %s (%s)", len(materialCriteria), item.ID, item.Title)
+	case scan.Incomplete:
+		res.Outcome = BaselineCoverageInsufficientCoverage
+		reason := scan.IncompleteReason
+		if reason == "" {
+			reason = "workspace scan hit file/size cap, deny exclusions, or read errors"
+		}
+		if len(matchedCriteria) > 0 {
+			res.Rationale = fmt.Sprintf("Missing verified live-code implementation for %s (%s) — coverage incomplete (%s); only %d/%d acceptance criteria matched", item.ID, item.Title, reason, len(matchedCriteria), len(materialCriteria))
+		} else {
+			res.Rationale = fmt.Sprintf("Missing verified live-code implementation for %s (%s) — coverage incomplete (%s)", item.ID, item.Title, reason)
+		}
+	case len(matchedCriteria) > 0 || matchedNonLiveFlag:
+		res.Outcome = BaselineCoverageCandidateMatchOnly
+		if len(matchedCriteria) > 0 {
+			res.Rationale = fmt.Sprintf("Missing verified live-code implementation for %s (%s) — candidate match only (%d/%d criteria matched); missing %s",
+				item.ID, item.Title, len(matchedCriteria), len(materialCriteria), strings.Join(missingCriteria, "; "))
+		} else {
+			res.Rationale = fmt.Sprintf("Missing verified live-code implementation for %s (%s) — candidate references appear only in comments, stubs, docs, tests, or plans",
+				item.ID, item.Title)
+		}
+	default:
+		res.Outcome = BaselineCoverageNoQualifyingMatch
+		res.Rationale = fmt.Sprintf("Missing verified live-code implementation for %s (%s) — no qualifying match across %d scanned live code file(s) [advisory]",
+			item.ID, item.Title, len(scan.LiveCodeFiles))
+	}
+	return res
+}
+
+func extractMaterialBaselineCriteria(item types.BaselineRequirementItem) []string {
+	var criteria []string
+	seen := map[string]bool{}
+	for _, raw := range item.AcceptanceCriteria {
+		t := strings.TrimSpace(raw)
+		if t == "" || seen[strings.ToLower(t)] {
+			continue
+		}
+		seen[strings.ToLower(t)] = true
+		criteria = append(criteria, t)
+	}
+	if len(criteria) > 0 {
+		return criteria
+	}
+	synth := strings.TrimSpace(strings.TrimSpace(item.Title) + " " + strings.TrimSpace(item.Description))
+	if synth != "" {
+		return []string{synth}
+	}
+	if id := strings.TrimSpace(item.ID); id != "" {
+		return []string{id}
+	}
+	return nil
+}
+
+func matchCriterionInLiveUnits(critTokens, titleTokens []string, scan BaselineCoverageScan) (bool, string) {
+	if len(critTokens) == 0 || len(scan.liveUnits) == 0 {
+		return false, ""
+	}
+	specificTokens := subtractCoverageTerms(critTokens, titleTokens)
+
+	// First check whether any single non-stub function/unit satisfies ALL required terms of this criterion
+	// in its executable body statements (preferred structural locality).
+	for _, u := range scan.liveUnits {
+		for _, fn := range u.funcs {
+			if criterionSatisfiedByTokens(critTokens, specificTokens, fn.bodyTokens, fn.lowerBodyText) {
+				return true, u.relPath
+			}
+		}
+		if criterionSatisfiedByTokens(critTokens, specificTokens, u.execTokens, u.lowerExecCode) {
+			return true, u.relPath
+		}
+	}
+	// Cross-unit satisfaction inside live non-stub code is allowed ONLY when all specific domain concepts
+	// exist across live non-stub executable code (e.g., handler calls helper in another file).
+	if criterionSatisfiedByTokens(critTokens, specificTokens, scan.liveTokenGlobal, scan.liveBodyGlobal) {
+		bestPath := ""
+		bestScore := 0
+		for _, u := range scan.liveUnits {
+			sc := countTokenMatches(critTokens, u.execTokens, u.lowerExecCode)
+			if sc > bestScore {
+				bestScore = sc
+				bestPath = u.relPath
+			}
+		}
+		return true, bestPath
+	}
+	return false, ""
+}
+
+func criterionSatisfiedByTokens(critTokens, specificTokens []string, tokenSet map[string]bool, lowerBody string) bool {
+	if len(critTokens) == 0 || len(tokenSet) == 0 {
+		return false
+	}
+	matched := countTokenMatches(critTokens, tokenSet, lowerBody)
+	needed := requiredCoverageMatches(len(critTokens))
+	if matched < needed {
+		return false
+	}
+	if len(specificTokens) > 0 {
+		specMatched := countTokenMatches(specificTokens, tokenSet, lowerBody)
+		if specMatched < requiredCoverageMatches(len(specificTokens)) {
+			return false
+		}
+	}
+	return true
+}
+
+func requiredCoverageMatches(total int) int {
+	switch {
+	case total <= 0:
+		return 0
+	case total <= 2:
+		return total
+	case total == 3:
+		return 2
+	default:
+		// >= 75% rounded up (4->3, 5->4, 6->5)
+		return (total*3 + 3) / 4
+	}
+}
+
+func countTokenMatches(terms []string, tokenSet map[string]bool, lowerBody string) int {
+	matched := 0
+	for _, t := range terms {
+		if tokenSet[t] || (len(t) >= 5 && strings.Contains(lowerBody, t)) {
+			matched++
+		}
+	}
+	return matched
+}
+
+func matchCriterionInNonLive(critTokens []string, scan BaselineCoverageScan) bool {
+	if len(critTokens) == 0 || strings.TrimSpace(scan.nonLiveCorpus) == "" {
+		return false
+	}
+	matched := countTokenMatches(critTokens, scan.nonLiveTokens, scan.nonLiveCorpus)
+	return matched > 0
+}
+
+func subtractCoverageTerms(terms, shared []string) []string {
+	if len(shared) == 0 {
+		return nil
+	}
+	sharedSet := make(map[string]bool, len(shared))
+	for _, s := range shared {
+		sharedSet[s] = true
+	}
+	var out []string
+	for _, t := range terms {
+		if !sharedSet[t] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func tokenizeCoverageCorpus(lowerText string) map[string]bool {
+	out := map[string]bool{}
+	if strings.TrimSpace(lowerText) == "" {
+		return out
+	}
+	rawFields := strings.FieldsFunc(lowerText, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, rf := range rawFields {
+		if len(rf) >= 3 {
+			out[stemCoverageToken(rf)] = true
+			out[rf] = true
+		}
+		for _, sub := range splitIdentifierTokens(rf) {
+			if len(sub) >= 3 {
+				out[stemCoverageToken(sub)] = true
+				out[sub] = true
+			}
+		}
+	}
+	return out
+}
+
+func normalizeCoverageTermList(text string) []string {
+	stopwords := map[string]bool{
+		"the": true, "and": true, "for": true, "with": true, "from": true,
+		"that": true, "this": true, "must": true, "when": true, "then": true,
+		"have": true, "has": true, "had": true, "into": true, "onto": true,
+		"your": true, "their": true, "our": true, "its": true, "will": true,
+		"only": true, "they": true, "should": true, "would": true, "could": true,
+		"where": true, "which": true, "what": true, "upon": true, "after": true,
+		"before": true, "during": true, "while": true, "are": true, "was": true,
+		"were": true, "not": true, "can": true, "may": true, "via": true, "per": true,
+		"all": true, "any": true, "each": true, "also": true, "both": true,
+		"support": true, "feature": true, "system": true, "ensure": true,
+		"provide": true, "allow": true, "using": true, "use": true, "make": true,
+		"requirement": true, "held": true,
+		// Action verbs frequently expressed implicitly via assignment/calls in code:
+		"update": true, "updated": true, "set": true, "mark": true,
+	}
+	seen := map[string]bool{}
+	var out []string
+	// Extract both whitespace/punctuation tokens and camelCase parts preserving mixed case for camel split.
+	fields := strings.FieldsFunc(text, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, field := range fields {
+		parts := splitIdentifierTokens(field)
+		if len(parts) == 0 {
+			parts = []string{strings.ToLower(field)}
+		}
+		for _, p := range parts {
+			low := strings.ToLower(strings.TrimSpace(p))
+			if len(low) < 3 || stopwords[low] {
+				continue
+			}
+			stem := stemCoverageToken(low)
+			if len(stem) < 3 || stopwords[stem] || seen[stem] {
+				continue
+			}
+			seen[stem] = true
+			out = append(out, stem)
+		}
+	}
+	return out
+}
+
+func splitIdentifierTokens(ident string) []string {
+	if ident == "" {
+		return nil
+	}
+	var out []string
+	var cur strings.Builder
+	runes := []rune(ident)
+	for i, r := range runes {
+		if i > 0 && cur.Len() > 0 {
+			prev := runes[i-1]
+			isBoundary := (unicode.IsLower(prev) && unicode.IsUpper(r)) ||
+				(unicode.IsLetter(prev) && unicode.IsDigit(r)) ||
+				(unicode.IsDigit(prev) && unicode.IsLetter(r))
+			if isBoundary {
+				out = append(out, strings.ToLower(cur.String()))
+				cur.Reset()
+			}
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		out = append(out, strings.ToLower(cur.String()))
+	}
+	return out
+}
+
+func stemCoverageToken(w string) string {
+	w = strings.ToLower(strings.TrimSpace(w))
+	if len(w) <= 3 {
+		return w
+	}
+	// Handle explicit irregular/common domain inflections accurately.
+	switch {
+	case strings.HasPrefix(w, "cancel"):
+		return "cancel"
+	case strings.HasPrefix(w, "releas"):
+		return "release"
+	case strings.HasPrefix(w, "rotat"):
+		return "rotate"
+	case strings.HasPrefix(w, "validat"):
+		return "validate"
+	case strings.HasPrefix(w, "authenticat"):
+		return "auth"
+	case strings.HasPrefix(w, "authoriz"):
+		return "authz"
+	case strings.HasPrefix(w, "expir"):
+		return "expire"
+	case strings.HasPrefix(w, "clarif"):
+		return "clarify"
+	}
+	for _, suf := range []string{"ations", "ation", "ments", "ment", "nesses", "ness", "ings", "ing", "ities", "ity", "ied", "ies", "ed", "es", "s"} {
+		if len(w)-len(suf) >= 3 && strings.HasSuffix(w, suf) {
+			trimmed := strings.TrimSuffix(w, suf)
+			if suf == "ied" || suf == "ies" {
+				trimmed += "y"
+			}
+			return trimmed
+		}
+	}
+	return w
+}
+
+func evaluateBaselineCoverage(
+	items []types.BaselineRequirementItem,
+	scan BaselineCoverageScan,
+	existing map[string]types.FindingEnrichment,
+) ([]string, map[string]string, []BaselineItemCoverageResult) {
+	if len(items) == 0 {
+		return nil, nil, nil
+	}
+
+	var (
+		missingIDs []string
+		results    = make([]BaselineItemCoverageResult, 0, len(items))
+		rationales = make(map[string]string, len(items))
+	)
+
+	for _, item := range items {
+		evalRes := EvaluateBaselineItemCoverage(item, scan)
+		results = append(results, evalRes)
+		if evalRes.Outcome != BaselineCoverageImplemented {
+			missingIDs = append(missingIDs, item.ID)
+			rationales[item.ID] = evalRes.Rationale
+		}
+	}
+
 	_ = existing
-	return missingIDs, rationales
+	return missingIDs, rationales, results
 }
 
 func extractCoverageKeywords(title string, criteria []string) []string {

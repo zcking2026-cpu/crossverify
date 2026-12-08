@@ -1252,7 +1252,12 @@ func SyncGraph(
 	LinkWorkspaceSemantics(finalGraph, sb)
 	SynthesizeFeatureNodesInGraph(finalGraph, sb)
 	CarryOverAndReconcileHistoricalNodes(finalGraph, workingExisting, sb)
-	purgedCount += PurgeDeniedPaths(finalGraph, sb)
+	if extraPurged := PurgeDeniedPaths(finalGraph, sb); extraPurged > 0 {
+		purgedCount += extraPurged
+		if n := len(finalGraph.QualityHistory); n > 0 {
+			finalGraph.QualityHistory[n-1] = ComputeGraphQualitySnapshot(finalGraph)
+		}
+	}
 	finalGraph.PurgedDeniedCount = purgedCount
 	return finalGraph, nil
 }
@@ -1414,6 +1419,24 @@ func stripSensitiveMetadataMap(sb *sandbox.Sandbox, meta map[string]string) int 
 		}
 		if isSensitiveMetadataPathValue(sb, val) {
 			delete(meta, key)
+			stripped++
+		}
+	}
+	if rawList, ok := meta["source_files_digest_paths"]; ok {
+		paths := parseSourceFilesDigestPaths(rawList)
+		hasSensitive := false
+		for _, p := range paths {
+			if isSensitiveMetadataPathValue(sb, p) || isSensitiveModule(sb, p) {
+				hasSensitive = true
+				break
+			}
+		}
+		if hasSensitive {
+			delete(meta, "source_files_digest_paths")
+			delete(meta, "source_files_digest")
+			if _, hasProv := meta["source_files_provenance"]; hasProv {
+				meta["source_files_provenance"] = "unknown"
+			}
 			stripped++
 		}
 	}
@@ -1900,6 +1923,13 @@ func UpsertDecisionInGraph(
 	nodeID := fmt.Sprintf("decision:%s:%s", auditID, decisionID)
 	safeName, _ := sandbox.RedactSecrets(fmt.Sprintf("Decision %s (%s)", decisionID, outcome))
 
+	var prevNode *types.KnowledgeNode
+	if graph.Nodes != nil {
+		if old, exists := graph.Nodes[nodeID]; exists && old.Kind == types.NodeDecision {
+			prevNode = &old
+		}
+	}
+
 	meta := map[string]string{
 		"source_audit_id": auditID,
 		"decision_id":     decisionID,
@@ -1918,6 +1948,38 @@ func UpsertDecisionInGraph(
 		meta["thread_id"] = threadID
 	}
 
+	// Derive decision-time source_files_digest strictly from verified rec.ContractBaseline
+	// (sorted normalized paths -> canonical SHA-256 over path + "\x00" + FileSHA256) and
+	// NEVER overwrite existing baseline provenance with live disk hashes on later upserts.
+	nodeStale := false
+	if prevNode != nil && prevNode.Metadata != nil &&
+		prevNode.Metadata["source_files_provenance"] == "decision_contract_baseline" &&
+		strings.TrimSpace(prevNode.Metadata["source_files_digest"]) != "" &&
+		strings.TrimSpace(prevNode.Metadata["source_files_digest_paths"]) != "" {
+		meta["source_files_digest"] = prevNode.Metadata["source_files_digest"]
+		meta["source_files_digest_paths"] = prevNode.Metadata["source_files_digest_paths"]
+		meta["source_files_provenance"] = "decision_contract_baseline"
+	} else if digest, pathsJSON, prov := computeDecisionContractBaselineProvenance(sb, rec, safePaths); prov == "decision_contract_baseline" && digest != "" && pathsJSON != "" {
+		meta["source_files_digest"] = digest
+		meta["source_files_digest_paths"] = pathsJSON
+		meta["source_files_provenance"] = "decision_contract_baseline"
+	} else {
+		meta["source_files_provenance"] = "unknown"
+	}
+	if prevNode != nil {
+		if prevNode.Stale {
+			nodeStale = true
+		}
+		if prevNode.Metadata != nil {
+			if prevNode.Metadata["superseded_by_live_code"] == "true" {
+				meta["superseded_by_live_code"] = "true"
+			}
+			if reason := strings.TrimSpace(prevNode.Metadata["stale_reason"]); reason != "" {
+				meta["stale_reason"] = reason
+			}
+		}
+	}
+
 	node := types.KnowledgeNode{
 		ID:          nodeID,
 		Kind:        types.NodeDecision,
@@ -1925,6 +1987,7 @@ func UpsertDecisionInGraph(
 		Path:        safePaths[0],
 		Module:      moduleDirForPath(safePaths[0]),
 		SourcePaths: append([]string(nil), safePaths...),
+		Stale:       nodeStale,
 		Metadata:    meta,
 	}
 	if !isSafeGraphNode(sb, node) {

@@ -323,10 +323,26 @@ type Phase5BenchmarkReport struct {
 // IndependentTargetSpec declares one labeled ground-truth expectation in an independent project.
 type IndependentTargetSpec struct {
 	ID                  string   `json:"id"`
-	Kind                string   `json:"kind"` // requirement_omission | functional_gap | architecture_insight
+	Kind                string   `json:"kind"`                   // requirement_omission | functional_gap | architecture_insight
+	TargetClass         string   `json:"target_class,omitempty"` // explicit | implicit
 	File                string   `json:"file"`
 	AllowedPerspectives []string `json:"allowed_perspectives,omitempty"`
 	Keywords            []string `json:"keywords"`
+}
+
+// EvaluatedFindingItem records one concrete discovery/intelligence item evaluated during a benchmark
+// run so human-eval packet export can present authentic anonymized findings and evidence citations.
+type EvaluatedFindingItem struct {
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Perspective    string   `json:"perspective"`
+	Classification string   `json:"classification,omitempty"`
+	EpistemicTier  string   `json:"epistemic_tier,omitempty"`
+	Summary        string   `json:"summary,omitempty"`
+	Recommendation string   `json:"recommendation,omitempty"`
+	EvidenceRefs   []string `json:"evidence_refs,omitempty"`
+	Useful         bool     `json:"useful"`
+	Acceptable     bool     `json:"acceptable"`
 }
 
 // RecommendationOracleRule captures an independently authored usefulness and acceptance
@@ -366,6 +382,9 @@ type IndependentProjectManifest struct {
 	ProjectID            string                      `json:"project_id"`
 	Language             string                      `json:"language"`
 	SourceKind           string                      `json:"source_kind,omitempty"`
+	UpstreamRepo         string                      `json:"upstream_repo,omitempty"`
+	UpstreamCommit       string                      `json:"upstream_commit,omitempty"`
+	License              string                      `json:"license,omitempty"`
 	Description          string                      `json:"description"`
 	LivePackages         []string                    `json:"live_packages,omitempty"`
 	ControlFiles         []string                    `json:"control_files"`
@@ -381,45 +400,57 @@ type IndependentProjectManifest struct {
 
 // IndependentProjectResult records measured metrics for one independent real-world project.
 type IndependentProjectResult struct {
-	ProjectID                    string   `json:"project_id"`
-	Language                     string   `json:"language"`
-	SourceKind                   string   `json:"source_kind,omitempty"`
-	IsLiveProductionCode         bool     `json:"is_live_production_code,omitempty"`
-	IsExternalOSSSlice           bool     `json:"is_external_oss_slice,omitempty"`
-	IndexedFiles                 int      `json:"indexed_files"`
-	IndexedNodes                 int      `json:"indexed_nodes"`
-	CodeFilesTotal               int      `json:"code_files_total,omitempty"`
-	SemanticExtractorFiles       int      `json:"semantic_extractor_files,omitempty"`
-	ExpectedServiceEdgesTotal    int      `json:"expected_service_edges_total,omitempty"`
-	ExpectedServiceEdgesMatched  int      `json:"expected_service_edges_matched,omitempty"`
-	RequirementOmissionsTotal    int      `json:"requirement_omissions_total"`
-	RequirementOmissionsMatched  int      `json:"requirement_omissions_matched"`
-	FunctionalGapsTotal          int      `json:"functional_gaps_total"`
-	FunctionalGapsMatched        int      `json:"functional_gaps_matched"`
-	ArchitectureInsightsTotal    int      `json:"architecture_insights_total"`
-	ArchitectureInsightsMatched  int      `json:"architecture_insights_matched"`
-	ArchitectureInsightsEmitted  int      `json:"architecture_insights_emitted"`
-	ArchitectureInsightsValid    int      `json:"architecture_insights_valid"`
-	ArchitectureInsightPrecision float64  `json:"architecture_insight_precision"`
-	BlastRadiusTotal             int      `json:"blast_radius_total"`
-	BlastRadiusMatched           int      `json:"blast_radius_matched"`
-	EmittedRecommendations       int      `json:"emitted_recommendations"`
-	UsefulRecommendations        int      `json:"useful_recommendations"`
-	AcceptedRecommendations      int      `json:"accepted_recommendations"`
-	ControlFilesTotal            int      `json:"control_files_total"`
-	ControlFilesFlagged          int      `json:"control_files_flagged"`
-	EvidenceRefsTotal            int      `json:"evidence_refs_total"`
-	EvidenceRefsVerified         int      `json:"evidence_refs_verified"`
-	RegressionsTotal             int      `json:"regressions_total"`
-	RegressionsDetected          int      `json:"regressions_detected"`
-	CostUSD                      float64  `json:"cost_usd"`
-	LatencyMs                    int64    `json:"latency_ms"`
-	SetupAndProbeLatencyMs       int64    `json:"setup_and_probe_latency_ms,omitempty"`
-	ModelReasoningMode           string   `json:"model_reasoning_mode,omitempty"`
-	Degraded                     bool     `json:"degraded,omitempty"`
-	DegradedReason               string   `json:"degraded_reason,omitempty"`
-	MissedTargetIDs              []string `json:"missed_target_ids,omitempty"`
-	FlaggedControlFiles          []string `json:"flagged_control_files,omitempty"`
+	ProjectID                    string                 `json:"project_id"`
+	Language                     string                 `json:"language"`
+	SourceKind                   string                 `json:"source_kind,omitempty"`
+	UpstreamRepo                 string                 `json:"upstream_repo,omitempty"`
+	UpstreamCommit               string                 `json:"upstream_commit,omitempty"`
+	License                      string                 `json:"license,omitempty"`
+	IsLiveProductionCode         bool                   `json:"is_live_production_code,omitempty"`
+	IsExternalOSSSlice           bool                   `json:"is_external_oss_slice,omitempty"`
+	IndexedFiles                 int                    `json:"indexed_files"`
+	IndexedNodes                 int                    `json:"indexed_nodes"`
+	CodeFilesTotal               int                    `json:"code_files_total,omitempty"`
+	SemanticExtractorFiles       int                    `json:"semantic_extractor_files,omitempty"`
+	ExpectedServiceEdgesTotal    int                    `json:"expected_service_edges_total,omitempty"`
+	ExpectedServiceEdgesMatched  int                    `json:"expected_service_edges_matched,omitempty"`
+	RequirementOmissionsTotal    int                    `json:"requirement_omissions_total"`
+	RequirementOmissionsMatched  int                    `json:"requirement_omissions_matched"`
+	FunctionalGapsTotal          int                    `json:"functional_gaps_total"`
+	FunctionalGapsMatched        int                    `json:"functional_gaps_matched"`
+	ImplicitGapsTotal            int                    `json:"implicit_gaps_total"`
+	ImplicitGapsMatched          int                    `json:"implicit_gaps_matched"`
+	ArchitectureInsightsTotal    int                    `json:"architecture_insights_total"`
+	ArchitectureInsightsMatched  int                    `json:"architecture_insights_matched"`
+	ArchitectureInsightsEmitted  int                    `json:"architecture_insights_emitted"`
+	ArchitectureInsightsValid    int                    `json:"architecture_insights_valid"`
+	ArchitectureInsightPrecision float64                `json:"architecture_insight_precision"`
+	BlastRadiusTotal             int                    `json:"blast_radius_total"`
+	BlastRadiusMatched           int                    `json:"blast_radius_matched"`
+	BlastRadiusEmitted           int                    `json:"blast_radius_emitted"`
+	EmittedRecommendations       int                    `json:"emitted_recommendations"`
+	UsefulRecommendations        int                    `json:"useful_recommendations"`
+	AcceptedRecommendations      int                    `json:"accepted_recommendations"`
+	FindingLevelFPCount          int                    `json:"finding_level_fp_count"`
+	FindingLevelFNCount          int                    `json:"finding_level_fn_count"`
+	ControlFilesTotal            int                    `json:"control_files_total"`
+	ControlFilesFlagged          int                    `json:"control_files_flagged"`
+	EvidenceRefsTotal            int                    `json:"evidence_refs_total"`
+	EvidenceRefsVerified         int                    `json:"evidence_refs_verified"`
+	RegressionsTotal             int                    `json:"regressions_total"`
+	RegressionsDetected          int                    `json:"regressions_detected"`
+	CostUSD                      float64                `json:"cost_usd"`
+	LatencyMs                    int64                  `json:"latency_ms"`
+	SetupAndProbeLatencyMs       int64                  `json:"setup_and_probe_latency_ms,omitempty"`
+	ModelReasoningMode           string                 `json:"model_reasoning_mode,omitempty"`
+	ModelContributorsCount       int                    `json:"model_contributors_count,omitempty"`
+	EffectiveModelFamilies       []string               `json:"effective_model_families,omitempty"`
+	ConsensusDisagreementCount   int                    `json:"consensus_disagreement_count,omitempty"`
+	Degraded                     bool                   `json:"degraded,omitempty"`
+	DegradedReason               string                 `json:"degraded_reason,omitempty"`
+	MissedTargetIDs              []string               `json:"missed_target_ids,omitempty"`
+	FlaggedControlFiles          []string               `json:"flagged_control_files,omitempty"`
+	EmittedFindings              []EvaluatedFindingItem `json:"emitted_findings,omitempty"`
 }
 
 // LanguageQualitySummary breaks down benchmark metrics per language.
@@ -448,46 +479,91 @@ type CrossLanguageQualityReport struct {
 
 // IndependentMetricSummary holds an aggregate metric snapshot over a set of evaluated projects.
 type IndependentMetricSummary struct {
-	ProjectCount                  int      `json:"project_count"`
-	ProjectIDs                    []string `json:"project_ids,omitempty"`
-	OmissionApplicable            bool     `json:"omission_applicable"`
-	FunctionalApplicable          bool     `json:"functional_applicable"`
-	ArchPrecisionApplicable       bool     `json:"arch_precision_applicable"`
-	RegressionApplicable          bool     `json:"regression_applicable"`
-	RequirementOmissionRecall     float64  `json:"requirement_omission_recall"`
-	FunctionalCompletenessRecall  float64  `json:"functional_completeness_recall"`
-	ArchitectureInsightQuality    float64  `json:"architecture_insight_quality"`
-	ArchitectureInsightPrecision  float64  `json:"architecture_insight_precision"`
-	BlastRadiusRecall             float64  `json:"blast_radius_recall"`
-	UsefulRecommendationPrecision float64  `json:"useful_recommendation_precision"`
-	FalsePositiveRate             float64  `json:"false_positive_rate"`
-	EvidenceAccuracy              float64  `json:"evidence_accuracy"`
-	RecommendationAcceptanceRate  float64  `json:"recommendation_acceptance_rate"`
-	RegressionDetectionRate       float64  `json:"regression_detection_rate"`
-	TotalCostUSD                  float64  `json:"total_cost_usd"`
-	TotalLatencyMs                int64    `json:"total_latency_ms"`
+	ProjectCount                   int      `json:"project_count"`
+	ProjectIDs                     []string `json:"project_ids,omitempty"`
+	OmissionApplicable             bool     `json:"omission_applicable"`
+	FunctionalApplicable           bool     `json:"functional_applicable"`
+	ImplicitGapApplicable          bool     `json:"implicit_gap_applicable"`
+	ArchPrecisionApplicable        bool     `json:"arch_precision_applicable"`
+	BlastRadiusPrecisionApplicable bool     `json:"blast_radius_precision_applicable"`
+	RegressionApplicable           bool     `json:"regression_applicable"`
+	CostPerUsefulApplicable        bool     `json:"cost_per_useful_applicable"`
+	RequirementOmissionRecall      float64  `json:"requirement_omission_recall"`
+	FunctionalCompletenessRecall   float64  `json:"functional_completeness_recall"`
+	ImplicitGapRecall              float64  `json:"implicit_gap_recall"`
+	ArchitectureInsightQuality     float64  `json:"architecture_insight_quality"`
+	ArchitectureInsightPrecision   float64  `json:"architecture_insight_precision"`
+	BlastRadiusRecall              float64  `json:"blast_radius_recall"`
+	BlastRadiusPrecision           float64  `json:"blast_radius_precision"`
+	UsefulRecommendationPrecision  float64  `json:"useful_recommendation_precision"`
+	FalsePositiveRate              float64  `json:"false_positive_rate"`
+	EvidenceAccuracy               float64  `json:"evidence_accuracy"`
+	RecommendationAcceptanceRate   float64  `json:"recommendation_acceptance_rate"`
+	RegressionDetectionRate        float64  `json:"regression_detection_rate"`
+	FindingLevelFPCount            int      `json:"finding_level_fp_count"`
+	FindingLevelFNCount            int      `json:"finding_level_fn_count"`
+	CostPerUsefulRecommendation    float64  `json:"cost_per_useful_recommendation"`
+	TotalCostUSD                   float64  `json:"total_cost_usd"`
+	TotalLatencyMs                 int64    `json:"total_latency_ms"`
 }
 
-// BenchmarkDeltaSummary records paired (ModelAssisted - StaticOnly) metric deltas computed
-// strictly over PairedProjectIDs with identical projects, inputs, and oracle rules (F-010).
+// BenchmarkDeltaSummary records paired (ComparisonArm - BaselineArm) metric deltas computed
+// strictly over qualified paired project intersections with identical inputs and oracle rules (F-008, F-010).
 type BenchmarkDeltaSummary struct {
 	PairedProjectCount                 int     `json:"paired_project_count"`
 	RequirementOmissionRecallDelta     float64 `json:"requirement_omission_recall_delta"`
 	FunctionalCompletenessRecallDelta  float64 `json:"functional_completeness_recall_delta"`
+	ImplicitGapRecallDelta             float64 `json:"implicit_gap_recall_delta"`
 	ArchitectureInsightQualityDelta    float64 `json:"architecture_insight_quality_delta"`
+	BlastRadiusPrecisionDelta          float64 `json:"blast_radius_precision_delta"`
 	UsefulRecommendationPrecisionDelta float64 `json:"useful_recommendation_precision_delta"`
 	FalsePositiveRateDelta             float64 `json:"false_positive_rate_delta"`
 	EvidenceAccuracyDelta              float64 `json:"evidence_accuracy_delta"`
 	RecommendationAcceptanceDelta      float64 `json:"recommendation_acceptance_delta"`
+	UniqueFindingsOverSingle           int     `json:"unique_findings_over_single,omitempty"`
+	ConsensusDisagreementCount         int     `json:"consensus_disagreement_count,omitempty"`
 	AdditionalCostUSD                  float64 `json:"additional_cost_usd"`
 	AdditionalLatencyMs                int64   `json:"additional_latency_ms"`
+	CostPerUsefulRecDelta              float64 `json:"cost_per_useful_rec_delta"`
 }
 
-// ModelAssistedBenchmarkReport records live model-assisted benchmark execution separately from
-// StaticOnly baselines, never fabricating metrics when offline or budget-capped (F-008, F-010).
+// ArmBenchmarkSummary captures one experimental arm (static_only, single_model, or multi_model)
+// with strict qualification tracking and zero silent pooling of degraded runs.
+type ArmBenchmarkSummary struct {
+	Arm                    string                     `json:"arm"` // static_only | single_model | multi_model
+	Executed               bool                       `json:"executed"`
+	SkipReason             string                     `json:"skip_reason,omitempty"`
+	ReasoningDepth         string                     `json:"reasoning_depth,omitempty"`
+	MaxModelCalls          int                        `json:"max_model_calls,omitempty"`
+	ExercisedAction        string                     `json:"exercised_action,omitempty"`
+	QualifiedProjectIDs    []string                   `json:"qualified_project_ids,omitempty"`
+	DisqualifiedProjectIDs []string                   `json:"disqualified_project_ids,omitempty"`
+	SkippedProjectIDs      []string                   `json:"skipped_project_ids,omitempty"`
+	Projects               []IndependentProjectResult `json:"projects,omitempty"`
+	Summary                *IndependentMetricSummary  `json:"summary,omitempty"`
+	TotalCostUSD           float64                    `json:"total_cost_usd"`
+	TotalLatencyMs         int64                      `json:"total_latency_ms"`
+}
+
+// IncompleteArmProject records a project attempt that degraded or failed qualification criteria
+// (e.g., MultiModel fell back to 1 contributor or same-family models) instead of pooling it.
+type IncompleteArmProject struct {
+	ProjectID        string   `json:"project_id"`
+	Arm              string   `json:"arm"` // single_model | multi_model
+	Reason           string   `json:"reason"`
+	Mode             string   `json:"mode,omitempty"`
+	Contributors     int      `json:"contributors"`
+	DistinctFamilies []string `json:"distinct_families,omitempty"`
+	Degraded         bool     `json:"degraded"`
+	DegradedReason   string   `json:"degraded_reason,omitempty"`
+}
+
+// ModelAssistedBenchmarkReport records live model-assisted benchmark execution across separated
+// SingleModel and MultiModel arms vs StaticOnly baselines, never fabricating or pooling degraded runs (F-008, F-010).
 type ModelAssistedBenchmarkReport struct {
 	Executed                   bool                       `json:"executed"`
 	SkipReason                 string                     `json:"skip_reason,omitempty"`
+	ExercisedAction            string                     `json:"exercised_action,omitempty"`
 	BudgetCapUSD               float64                    `json:"budget_cap_usd,omitempty"`
 	StopReason                 string                     `json:"stop_reason,omitempty"`
 	BoundViolated              bool                       `json:"bound_violated,omitempty"`
@@ -495,53 +571,354 @@ type ModelAssistedBenchmarkReport struct {
 	RegressionPairedApplicable bool                       `json:"regression_paired_applicable"`
 	RegressionPairedNote       string                     `json:"regression_paired_note,omitempty"`
 	PairedProjectIDs           []string                   `json:"paired_project_ids,omitempty"`
+	QualifiedSingleProjectIDs  []string                   `json:"qualified_single_project_ids,omitempty"`
+	QualifiedMultiProjectIDs   []string                   `json:"qualified_multi_project_ids,omitempty"`
+	IncompleteArmProjects      []IncompleteArmProject     `json:"incomplete_arm_projects,omitempty"`
 	SkippedProjectIDs          []string                   `json:"skipped_project_ids,omitempty"`
 	DegradedProjectIDs         []string                   `json:"degraded_project_ids,omitempty"`
 	ProjectDiagnostics         map[string]string          `json:"project_diagnostics,omitempty"`
 	Warnings                   []string                   `json:"warnings,omitempty"`
 	Projects                   []IndependentProjectResult `json:"projects,omitempty"`
+	SingleModel                *ArmBenchmarkSummary       `json:"single_model,omitempty"`
+	MultiModel                 *ArmBenchmarkSummary       `json:"multi_model,omitempty"`
 	StaticPaired               *IndependentMetricSummary  `json:"static_paired,omitempty"`
 	ModelPaired                *IndependentMetricSummary  `json:"model_paired,omitempty"`
 	DeltaSummary               *BenchmarkDeltaSummary     `json:"delta_summary,omitempty"`
+	SingleVsStatic             *BenchmarkDeltaSummary     `json:"single_vs_static,omitempty"`
+	MultiVsStatic              *BenchmarkDeltaSummary     `json:"multi_vs_static,omitempty"`
+	MultiVsSingle              *BenchmarkDeltaSummary     `json:"multi_vs_single,omitempty"`
 	TotalCostUSD               float64                    `json:"total_cost_usd"`
 	UncertainCostUSD           float64                    `json:"uncertain_cost_usd,omitempty"`
 	TotalLatencyMs             int64                      `json:"total_latency_ms"`
 }
 
+// WorkflowExpectedGap declares one deterministic ground-truth gap item in a workflow accuracy case.
+type WorkflowExpectedGap struct {
+	OracleID           string                        `json:"oracle_id"`
+	Kind               types.BusinessWorkflowGapKind `json:"kind"`
+	PathSubstring      string                        `json:"path_substring,omitempty"`
+	TitleKeywords      []string                      `json:"title_keywords,omitempty"`
+	MaskedPositive     bool                          `json:"masked_positive,omitempty"`
+	ForbiddenEpistemic []types.EpistemicTier         `json:"forbidden_epistemic,omitempty"`
+}
+
+// WorkflowOracleCase declares one standalone multi-language test case or external OSS slice
+// check evaluated by RunBusinessWorkflowAccuracyBenchmark.
+type WorkflowOracleCase struct {
+	CaseID                string                          `json:"case_id"`
+	Language              string                          `json:"language"`
+	Title                 string                          `json:"title"`
+	Kind                  string                          `json:"kind"`          // positive | negative_control | abstention_boundary
+	SourceCohort          string                          `json:"source_cohort"` // benchmark_suite | external_oss_slice
+	ProjectID             string                          `json:"project_id,omitempty"`
+	Files                 map[string]string               `json:"files,omitempty"`
+	DenyGlobs             []string                        `json:"deny_globs,omitempty"`
+	ExpectedGaps          []WorkflowExpectedGap           `json:"expected_gaps,omitempty"`
+	NegativeKinds         []types.BusinessWorkflowGapKind `json:"negative_kinds,omitempty"`
+	ExpectAbstentionKinds []types.BusinessWorkflowGapKind `json:"expect_abstention_kinds,omitempty"`
+}
+
+// WorkflowMatchedGap records one 1-to-1 matched gap between AnalyzeBusinessWorkflows output and an oracle item.
+type WorkflowMatchedGap struct {
+	MatchedOracleID string                        `json:"matched_oracle_id"`
+	GapID           string                        `json:"gap_id"`
+	Kind            types.BusinessWorkflowGapKind `json:"kind"`
+	EpistemicTier   types.EpistemicTier           `json:"epistemic_tier"`
+	EvidenceRefs    []string                      `json:"evidence_refs,omitempty"`
+}
+
+// WorkflowCaseResult records per-case TP/FP/FN/Abstention evaluation over 1-to-1 oracle matching.
+type WorkflowCaseResult struct {
+	CaseID             string               `json:"case_id"`
+	Language           string               `json:"language"`
+	Kind               string               `json:"kind"`
+	SourceCohort       string               `json:"source_cohort"`
+	AbstainedDetectors []string             `json:"abstained_detectors,omitempty"`
+	EmittedGaps        int                  `json:"emitted_gaps"`
+	TP                 int                  `json:"tp"`
+	FP                 int                  `json:"fp"`
+	FN                 int                  `json:"fn"`
+	AbstentionCount    int                  `json:"abstention_count"`
+	Matches            []WorkflowMatchedGap `json:"matches,omitempty"`
+}
+
+// DetectorAccuracyMetrics reports FP/FN precision/recall and epistemic bounds for one gap detector.
+type DetectorAccuracyMetrics struct {
+	Kind                       types.BusinessWorkflowGapKind `json:"kind"`
+	PositivesTotal             int                           `json:"positives_total"`
+	PositivesEvaluated         int                           `json:"positives_evaluated"`
+	NegativesTotal             int                           `json:"negatives_total"`
+	TP                         int                           `json:"tp"`
+	FP                         int                           `json:"fp"`
+	FN                         int                           `json:"fn"`
+	AbstentionCount            int                           `json:"abstention_count"`
+	PrecisionApplicable        bool                          `json:"precision_applicable"`
+	RecallAllApplicable        bool                          `json:"recall_all_applicable"`
+	RecallEvaluatedApplicable  bool                          `json:"recall_evaluated_applicable"`
+	FPRApplicable              bool                          `json:"fpr_applicable"`
+	Precision                  float64                       `json:"precision"`
+	RecallOverAllPositives     float64                       `json:"recall_over_all_positives"`
+	RecallOverEvaluatedPositives float64                     `json:"recall_over_evaluated_positives"`
+	FalsePositiveRate          float64                       `json:"false_positive_rate"`
+	FalseNegativeRate          float64                       `json:"false_negative_rate"`
+	AbstentionRate             float64                       `json:"abstention_rate"`
+	AbsenceConfirmedViolations int                           `json:"absence_confirmed_violations"`
+}
+
+// WorkflowAccuracyAggregate aggregates workflow gap accuracy across all 7 detectors and cases.
+type WorkflowAccuracyAggregate struct {
+	TotalCases                   int     `json:"total_cases"`
+	ExternalOSSSlicesEvaluated   int     `json:"external_oss_slices_evaluated"`
+	PositivesTotal               int     `json:"positives_total"`
+	PositivesEvaluated           int     `json:"positives_evaluated"`
+	NegativesTotal               int     `json:"negatives_total"`
+	TP                           int     `json:"tp"`
+	FP                           int     `json:"fp"`
+	FN                           int     `json:"fn"`
+	AbstentionCount              int     `json:"abstention_count"`
+	PrecisionApplicable          bool    `json:"precision_applicable"`
+	RecallAllApplicable          bool    `json:"recall_all_applicable"`
+	RecallEvaluatedApplicable    bool    `json:"recall_evaluated_applicable"`
+	FPRApplicable                bool    `json:"fpr_applicable"`
+	Precision                    float64 `json:"precision"`
+	RecallOverAllPositives       float64 `json:"recall_over_all_positives"`
+	RecallOverEvaluatedPositives float64 `json:"recall_over_evaluated_positives"`
+	FalsePositiveRate            float64 `json:"false_positive_rate"`
+	FalseNegativeRate            float64 `json:"false_negative_rate"`
+	AbstentionRate               float64 `json:"abstention_rate"`
+	AbsenceConfirmedViolations   int     `json:"absence_confirmed_violations"`
+}
+
+// BusinessWorkflowAccuracyReport summarizes precision, recall, abstentions, and absence epistemic safety across all 7 workflow detectors.
+type BusinessWorkflowAccuracyReport struct {
+	GeneratedAt         time.Time                          `json:"generated_at"`
+	Aggregate           WorkflowAccuracyAggregate          `json:"aggregate"`
+	ByDetector          map[string]DetectorAccuracyMetrics `json:"by_detector"`
+	Cases               []WorkflowCaseResult               `json:"cases"`
+	ExternalOSSSliceIDs []string                           `json:"external_oss_slice_ids,omitempty"`
+}
+
+// CodingTaskCaseResult records real orchestrator lifecycle verification over one isolated Go task.
+type CodingTaskCaseResult struct {
+	TaskID                  string  `json:"task_id"`
+	OrchestratorTaskID      string  `json:"orchestrator_task_id,omitempty"`
+	Role                    string  `json:"role"` // positive_minimal_fix | negative_regressive_control
+	FinalTaskStatus         string  `json:"final_task_status"`
+	Verified                bool    `json:"verified"`
+	RejectedAsExpected      bool    `json:"rejected_as_expected,omitempty"`
+	MilestonesCompleted     int     `json:"milestones_completed"`
+	MilestonesTotal         int     `json:"milestones_total"`
+	CodeModified            bool    `json:"code_modified"`
+	TestsPassed             bool    `json:"tests_passed"`
+	IndependentReviewPassed bool    `json:"independent_review_passed"`
+	TestsBeforePassed       int     `json:"tests_before_passed"`
+	TestsBeforeFailed       int     `json:"tests_before_failed"`
+	TestsAfterPassed        int     `json:"tests_after_passed"`
+	TestsAfterFailed        int     `json:"tests_after_failed"`
+	TestPassDelta           int     `json:"test_pass_delta"`
+	ChangedLines            int     `json:"changed_lines"`
+	TargetMaxLines          int     `json:"target_max_lines"`
+	PatchMinimalityScore        float64  `json:"patch_minimality_score"`
+	Regressed                   bool     `json:"regressed"`
+	TestsStatus                 string   `json:"tests_status,omitempty"`
+	MaterializedCommandExecuted bool     `json:"materialized_command_executed,omitempty"`
+	MaterializedCommandExitCode int      `json:"materialized_command_exit_code"`
+	ProofKindsObserved          []string `json:"proof_kinds_observed,omitempty"`
+	VerifyError                 string   `json:"verify_error,omitempty"`
+}
+
+// CodingTaskQualityReport captures grounded real verify_tasks + go test lifecycle quality separately from synthetic replay.
+type CodingTaskQualityReport struct {
+	EvaluationMode            string                 `json:"evaluation_mode"`
+	GeneratedAt               time.Time              `json:"generated_at"`
+	ScriptedReviewerOffline   bool                   `json:"scripted_reviewer_offline"`
+	DisclosureNote            string                 `json:"disclosure_note,omitempty"`
+	TasksEvaluated            int                    `json:"tasks_evaluated"`
+	PositiveTasksTotal        int                    `json:"positive_tasks_total"`
+	TasksVerified             int                    `json:"tasks_verified"`
+	MilestoneCompletenessRate float64                `json:"milestone_completeness_rate"`
+	TestPassDelta             int                    `json:"test_pass_delta"`
+	PatchMinimalityScore      float64                `json:"patch_minimality_score"`
+	PostFixRegressionRate     float64                `json:"post_fix_regression_rate"`
+	NegativeControlCaught     bool                   `json:"negative_control_caught"`
+	TotalLatencyMs            int64                  `json:"total_latency_ms"`
+	Tasks                     []CodingTaskCaseResult `json:"tasks"`
+}
+
+// HumanEvalPacketSchemaVersion pins the blind review packet and human submission schema version.
+const HumanEvalPacketSchemaVersion = "human_eval_v1"
+
+// HumanEvalAttestationSchemaVersion pins the operator intake attestation manifest schema version.
+const HumanEvalAttestationSchemaVersion = "human_eval_attestation_v1"
+
+// HumanEvalProvenanceModeOperatorAttested identifies unblinded human evaluation reports backed by
+// an explicit operator attestation bound by SHA-256 to every scored submission file.
+const HumanEvalProvenanceModeOperatorAttested = "operator_attested_human_intake"
+
+// HumanEvalFindingItem holds one anonymized finding/recommendation inside a blind review packet.
+type HumanEvalFindingItem struct {
+	ItemIndex      int      `json:"item_index"`
+	ItemRef        string   `json:"item_ref"`
+	Title          string   `json:"title"`
+	Perspective    string   `json:"perspective"`
+	Summary        string   `json:"summary,omitempty"`
+	Recommendation string   `json:"recommendation,omitempty"`
+	EvidenceRefs   []string `json:"evidence_refs,omitempty"`
+}
+
+// HumanEvalArmPayload contains anonymized outputs for one blinded experimental arm in a packet.
+type HumanEvalArmPayload struct {
+	BlindArmID string                 `json:"blind_arm_id"` // arm_a | arm_b | arm_c
+	Items      []HumanEvalFindingItem `json:"items"`
+}
+
+// HumanEvalPacket represents one integrity-sealed blind human engineer review packet for a project.
+type HumanEvalPacket struct {
+	SchemaVersion          string                `json:"schema_version"`
+	PacketID               string                `json:"packet_id"`
+	PacketSHA256           string                `json:"packet_sha256"`
+	ArmMapCommitmentSHA256 string                `json:"arm_map_commitment_sha256"`
+	ProjectID              string                `json:"project_id"`
+	Language               string                `json:"language"`
+	Cohort                 string                `json:"cohort"` // curated_fixtures | external_repos | live_internal_repos
+	Arms                   []HumanEvalArmPayload `json:"arms"`
+}
+
+// HumanEvalKeyMap seals the mapping from blind arm labels back to true experimental arms in sealed/arm_key_map.json.
+type HumanEvalKeyMap struct {
+	SchemaVersion    string                       `json:"schema_version"`
+	GeneratedAt      time.Time                    `json:"generated_at"`
+	Packets          map[string]map[string]string `json:"packets"`                     // packet_id -> blind_arm_id -> true_arm (static_only | single_model | multi_model)
+	CommitmentNonces map[string]string            `json:"commitment_nonces,omitempty"` // packet_id -> random hex nonce bound to packet.arm_map_commitment_sha256
+}
+
+// HumanEvalOperatorAttestation records an explicit operator attestation binding the exact
+// SHA-256 digest of every submission file in submissions/ (and optional enrolled evaluator roster).
+type HumanEvalOperatorAttestation struct {
+	SchemaVersion         string            `json:"schema_version"`
+	AttestedBy            string            `json:"attested_by"`
+	AttestedAt            string            `json:"attested_at"` // RFC3339 timestamp
+	SubmissionFilesSHA256 map[string]string `json:"submission_files_sha256"`
+	EnrolledEvaluators    []string          `json:"enrolled_evaluators,omitempty"`
+	Notes                 string            `json:"notes,omitempty"`
+}
+
+// HumanEvalExportSummary summarizes files exported by ExportHumanEvalBlindPackets.
+type HumanEvalExportSummary struct {
+	SchemaVersion          string   `json:"schema_version"`
+	OutDir                 string   `json:"out_dir"`
+	PacketsExported        int      `json:"packets_exported"`
+	ArmsIncluded           []string `json:"arms_included"`
+	KeyMapPath             string   `json:"key_map_path"`
+	SubmissionTemplatePath string   `json:"submission_template_path"`
+}
+
+// HumanEvalItemRating holds one engineer's binary/structured judgment on a single packet item.
+type HumanEvalItemRating struct {
+	ItemRef        string `json:"item_ref"`
+	Verdict        string `json:"verdict"` // valid_useful | valid_low_value | false_positive | duplicate | ungrounded | out_of_scope
+	Useful         bool   `json:"useful"`
+	Actionable     bool   `json:"actionable"`
+	EvidenceValid  bool   `json:"evidence_valid"`
+	FalsePositive  bool   `json:"false_positive"`
+	Notes          string `json:"notes,omitempty"`
+}
+
+// HumanEvalSubmission represents one human engineer's completed blind evaluation form.
+type HumanEvalSubmission struct {
+	SchemaVersion           string                `json:"schema_version"`
+	PacketID                string                `json:"packet_id"`
+	PacketSHA256            string                `json:"packet_sha256"`
+	BlindArmID              string                `json:"blind_arm_id"`
+	EvaluatorType           string                `json:"evaluator_type"` // MUST strictly equal "human"
+	EvaluatorID             string                `json:"evaluator_id"`
+	EvaluatedAt             string                `json:"evaluated_at"` // RFC3339 timestamp
+	Scores                  map[string]any        `json:"scores"`       // Rubric dimension -> int 1..5 or "not_applicable"
+	ItemRatings             []HumanEvalItemRating `json:"item_ratings,omitempty"`
+	MissedIssueDescriptions []string              `json:"missed_issue_descriptions,omitempty"`
+	PreferredBlindArmID     string                `json:"preferred_blind_arm_id,omitempty"`
+}
+
+// HumanEvalArmMetrics aggregates unblinded human evaluation scores for one true experimental arm.
+type HumanEvalArmMetrics struct {
+	TrueArm            string             `json:"true_arm"`
+	EvaluatedPackets   int                `json:"evaluated_packets"`
+	SubmissionsCount   int                `json:"submissions_count"`
+	MeanScores         map[string]float64 `json:"mean_scores"`
+	UsefulItemRate     float64            `json:"useful_item_rate"`
+	ActionableItemRate float64            `json:"actionable_item_rate"`
+	FalsePositiveRate  float64            `json:"false_positive_rate"`
+	WinCount           int                `json:"win_count"`
+	WinRate            float64            `json:"win_rate"`
+}
+
+// HumanEvalCohortMetrics aggregates human scores per project cohort.
+type HumanEvalCohortMetrics struct {
+	Cohort           string             `json:"cohort"`
+	SubmissionsCount int                `json:"submissions_count"`
+	EvaluatedPackets int                `json:"evaluated_packets"`
+	MeanScores       map[string]float64 `json:"mean_scores"`
+	FalsePositiveRate float64           `json:"false_positive_rate"`
+}
+
 // HumanEvaluationReport explicitly discloses whether independent human-evaluated
 // engineering-intelligence assessment has been conducted (never implied by automated suites).
 type HumanEvaluationReport struct {
-	Executed         bool     `json:"executed"`
-	Status           string   `json:"status"` // e.g. "not_conducted"
-	RubricDimensions []string `json:"rubric_dimensions,omitempty"`
-	Disclaimer       string   `json:"disclaimer,omitempty"`
+	Executed             bool                              `json:"executed"`
+	Status               string                            `json:"status"` // "not_conducted" | "partial" | "completed"
+	ProvenanceMode       string                            `json:"provenance_mode,omitempty"`
+	AttestedBy           string                            `json:"attested_by,omitempty"`
+	AttestedAt           string                            `json:"attested_at,omitempty"`
+	EnrolledRosterUsed   bool                              `json:"enrolled_roster_used,omitempty"`
+	RubricDimensions     []string                          `json:"rubric_dimensions,omitempty"`
+	SubmissionSetDigest  string                            `json:"submission_set_digest,omitempty"`
+	UniqueEvaluators     int                               `json:"unique_evaluators"`
+	SubmissionsCount     int                               `json:"submissions_count"`
+	EvaluatedProjectIDs  []string                          `json:"evaluated_project_ids,omitempty"`
+	TotalRatedItems      int                               `json:"total_rated_items"`
+	HumanLoggedFNCount   int                               `json:"human_logged_fn_count"`
+	InterRaterApplicable bool                              `json:"inter_rater_applicable"`
+	InterRaterAgreement  float64                           `json:"inter_rater_agreement"`
+	ByArm                map[string]HumanEvalArmMetrics    `json:"by_arm,omitempty"`
+	ByCohort             map[string]HumanEvalCohortMetrics `json:"by_cohort,omitempty"`
+	Disclaimer           string                            `json:"disclaimer,omitempty"`
 }
 
 // IndependentIntelligenceReport aggregates engineering intelligence metrics across
 // independent multi-language projects, external OSS slices, and live production codebase packages.
 type IndependentIntelligenceReport struct {
-	EvaluationMode                string                        `json:"evaluation_mode"`
-	GeneratedAt                   time.Time                     `json:"generated_at"`
-	Projects                      []IndependentProjectResult    `json:"projects"`
-	RequirementOmissionRecall     float64                       `json:"requirement_omission_recall"`
-	FunctionalCompletenessRecall  float64                       `json:"functional_completeness_recall"`
-	ArchitectureInsightQuality    float64                       `json:"architecture_insight_quality"`
-	ArchitectureInsightPrecision  float64                       `json:"architecture_insight_precision"`
-	BlastRadiusRecall             float64                       `json:"blast_radius_recall"`
-	UsefulRecommendationPrecision float64                       `json:"useful_recommendation_precision"`
-	FalsePositiveRate             float64                       `json:"false_positive_rate"`
-	EvidenceAccuracy              float64                       `json:"evidence_accuracy"`
-	RecommendationAcceptanceRate  float64                       `json:"recommendation_acceptance_rate"`
-	RegressionDetectionRate       float64                       `json:"regression_detection_rate"`
-	TotalCostUSD                  float64                       `json:"total_cost_usd"`
-	TotalLatencyMs                int64                         `json:"total_latency_ms"`
-	CrossLanguageQuality          *CrossLanguageQualityReport   `json:"cross_language_quality,omitempty"`
-	StaticOnly                    *IndependentMetricSummary     `json:"static_only,omitempty"`
-	CuratedFixtures               *IndependentMetricSummary     `json:"curated_fixtures,omitempty"`
-	ExternalRepos                 *IndependentMetricSummary     `json:"external_repos,omitempty"`
-	LiveInternalRepos             *IndependentMetricSummary     `json:"live_internal_repos,omitempty"`
-	ModelAssisted                 *ModelAssistedBenchmarkReport `json:"model_assisted,omitempty"`
-	HumanEvaluation               *HumanEvaluationReport        `json:"human_evaluation,omitempty"`
-	GateCoverage                  string                        `json:"gate_coverage,omitempty"`
-	Limitations                   []string                      `json:"limitations,omitempty"`
+	EvaluationMode                 string                          `json:"evaluation_mode"`
+	GeneratedAt                    time.Time                       `json:"generated_at"`
+	Projects                       []IndependentProjectResult      `json:"projects"`
+	RequirementOmissionRecall      float64                         `json:"requirement_omission_recall"`
+	FunctionalCompletenessRecall   float64                         `json:"functional_completeness_recall"`
+	ImplicitGapApplicable          bool                            `json:"implicit_gap_applicable"`
+	ImplicitGapRecall              float64                         `json:"implicit_gap_recall"`
+	ArchitectureInsightQuality     float64                         `json:"architecture_insight_quality"`
+	ArchitectureInsightPrecision   float64                         `json:"architecture_insight_precision"`
+	BlastRadiusRecall              float64                         `json:"blast_radius_recall"`
+	BlastRadiusPrecisionApplicable bool                            `json:"blast_radius_precision_applicable"`
+	BlastRadiusPrecision           float64                         `json:"blast_radius_precision"`
+	UsefulRecommendationPrecision  float64                         `json:"useful_recommendation_precision"`
+	FalsePositiveRate              float64                         `json:"false_positive_rate"`
+	EvidenceAccuracy               float64                         `json:"evidence_accuracy"`
+	RecommendationAcceptanceRate   float64                         `json:"recommendation_acceptance_rate"`
+	RegressionDetectionRate        float64                         `json:"regression_detection_rate"`
+	FindingLevelFPCount            int                             `json:"finding_level_fp_count"`
+	FindingLevelFNCount            int                             `json:"finding_level_fn_count"`
+	CostPerUsefulApplicable        bool                            `json:"cost_per_useful_applicable"`
+	CostPerUsefulRecommendation    float64                         `json:"cost_per_useful_recommendation"`
+	TotalCostUSD                   float64                         `json:"total_cost_usd"`
+	TotalLatencyMs                 int64                           `json:"total_latency_ms"`
+	CrossLanguageQuality           *CrossLanguageQualityReport     `json:"cross_language_quality,omitempty"`
+	StaticOnly                     *IndependentMetricSummary       `json:"static_only,omitempty"`
+	CuratedFixtures                *IndependentMetricSummary       `json:"curated_fixtures,omitempty"`
+	ExternalRepos                  *IndependentMetricSummary       `json:"external_repos,omitempty"`
+	LiveInternalRepos              *IndependentMetricSummary       `json:"live_internal_repos,omitempty"`
+	WorkflowAccuracy               *BusinessWorkflowAccuracyReport `json:"workflow_accuracy,omitempty"`
+	CodingTaskQuality              *CodingTaskQualityReport        `json:"coding_task_quality,omitempty"`
+	ModelAssisted                  *ModelAssistedBenchmarkReport   `json:"model_assisted,omitempty"`
+	HumanEvaluation                *HumanEvaluationReport          `json:"human_evaluation,omitempty"`
+	GateCoverage                   string                          `json:"gate_coverage,omitempty"`
+	Limitations                    []string                        `json:"limitations,omitempty"`
 }

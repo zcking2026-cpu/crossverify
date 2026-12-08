@@ -61,6 +61,7 @@ type tasksCoordinator struct {
 	onAfterRollbackPrecheckFn func(auditID, taskID, attemptID string) error
 	onBeforeRollbackSaveFn    func(auditID, taskID, attemptID string) error
 	onAfterExecLeaseAcquireFn func(auditID, taskID, attemptID string) error
+	onAfterTaskExecCheckpoint func(auditID, taskID, attemptID string, status types.TaskExecutionStatus) error
 	leaseHeartbeatInterval    time.Duration
 
 	inFlight inFlightTracker[*transport.TasksResponse]
@@ -180,6 +181,28 @@ func (tc *tasksCoordinator) runOnAfterExecLeaseAcquire(auditID, taskID, attemptI
 		return nil
 	}
 	return fn(auditID, taskID, attemptID)
+}
+
+func (tc *tasksCoordinator) setOnAfterTaskExecCheckpointFn(fn func(auditID, taskID, attemptID string, status types.TaskExecutionStatus) error) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.onAfterTaskExecCheckpoint = fn
+	tc.mu.Unlock()
+}
+
+func (tc *tasksCoordinator) runOnAfterTaskExecCheckpoint(auditID, taskID, attemptID string, status types.TaskExecutionStatus) error {
+	if tc == nil {
+		return nil
+	}
+	tc.mu.RLock()
+	fn := tc.onAfterTaskExecCheckpoint
+	tc.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(auditID, taskID, attemptID, status)
 }
 
 func newTasksCoordinator(cfg *config.Config, store *session.Store, collabStore *session.CollabStore) *tasksCoordinator {
@@ -339,29 +362,31 @@ func (tc *tasksCoordinator) tasksWithMode(ctx context.Context, req transport.Tas
 	default:
 		return nil, fmt.Errorf("unsupported verify_tasks action %q (expected create|list|get|update|verify|plan|execute|pause|resume|cancel|rollback)", req.Action)
 	}
-	if rerr != nil {
-		return nil, rerr
-	}
 	if resp != nil && tc.cfg != nil && resp.PermissionSummary == "" {
 		resp.PermissionSummary = buildEffectiveTaskPermissionSummary(tc.cfg, sess, req.AutonomyMode)
+	}
+	if rerr != nil {
+		return resp, rerr
 	}
 	return resp, nil
 }
 
-// CheckLiveWorkspaceDrift inspects all VERIFIED tasks against the live workspace snapshot and
-// atomically records drift transitions (VERIFIED -> RE_REVIEW_PENDING) when affected files diverge.
+// CheckLiveWorkspaceDrift inspects all VERIFIED tasks (and snapshot-bound partial milestones on
+// IMPLEMENTED / RE_REVIEW_PENDING tasks) against the live workspace snapshot, atomically
+// recording VERIFIED -> RE_REVIEW_PENDING drift transitions and invalidating stale partial
+// milestones under CAS when affected files diverge.
 func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persistence.Session, cs *persistence.CollabState) (*persistence.CollabState, error) {
 	if tc == nil || tc.collab == nil || cs == nil || len(cs.Tasks) == 0 {
 		return cs, nil
 	}
-	hasVerified := false
+	hasDriftCandidate := false
 	for _, t := range cs.Tasks {
-		if t.Status == types.TaskVerified {
-			hasVerified = true
+		if t.Status == types.TaskVerified || hasInspectablePartialMilestones(t) {
+			hasDriftCandidate = true
 			break
 		}
 	}
-	if !hasVerified {
+	if !hasDriftCandidate {
 		return cs, nil
 	}
 
@@ -392,6 +417,13 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 		liveV1Err    error
 		liveV1Loaded bool
 	)
+	loadLiveV1 := func() (string, map[string]string, error) {
+		if !liveV1Loaded {
+			liveV1SHA, liveV1Hashes, liveV1Err = captureLegacyV1WorkspaceSnapshot(sb)
+			liveV1Loaded = true
+		}
+		return liveV1SHA, liveV1Hashes, liveV1Err
+	}
 	resolveDriftInputs := func(t types.ImprovementTask) (string, map[string]string, error) {
 		expected := strings.TrimSpace(t.ImplementedSnapshotSHA)
 		if expected != "" && !sandbox.IsV2WorkspaceFingerprint(expected) {
@@ -402,11 +434,7 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 				}
 				return computeLegacyEffectiveTaskSnapshotSHA(t.AffectedFiles, rawAffected), rawAffected, nil
 			}
-			if !liveV1Loaded {
-				liveV1SHA, liveV1Hashes, liveV1Err = captureLegacyV1WorkspaceSnapshot(sb)
-				liveV1Loaded = true
-			}
-			return liveV1SHA, liveV1Hashes, liveV1Err
+			return loadLiveV1()
 		}
 		if len(t.AffectedFiles) > 0 {
 			rawAffected, rerr := resolveTaskAffectedFileHashes(sb, snap.fullFileHashes, t.AffectedFiles)
@@ -439,18 +467,28 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 		return false, ""
 	}
 
+	preRevByTaskID := make(map[string]uint64, len(cs.Tasks))
 	needUpdate := false
 	for _, t := range cs.Tasks {
-		if t.Status != types.TaskVerified {
+		preRevByTaskID[t.ID] = t.Revision
+		if needUpdate {
 			continue
 		}
-		matchSnapSHA, fileHashes, matchErr := resolveDriftInputs(t)
-		if matchErr != nil {
+		if t.Status == types.TaskVerified {
+			matchSnapSHA, fileHashes, matchErr := resolveDriftInputs(t)
+			if matchErr != nil {
+				continue
+			}
+			if drifted, _ := checkTaskDrift(t, matchSnapSHA, fileHashes); drifted {
+				needUpdate = true
+			}
 			continue
 		}
-		if drifted, _ := checkTaskDrift(t, matchSnapSHA, fileHashes); drifted {
-			needUpdate = true
-			break
+		if hasInspectablePartialMilestones(t) {
+			drift, derr := inspectPartialMilestoneDrift(sb, t, snap, loadLiveV1)
+			if derr == nil && drift.hasChange() {
+				needUpdate = true
+			}
 		}
 	}
 	if !needUpdate {
@@ -463,48 +501,66 @@ func (tc *tasksCoordinator) CheckLiveWorkspaceDrift(auditID string, sess *persis
 		}
 		now := time.Now().UTC()
 		changed := false
+		verifiedDrifted := false
 		for i := range st.Tasks {
 			t := &st.Tasks[i]
-			if t.Status != types.TaskVerified {
+			if t.Status == types.TaskVerified {
+				matchSnapSHA, fileHashes, matchErr := resolveDriftInputs(*t)
+				if matchErr != nil {
+					continue
+				}
+				drifted, reason := checkTaskDrift(*t, matchSnapSHA, fileHashes)
+				if !drifted {
+					continue
+				}
+				prevStatus := t.Status
+				t.Status = types.TaskReReviewPending
+				t.DriftDetected = true
+				t.DriftReason = reason
+				_, stillHasBaselineDelta, baseErr := compareTaskSnapshotAgainstBaselineWithV1Loader(sb, *t, snap, loadLiveV1)
+				baselineEqual := strings.TrimSpace(t.BaselineSnapshotSHA) != "" && baseErr == nil && !stillHasBaselineDelta
+				invalidateTaskMilestones(t, baselineEqual, reason)
+				t.Revision++
+				t.UpdatedAt = now
+				effSnap := matchSnapSHA
+				if len(t.AffectedFiles) > 0 {
+					if expected := strings.TrimSpace(t.ImplementedSnapshotSHA); expected != "" && !sandbox.IsV2WorkspaceFingerprint(expected) {
+						effSnap = matchSnapSHA
+					} else {
+						effSnap = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, matchSnapSHA, fileHashes)
+					}
+				}
+				t.History = append(t.History, types.TaskTransition{
+					FromStatus:   prevStatus,
+					ToStatus:     types.TaskReReviewPending,
+					TaskRevision: t.Revision,
+					Actor:        "server",
+					Reason:       reason,
+					SnapshotSHA:  effSnap,
+					RecordedAt:   now,
+				})
+				changed = true
+				verifiedDrifted = true
 				continue
 			}
-			matchSnapSHA, fileHashes, matchErr := resolveDriftInputs(*t)
-			if matchErr != nil {
-				continue
-			}
-			drifted, reason := checkTaskDrift(*t, matchSnapSHA, fileHashes)
-			if !drifted {
-				continue
-			}
-			prevStatus := t.Status
-			t.Status = types.TaskReReviewPending
-			t.DriftDetected = true
-			t.DriftReason = reason
-			t.Revision++
-			t.UpdatedAt = now
-			effSnap := matchSnapSHA
-			if len(t.AffectedFiles) > 0 {
-				if expected := strings.TrimSpace(t.ImplementedSnapshotSHA); expected != "" && !sandbox.IsV2WorkspaceFingerprint(expected) {
-					effSnap = matchSnapSHA
-				} else {
-					effSnap = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, matchSnapSHA, fileHashes)
+			if hasInspectablePartialMilestones(*t) {
+				if preRev, ok := preRevByTaskID[t.ID]; !ok || t.Revision != preRev {
+					continue
+				}
+				drift, derr := inspectPartialMilestoneDrift(sb, *t, snap, loadLiveV1)
+				if derr != nil || !drift.hasChange() {
+					continue
+				}
+				if applyPartialMilestoneInvalidation(t, drift) {
+					t.UpdatedAt = now
+					changed = true
 				}
 			}
-			t.History = append(t.History, types.TaskTransition{
-				FromStatus:   prevStatus,
-				ToStatus:     types.TaskReReviewPending,
-				TaskRevision: t.Revision,
-				Actor:        "server",
-				Reason:       reason,
-				SnapshotSHA:  effSnap,
-				RecordedAt:   now,
-			})
-			changed = true
 		}
 		if !changed {
 			return errTxNoChange
 		}
-		if st.CollaborationState == types.CollabVerified {
+		if verifiedDrifted && st.CollaborationState == types.CollabVerified {
 			if err := collab.ValidateTransition(st.CollaborationState, types.CollabReReviewPending); err != nil {
 				return err
 			}
@@ -779,6 +835,7 @@ func (tc *tasksCoordinator) createTask(
 				BaselineFileHashes:     baselineFileHashes,
 				BaselineMetadataHashes: baselineMetaHashes,
 				Status:                 types.TaskOpen,
+				Milestones:             newInitialTaskMilestones(mode),
 				History: []types.TaskTransition{
 					{
 						ToStatus:     types.TaskOpen,
@@ -869,8 +926,14 @@ func (tc *tasksCoordinator) updateTask(
 
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
 		// Capture live implementation snapshot before taking collab.lock when needed (F-006: never swallow capture failures).
+		var liveSB *sandbox.Sandbox
 		var liveSnap *workspaceSnapshot
+		var livePreAugSnap *workspaceSnapshot
 		var liveSnapErr error
+		var preDeltaComputed bool
+		var preBaselineSHA string
+		var preHasBaselineDelta bool
+		var preBaselineDeltaErr error
 		if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
 			ws := session.ResolveSessionWorkspace(sess)
 			if strings.TrimSpace(ws) == "" {
@@ -880,20 +943,31 @@ func (tc *tasksCoordinator) updateTask(
 			} else if sb, _, _, serr := buildWorkspaceSandbox(normWS, sess.AuditType, tc.cfg); serr != nil {
 				liveSnapErr = fmt.Errorf("build workspace sandbox: %w", serr)
 			} else {
+				liveSB = sb
 				var targetAffected []string
 				var recordedExtraPaths []string
+				var existingTask *types.ImprovementTask
 				if existingCS, lerr := tc.collab.LoadArtifactFree(auditID); lerr == nil && existingCS != nil {
 					if tidx := findTaskIdxByID(existingCS.Tasks, taskID); tidx >= 0 {
-						tExisting := existingCS.Tasks[tidx]
-						targetAffected = slices.Clone(tExisting.AffectedFiles)
+						cpExisting := types.CloneImprovementTask(existingCS.Tasks[tidx])
+						existingTask = &cpExisting
+						targetAffected = slices.Clone(cpExisting.AffectedFiles)
 						if len(targetAffected) == 0 {
-							recordedExtraPaths = collectRecordedMapPaths(tExisting.BaselineFileHashes, tExisting.ImplementedFileHashes)
+							recordedExtraPaths = collectRecordedMapPaths(cpExisting.BaselineFileHashes, cpExisting.ImplementedFileHashes)
 						}
 					}
 				}
 				if snap, cerr := captureWorkspaceSnapshot(sb, targetAffected); cerr != nil {
 					liveSnapErr = fmt.Errorf("capture workspace snapshot: %w", cerr)
 				} else {
+					preAug := snap
+					preAug.fullFileHashes = types.CloneStringMap(snap.fullFileHashes)
+					livePreAugSnap = &preAug
+					if existingTask != nil {
+						_, preHasBaselineDelta, preBaselineDeltaErr = compareTaskSnapshotAgainstBaseline(sb, *existingTask, preAug)
+						preBaselineSHA = strings.TrimSpace(existingTask.BaselineSnapshotSHA)
+						preDeltaComputed = true
+					}
 					if len(targetAffected) == 0 && len(recordedExtraPaths) > 0 {
 						augmentFullHashesWithRecordedDiskPaths(sb, snap.fullFileHashes, recordedExtraPaths)
 					}
@@ -948,6 +1022,7 @@ func (tc *tasksCoordinator) updateTask(
 
 			prevStatus := t.Status
 			snapSHA := ""
+			hasBaselineDelta := false
 			if targetStatus == types.TaskImplemented || targetStatus == types.TaskReReviewPending {
 				if liveSnapErr != nil || liveSnap == nil {
 					if liveSnapErr == nil {
@@ -958,6 +1033,16 @@ func (tc *tasksCoordinator) updateTask(
 				snapSHA = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, liveSnap.fullSnapshotSHA, liveSnap.fullFileHashes)
 				if strings.TrimSpace(snapSHA) == "" {
 					return fmt.Errorf("failed to compute implementation snapshot SHA for task %s", t.ID)
+				}
+				var deltaErr error
+				if preDeltaComputed && strings.TrimSpace(t.BaselineSnapshotSHA) == preBaselineSHA {
+					hasBaselineDelta = preHasBaselineDelta
+					deltaErr = preBaselineDeltaErr
+				} else if liveSB != nil && livePreAugSnap != nil {
+					_, hasBaselineDelta, deltaErr = compareTaskSnapshotAgainstBaseline(liveSB, *t, *livePreAugSnap)
+				}
+				if deltaErr != nil {
+					return fmt.Errorf("compare implementation snapshot against baseline for task %s: %w", t.ID, deltaErr)
 				}
 				t.ImplementedSnapshotSHA = snapSHA
 				t.ImplementedSnapshotFormat = taskSnapshotFormatV2Native
@@ -979,6 +1064,29 @@ func (tc *tasksCoordinator) updateTask(
 			reason := strings.TrimSpace(req.Reason)
 			if reason == "" {
 				reason = fmt.Sprintf("caller updated task status to %s", targetStatus)
+			}
+			switch targetStatus {
+			case types.TaskImplemented:
+				applyImplementationMilestones(t, snapSHA, t.Revision, now, hasBaselineDelta, false, nil)
+			case types.TaskReReviewPending:
+				if hasBaselineDelta && t.Milestones != nil && t.Milestones.CodeModified && t.Milestones.CodeModifiedSnapshotSHA == snapSHA {
+					if t.Milestones.TestsPassed && strings.TrimSpace(t.Milestones.TestsSnapshotSHA) != snapSHA {
+						clearTestsMilestones(t.Milestones, t.VerificationMode)
+					}
+					clearReviewMilestones(t.Milestones)
+					t.Milestones.InvalidatedReason = ""
+				} else {
+					applyImplementationMilestones(t, snapSHA, t.Revision, now, hasBaselineDelta, false, nil)
+				}
+			case types.TaskOpen, types.TaskInProgress:
+				if t.HostLifecycleStatus == "cancelled" {
+					t.HostLifecycleStatus = "active"
+					t.HostLifecycleReason = ""
+				}
+				if prevStatus == types.TaskImplemented || prevStatus == types.TaskReReviewPending || prevStatus == types.TaskRegressed ||
+					(t.Milestones != nil && (t.Milestones.CodeModified || t.Milestones.TestsPassed || t.Milestones.IndependentReviewPassed)) {
+					invalidateTaskMilestones(t, false, reason)
+				}
 			}
 			t.History = append(t.History, types.TaskTransition{
 				FromStatus:   prevStatus,
@@ -1031,7 +1139,15 @@ func (tc *tasksCoordinator) updateTask(
 			return nil, err
 		}
 
-		return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, nil), nil
+		var warnings []string
+		if !replayed && updatedTask != nil && updatedCS != nil && (targetStatus == types.TaskInProgress || targetStatus == types.TaskImplemented) {
+			if unmet := computeUnmetDependencies(updatedCS.Tasks, *updatedTask); len(unmet) > 0 {
+				warnings = append(warnings, fmt.Sprintf("task %s updated to %s while dependencies remain unverified (%s); execute/verify will block until dependencies are VERIFIED",
+					updatedTask.ID, targetStatus, strings.Join(unmet, ", ")))
+			}
+		}
+
+		return buildTasksResponse(auditID, updatedCS, updatedTask, nil, detailMode, replayed, warnings), nil
 	})
 }
 
@@ -1057,6 +1173,11 @@ func (tc *tasksCoordinator) withIdempotencyInFlight(
 		select {
 		case <-entry.done:
 			if entry.err != nil {
+				if entry.resp != nil {
+					cp := cloneTasksResponse(entry.resp)
+					cp.Replayed = true
+					return cp, entry.err
+				}
 				return nil, entry.err
 			}
 			if entry.resp != nil {
@@ -1192,25 +1313,29 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	var newEvidence []types.EvidenceReference
 
 	// PROOF 1: snapshot_delta — live workspace snapshot MUST differ from BaselineSnapshotSHA.
-	baselineRecorded := strings.TrimSpace(targetTask.BaselineSnapshotSHA)
-	liveBaselineSHA, _, berr := matchTaskSnapshotAndHashes(sb, liveSnap, targetTask.AffectedFiles, baselineRecorded)
+	liveBaselineSHA, hasBaselineDelta, berr := compareTaskSnapshotAgainstBaseline(sb, targetTask, liveSnap)
 	if berr != nil {
-		return nil, fmt.Errorf("capture matching baseline workspace snapshot: %w", berr)
+		return nil, fmt.Errorf("compare live workspace against baseline snapshot: %w", berr)
 	}
-	if len(targetTask.AffectedFiles) == 0 && snapshotFingerprintMatchesForFormat(liveSnap, baselineRecorded, targetTask.BaselineSnapshotFormat) {
-		liveBaselineSHA = baselineRecorded
-	}
-	if baselineRecorded != "" && liveBaselineSHA == baselineRecorded && len(targetTask.AffectedFiles) == 0 && (len(targetTask.BaselineFileHashes) > 0 || len(targetTask.BaselineMetadataHashes) > 0) {
-		deltaSHA, hasDelta, derr := detectWorkspaceWideBaselineDelta(sb, liveSnap, baselineRecorded, targetTask.BaselineSnapshotFormat, targetTask.BaselineFileHashes, targetTask.BaselineMetadataHashes)
-		if derr != nil {
-			return nil, fmt.Errorf("compare live workspace against baseline recorded files: %w", derr)
+	if !hasBaselineDelta {
+		unchangedReason := fmt.Sprintf("workspace snapshot %s reverted or unchanged from baseline %s", truncateHex(liveBaselineSHA), truncateHex(targetTask.BaselineSnapshotSHA))
+		invCS, invTask, _ := tc.persistPartialMilestoneInvalidation(
+			auditID,
+			taskID,
+			targetTask.Revision,
+			targetTask.Status,
+			partialMilestoneDrift{
+				invalidateTests:  true,
+				invalidateReview: true,
+				resetCodeMod:     true,
+				reason:           unchangedReason,
+			},
+		)
+		unchangedErr := fmt.Errorf("%w: task %s snapshot %s is unchanged from baseline %s", collab.ErrSnapshotUnchanged, targetTask.ID, liveBaselineSHA, targetTask.BaselineSnapshotSHA)
+		if invTask != nil && invCS != nil {
+			return buildTasksResponse(auditID, invCS, invTask, nil, detailMode, false, warnings), unchangedErr
 		}
-		if hasDelta {
-			liveBaselineSHA = deltaSHA
-		}
-	}
-	if baselineRecorded == "" || liveBaselineSHA == baselineRecorded {
-		return nil, fmt.Errorf("%w: task %s snapshot %s is unchanged from baseline %s", collab.ErrSnapshotUnchanged, targetTask.ID, liveBaselineSHA, targetTask.BaselineSnapshotSHA)
+		return nil, unchangedErr
 	}
 	proofs = append(proofs, types.TaskVerificationProof{
 		Kind:           "snapshot_delta",
@@ -1224,6 +1349,17 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	// Determine files that Proof 4 must preserve byte-for-byte, and verify against recorded ImplementedSnapshotSHA (F-006).
 	recordedImplSHA := strings.TrimSpace(targetTask.ImplementedSnapshotSHA)
 	if recordedImplSHA == "" {
+		_, _, _ = tc.persistPartialMilestoneInvalidation(
+			auditID,
+			taskID,
+			targetTask.Revision,
+			targetTask.Status,
+			partialMilestoneDrift{
+				invalidateTests:  true,
+				invalidateReview: true,
+				reason:           "missing recorded implemented_snapshot_sha",
+			},
+		)
 		return nil, fmt.Errorf("%w: task %s has no recorded implemented_snapshot_sha; record the implementation snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
 			collab.ErrSnapshotMaterializationMismatch, targetTask.ID)
 	}
@@ -1246,8 +1382,24 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		trackedVerifyMeta,
 	)
 	if !implOK {
-		return nil, fmt.Errorf("%w: task %s live workspace snapshot %s diverged from recorded implemented_snapshot_sha %s; record the replacement snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
+		driftReason := fmt.Sprintf("live workspace snapshot %s diverged from recorded implemented_snapshot_sha %s", truncateHex(liveImplSHA), truncateHex(recordedImplSHA))
+		invCS, invTask, _ := tc.persistPartialMilestoneInvalidation(
+			auditID,
+			taskID,
+			targetTask.Revision,
+			targetTask.Status,
+			partialMilestoneDrift{
+				invalidateTests:  true,
+				invalidateReview: true,
+				reason:           driftReason,
+			},
+		)
+		mismatchErr := fmt.Errorf("%w: task %s live workspace snapshot %s diverged from recorded implemented_snapshot_sha %s; record the replacement snapshot via an explicit revisioned update(status=IMPLEMENTED) before verify",
 			collab.ErrSnapshotMaterializationMismatch, targetTask.ID, truncateHex(liveImplSHA), truncateHex(recordedImplSHA))
+		if invTask != nil && invCS != nil {
+			return buildTasksResponse(auditID, invCS, invTask, nil, detailMode, false, warnings), mismatchErr
+		}
+		return nil, mismatchErr
 	}
 
 	// PROOF 2: materialized_command (for TaskVerifyServerCommandAndReview).
@@ -1255,8 +1407,10 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	if strings.TrimSpace(string(mode)) == "" {
 		mode = types.TaskVerifyServerCommandAndReview
 	}
+	var verifiedCmdIDs []string
 	if mode == types.TaskVerifyServerCommandAndReview {
 		cmdIDs := mergeCommandIDs(targetTask.VerifyCommandIDs, req.VerifyCommandIDs)
+		verifiedCmdIDs = cmdIDs
 		if len(cmdIDs) == 0 {
 			return nil, fmt.Errorf("task %s uses verification_mode=%s and requires at least one trusted verify_command_id", targetTask.ID, mode)
 		}
@@ -1384,16 +1538,43 @@ func (tc *tasksCoordinator) verifyTaskInner(
 	}
 
 	// PROOF 3: independent_rereview (distinct effective model & snapshot binding to live workspace).
+	handleProof3Failure := func(proof3Err error) (*transport.TasksResponse, error) {
+		pCS, pTask, pErr := tc.persistPartialVerifyMilestones(
+			auditID,
+			taskID,
+			targetTask,
+			sb,
+			liveSnap,
+			liveImplSHA,
+			trackedVerifyHashes,
+			trackedVerifyMeta,
+			preVerifyExtraHashes,
+			mode,
+			verifiedCmdIDs,
+			now,
+		)
+		if pErr != nil {
+			if pTask != nil && pCS != nil {
+				return buildTasksResponse(auditID, pCS, pTask, nil, detailMode, false, warnings), pErr
+			}
+			return nil, pErr
+		}
+		if pTask != nil && pCS != nil {
+			return buildTasksResponse(auditID, pCS, pTask, nil, detailMode, false, warnings), proof3Err
+		}
+		return nil, proof3Err
+	}
+
 	reReviewAuditID := strings.TrimSpace(req.ReReviewAuditID)
 	if reReviewAuditID == "" {
 		reReviewAuditID = strings.TrimSpace(targetTask.ReReviewAuditID)
 	}
 	if reReviewAuditID == "" {
-		return nil, errors.New("re_review_audit_id is required for server-side task verification")
+		return handleProof3Failure(errors.New("re_review_audit_id is required for server-side task verification"))
 	}
 	rrSess, _, _, rerr := tc.store.LoadSessionAndCollabWithArchiveFallback(tc.collab, reReviewAuditID)
 	if rerr != nil {
-		return nil, fmt.Errorf("load re_review_audit_id %q: %w", reReviewAuditID, rerr)
+		return handleProof3Failure(fmt.Errorf("load re_review_audit_id %q: %w", reReviewAuditID, rerr))
 	}
 	rrRound := req.ReReviewRound
 	if rrRound <= 0 {
@@ -1414,7 +1595,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		now,
 	)
 	if perr != nil {
-		return nil, perr
+		return handleProof3Failure(perr)
 	}
 	newEvidence = append(newEvidence, rrEvidence)
 	proofs = append(proofs, rrProof)
@@ -1522,6 +1703,8 @@ func (tc *tasksCoordinator) verifyTaskInner(
 			curTask.Status = types.TaskRegressed
 			curTask.DriftDetected = true
 			curTask.DriftReason = "workspace modified between verification execution and commit recheck"
+			_, stillHasBaselineDelta, bErr := compareTaskSnapshotAgainstBaseline(sb, *curTask, commitSnap)
+			invalidateTaskMilestones(curTask, bErr == nil && !stillHasBaselineDelta, curTask.DriftReason)
 			curTask.Revision++
 			curTask.UpdatedAt = driftedAt
 			curTask.History = append(curTask.History, types.TaskTransition{
@@ -1584,6 +1767,7 @@ func (tc *tasksCoordinator) verifyTaskInner(
 		curTask.ReReviewAuditID = reReviewAuditID
 		curTask.ReReviewRound = rrProof.ReReviewRound
 		curTask.ReReviewEffectiveModel = rrProof.ReReviewEffectiveModel
+		applyVerifiedMilestones(curTask, mode, commitImplSHA, verifiedCmdIDs, reReviewAuditID, rrProof.ReReviewEffectiveModel, commitNow)
 
 		commitProof := types.TaskVerificationProof{
 			Kind:           "commit_live_recheck",
@@ -1863,6 +2047,16 @@ func computeLegacyEffectiveTaskSnapshotSHA(affectedFiles []string, fullFileHashe
 }
 
 func matchTaskSnapshotAndHashes(sb *sandbox.Sandbox, snap workspaceSnapshot, affectedFiles []string, expectedSHA string) (string, map[string]string, error) {
+	return matchTaskSnapshotAndHashesWithV1Loader(sb, snap, affectedFiles, expectedSHA, nil)
+}
+
+func matchTaskSnapshotAndHashesWithV1Loader(
+	sb *sandbox.Sandbox,
+	snap workspaceSnapshot,
+	affectedFiles []string,
+	expectedSHA string,
+	loadV1 func() (string, map[string]string, error),
+) (string, map[string]string, error) {
 	expected := strings.TrimSpace(expectedSHA)
 	if expected != "" && !sandbox.IsV2WorkspaceFingerprint(expected) {
 		if len(affectedFiles) > 0 {
@@ -1871,6 +2065,9 @@ func matchTaskSnapshotAndHashes(sb *sandbox.Sandbox, snap workspaceSnapshot, aff
 				return "", nil, err
 			}
 			return computeLegacyEffectiveTaskSnapshotSHA(affectedFiles, rawAffected), rawAffected, nil
+		}
+		if loadV1 != nil {
+			return loadV1()
 		}
 		v1SHA, v1Hashes, err := captureLegacyV1WorkspaceSnapshot(sb)
 		if err != nil {
@@ -1881,7 +2078,48 @@ func matchTaskSnapshotAndHashes(sb *sandbox.Sandbox, snap workspaceSnapshot, aff
 	if len(affectedFiles) == 0 {
 		return snap.fullSnapshotSHA, snap.fullFileHashes, nil
 	}
-	return snap.effectiveSHA, snap.fullFileHashes, nil
+	rawAffected, err := resolveTaskAffectedFileHashes(sb, snap.fullFileHashes, affectedFiles)
+	if err != nil {
+		return "", nil, err
+	}
+	return computeEffectiveTaskSnapshotSHA(affectedFiles, snap.fullSnapshotSHA, rawAffected), rawAffected, nil
+}
+
+// compareTaskSnapshotAgainstBaseline compares liveSnap against task's recorded baseline using
+// format-aware v1/v2 semantics identical to verify Proof 1.
+func compareTaskSnapshotAgainstBaseline(
+	sb *sandbox.Sandbox,
+	task types.ImprovementTask,
+	liveSnap workspaceSnapshot,
+) (string, bool, error) {
+	return compareTaskSnapshotAgainstBaselineWithV1Loader(sb, task, liveSnap, nil)
+}
+
+func compareTaskSnapshotAgainstBaselineWithV1Loader(
+	sb *sandbox.Sandbox,
+	task types.ImprovementTask,
+	liveSnap workspaceSnapshot,
+	loadV1 func() (string, map[string]string, error),
+) (string, bool, error) {
+	baselineRecorded := strings.TrimSpace(task.BaselineSnapshotSHA)
+	liveBaselineSHA, _, berr := matchTaskSnapshotAndHashesWithV1Loader(sb, liveSnap, task.AffectedFiles, baselineRecorded, loadV1)
+	if berr != nil {
+		return "", false, berr
+	}
+	if len(task.AffectedFiles) == 0 && snapshotFingerprintMatchesForFormat(liveSnap, baselineRecorded, task.BaselineSnapshotFormat) {
+		liveBaselineSHA = baselineRecorded
+	}
+	if baselineRecorded != "" && liveBaselineSHA == baselineRecorded && len(task.AffectedFiles) == 0 && (len(task.BaselineFileHashes) > 0 || len(task.BaselineMetadataHashes) > 0) {
+		deltaSHA, hasDelta, derr := detectWorkspaceWideBaselineDelta(sb, liveSnap, baselineRecorded, task.BaselineSnapshotFormat, task.BaselineFileHashes, task.BaselineMetadataHashes)
+		if derr != nil {
+			return "", false, derr
+		}
+		if hasDelta {
+			liveBaselineSHA = deltaSHA
+		}
+	}
+	hasDelta := baselineRecorded != "" && liveBaselineSHA != baselineRecorded
+	return liveBaselineSHA, hasDelta, nil
 }
 
 func hashFileMatchingExpectedDigest(sb *sandbox.Sandbox, relPath, expectedDigest string) (string, bool, error) {
@@ -3840,6 +4078,12 @@ func cloneTasksResponse(src *transport.TasksResponse) *transport.TasksResponse {
 	if src.RecoveryEntries != nil {
 		dst.RecoveryEntries = types.ClonePromotionRecoveryEntries(src.RecoveryEntries)
 	}
+	if src.WorkflowCoordination != nil {
+		dst.WorkflowCoordination = types.CloneTaskWorkflowCoordination(src.WorkflowCoordination)
+	}
+	if src.CommandResults != nil {
+		dst.CommandResults = redactCommandResults(src.CommandResults)
+	}
 	dst.Warnings = types.CloneStringSlice(src.Warnings)
 	return &dst
 }
@@ -3900,14 +4144,803 @@ func buildTasksResponse(
 	case types.CollabUnresolved:
 		nextAction = "Resume deferred tasks or settle unresolved items before completion."
 	}
-	return &transport.TasksResponse{
-		AuditID:            auditID,
-		CollaborationState: state,
-		Task:               outTask,
-		Tasks:              outTasks,
-		Replayed:           replayed,
-		NextAction:         nextAction,
-		Warnings:           types.CloneStringSlice(warnings),
+	resp := &transport.TasksResponse{
+		AuditID:              auditID,
+		CollaborationState:   state,
+		Task:                 outTask,
+		Tasks:                outTasks,
+		Replayed:             replayed,
+		NextAction:           nextAction,
+		Warnings:             types.CloneStringSlice(warnings),
+		WorkflowCoordination: buildTaskWorkflowCoordination(auditID, cs),
+	}
+	if outTask != nil && outTask.ActiveExecution != nil {
+		if len(outTask.ActiveExecution.CommandResults) > 0 {
+			resp.CommandResults = redactCommandResults(outTask.ActiveExecution.CommandResults)
+		}
+		if outTask.ActiveExecution.Status == types.TaskExecFailed {
+			resp.DiagnosisSummary = buildTaskFailureDiagnosisSummary(
+				outTask.ID,
+				outTask.ActiveExecution.AttemptID,
+				outTask.ActiveExecution.DiagnosisIterations,
+				outTask.ActiveExecution.MaxDiagnosisIterations,
+				resp.CommandResults,
+				errors.New(outTask.ActiveExecution.LastError),
+			)
+		}
+	} else if len(outTasks) > 0 {
+		if len(outTasks) == 1 && outTasks[0].ActiveExecution != nil && len(outTasks[0].ActiveExecution.CommandResults) > 0 {
+			resp.CommandResults = redactCommandResults(outTasks[0].ActiveExecution.CommandResults)
+		}
+		var diagParts []string
+		for _, t := range outTasks {
+			if t.ActiveExecution != nil && t.ActiveExecution.Status == types.TaskExecFailed {
+				diagParts = append(diagParts, buildTaskFailureDiagnosisSummary(
+					t.ID,
+					t.ActiveExecution.AttemptID,
+					t.ActiveExecution.DiagnosisIterations,
+					t.ActiveExecution.MaxDiagnosisIterations,
+					redactCommandResults(t.ActiveExecution.CommandResults),
+					errors.New(t.ActiveExecution.LastError),
+				))
+			}
+		}
+		if len(diagParts) > 0 {
+			resp.DiagnosisSummary = strings.Join(diagParts, " | ")
+		}
+	}
+	return resp
+}
+
+func newInitialTaskMilestones(mode types.TaskVerificationMode) *types.TaskVerificationMilestones {
+	if mode == types.TaskVerifyIndependentReviewOnly {
+		return &types.TaskVerificationMilestones{
+			CodeModified:            false,
+			TestsStatus:             "not_applicable",
+			TestsPassed:             false,
+			TestsMode:               "independent_review_only",
+			IndependentReviewPassed: false,
+		}
+	}
+	return &types.TaskVerificationMilestones{
+		CodeModified:            false,
+		TestsStatus:             "not_run",
+		TestsPassed:             false,
+		TestsMode:               "not_run",
+		IndependentReviewPassed: false,
+	}
+}
+
+func ensureTaskMilestones(t *types.ImprovementTask) *types.TaskVerificationMilestones {
+	if t.Milestones == nil {
+		t.Milestones = newInitialTaskMilestones(t.VerificationMode)
+	}
+	return t.Milestones
+}
+
+func clearTestsMilestones(m *types.TaskVerificationMilestones, mode types.TaskVerificationMode) {
+	if m == nil {
+		return
+	}
+	m.TestsPassed = false
+	m.TestsSnapshotSHA = ""
+	m.TestsRevision = 0
+	m.TestsCommandIDs = nil
+	m.TestsPassedAt = nil
+	if mode == types.TaskVerifyIndependentReviewOnly {
+		m.TestsStatus = "not_applicable"
+		m.TestsMode = "independent_review_only"
+	} else {
+		m.TestsStatus = "not_run"
+		m.TestsMode = "not_run"
+	}
+}
+
+func clearReviewMilestones(m *types.TaskVerificationMilestones) {
+	if m == nil {
+		return
+	}
+	m.IndependentReviewPassed = false
+	m.ReReviewAuditID = ""
+	m.ReviewerModel = ""
+	m.ReviewSnapshotSHA = ""
+	m.ReviewRevision = 0
+	m.ReviewPassedAt = nil
+}
+
+func applyImplementationMilestones(
+	t *types.ImprovementTask,
+	snapSHA string,
+	taskRev uint64,
+	now time.Time,
+	codeModified bool,
+	stagedTestsPassed bool,
+	stagedCmdIDs []string,
+) {
+	if t == nil {
+		return
+	}
+	m := ensureTaskMilestones(t)
+	if codeModified {
+		ts := now
+		m.CodeModified = true
+		m.CodeModifiedSnapshotSHA = snapSHA
+		m.CodeModifiedRevision = int(taskRev)
+		m.CodeModifiedAt = &ts
+	} else {
+		m.CodeModified = false
+		m.CodeModifiedSnapshotSHA = ""
+		m.CodeModifiedRevision = 0
+		m.CodeModifiedAt = nil
+	}
+
+	if t.VerificationMode == types.TaskVerifyIndependentReviewOnly {
+		clearTestsMilestones(m, t.VerificationMode)
+	} else if codeModified && stagedTestsPassed {
+		tts := now
+		m.TestsStatus = "passed"
+		m.TestsPassed = true
+		m.TestsMode = "staged_confined"
+		m.TestsSnapshotSHA = snapSHA
+		m.TestsRevision = int(taskRev)
+		m.TestsCommandIDs = slices.Clone(stagedCmdIDs)
+		m.TestsPassedAt = &tts
+	} else {
+		clearTestsMilestones(m, t.VerificationMode)
+	}
+	clearReviewMilestones(m)
+	m.InvalidatedReason = ""
+}
+
+func applyPartialVerifyMilestones(
+	t *types.ImprovementTask,
+	mode types.TaskVerificationMode,
+	snapSHA string,
+	cmdIDs []string,
+	now time.Time,
+) {
+	if t == nil {
+		return
+	}
+	m := ensureTaskMilestones(t)
+	if !m.CodeModified || m.CodeModifiedSnapshotSHA != snapSHA {
+		ts := now
+		m.CodeModified = true
+		m.CodeModifiedSnapshotSHA = snapSHA
+		m.CodeModifiedRevision = int(t.Revision)
+		m.CodeModifiedAt = &ts
+	}
+	if mode == types.TaskVerifyIndependentReviewOnly {
+		clearTestsMilestones(m, mode)
+	} else {
+		tts := now
+		m.TestsStatus = "passed"
+		m.TestsPassed = true
+		m.TestsMode = "materialized_command"
+		m.TestsSnapshotSHA = snapSHA
+		m.TestsRevision = int(t.Revision)
+		m.TestsCommandIDs = slices.Clone(cmdIDs)
+		m.TestsPassedAt = &tts
+	}
+	clearReviewMilestones(m)
+	m.InvalidatedReason = ""
+}
+
+func applyVerifiedMilestones(
+	t *types.ImprovementTask,
+	mode types.TaskVerificationMode,
+	snapSHA string,
+	cmdIDs []string,
+	reReviewAuditID, reviewerModel string,
+	now time.Time,
+) {
+	if t == nil {
+		return
+	}
+	applyPartialVerifyMilestones(t, mode, snapSHA, cmdIDs, now)
+	m := ensureTaskMilestones(t)
+	rts := now
+	m.IndependentReviewPassed = true
+	m.ReReviewAuditID = reReviewAuditID
+	m.ReviewerModel = reviewerModel
+	m.ReviewSnapshotSHA = snapSHA
+	m.ReviewRevision = int(t.Revision)
+	m.ReviewPassedAt = &rts
+	m.InvalidatedReason = ""
+}
+
+func invalidateTaskMilestones(t *types.ImprovementTask, resetCodeModified bool, reason string) {
+	if t == nil {
+		return
+	}
+	m := ensureTaskMilestones(t)
+	if resetCodeModified {
+		m.CodeModified = false
+		m.CodeModifiedSnapshotSHA = ""
+		m.CodeModifiedRevision = 0
+		m.CodeModifiedAt = nil
+	}
+	clearTestsMilestones(m, t.VerificationMode)
+	clearReviewMilestones(m)
+	m.InvalidatedReason = strings.TrimSpace(reason)
+}
+
+type partialMilestoneDrift struct {
+	invalidateTests  bool
+	invalidateReview bool
+	resetCodeMod     bool
+	reason           string
+}
+
+func (d partialMilestoneDrift) hasChange() bool {
+	return d.invalidateTests || d.invalidateReview || d.resetCodeMod
+}
+
+func hasInspectablePartialMilestones(t types.ImprovementTask) bool {
+	if (t.Status != types.TaskImplemented && t.Status != types.TaskReReviewPending) || t.Milestones == nil {
+		return false
+	}
+	m := t.Milestones
+	return m.TestsPassed || m.TestsStatus == "passed" || strings.TrimSpace(m.TestsSnapshotSHA) != "" ||
+		m.IndependentReviewPassed || strings.TrimSpace(m.ReviewSnapshotSHA) != "" ||
+		m.CodeModified || strings.TrimSpace(m.CodeModifiedSnapshotSHA) != ""
+}
+
+func checkTaskMilestoneSnapshotMatchesLive(
+	sb *sandbox.Sandbox,
+	t types.ImprovementTask,
+	snap workspaceSnapshot,
+	loadV1 func() (string, map[string]string, error),
+	milestoneSnapSHA string,
+) (bool, error) {
+	targetSHA := strings.TrimSpace(milestoneSnapSHA)
+	if targetSHA == "" {
+		targetSHA = strings.TrimSpace(t.ImplementedSnapshotSHA)
+	}
+	if targetSHA == "" {
+		return false, nil
+	}
+	liveSHA, liveHashes, err := matchTaskSnapshotAndHashesWithV1Loader(sb, snap, t.AffectedFiles, targetSHA, loadV1)
+	if err != nil {
+		return false, err
+	}
+	if targetSHA == strings.TrimSpace(t.ImplementedSnapshotSHA) {
+		trackedHashes := extractTrackedFileHashes(t.AffectedFiles, liveHashes)
+		trackedMeta := extractTrackedMetadataHashes(t.AffectedFiles, snap.metadataHashes)
+		_, ok := recordedWorkspaceMatchesSnapshot(
+			sb,
+			t.AffectedFiles,
+			targetSHA,
+			t.ImplementedSnapshotFormat,
+			t.ImplementedFileHashes,
+			t.ImplementedMetadataHashes,
+			snap,
+			liveSHA,
+			trackedHashes,
+			trackedMeta,
+		)
+		return ok, nil
+	}
+	if len(t.AffectedFiles) == 0 && sandbox.IsV2WorkspaceFingerprint(targetSHA) {
+		return snap.fullSnapshotSHA == targetSHA || (snap.legacySparseFingerprint != "" && snap.legacySparseFingerprint == targetSHA), nil
+	}
+	return liveSHA == targetSHA, nil
+}
+
+func inspectPartialMilestoneDrift(
+	sb *sandbox.Sandbox,
+	t types.ImprovementTask,
+	snap workspaceSnapshot,
+	loadV1 func() (string, map[string]string, error),
+) (partialMilestoneDrift, error) {
+	var drift partialMilestoneDrift
+	if (t.Status != types.TaskImplemented && t.Status != types.TaskReReviewPending) || t.Milestones == nil {
+		return drift, nil
+	}
+	m := t.Milestones
+	hasTests := m.TestsPassed || m.TestsStatus == "passed" || strings.TrimSpace(m.TestsSnapshotSHA) != ""
+	hasReview := m.IndependentReviewPassed || strings.TrimSpace(m.ReviewSnapshotSHA) != ""
+	hasCodeMod := m.CodeModified || strings.TrimSpace(m.CodeModifiedSnapshotSHA) != ""
+	if !hasTests && !hasReview && !hasCodeMod {
+		return drift, nil
+	}
+
+	if hasCodeMod {
+		_, hasBaselineDelta, berr := compareTaskSnapshotAgainstBaselineWithV1Loader(sb, t, snap, loadV1)
+		if berr == nil && !hasBaselineDelta {
+			drift.resetCodeMod = true
+			if hasTests {
+				drift.invalidateTests = true
+			}
+			if hasReview {
+				drift.invalidateReview = true
+			}
+			drift.reason = "workspace snapshot reverted to baseline"
+			return drift, nil
+		}
+	}
+
+	if hasTests && !drift.invalidateTests {
+		ok, err := checkTaskMilestoneSnapshotMatchesLive(sb, t, snap, loadV1, m.TestsSnapshotSHA)
+		if err == nil && !ok {
+			drift.invalidateTests = true
+			if drift.reason == "" {
+				drift.reason = "live workspace snapshot diverged from recorded tests milestone snapshot"
+			}
+		}
+	}
+
+	if hasReview && !drift.invalidateReview {
+		ok, err := checkTaskMilestoneSnapshotMatchesLive(sb, t, snap, loadV1, m.ReviewSnapshotSHA)
+		if err == nil && !ok {
+			drift.invalidateReview = true
+			if drift.reason == "" {
+				drift.reason = "live workspace snapshot diverged from recorded review milestone snapshot"
+			}
+		}
+	}
+
+	if (hasTests && !drift.invalidateTests) || (hasReview && !drift.invalidateReview) {
+		if codeSHA := strings.TrimSpace(m.CodeModifiedSnapshotSHA); codeSHA != "" {
+			ok, err := checkTaskMilestoneSnapshotMatchesLive(sb, t, snap, loadV1, codeSHA)
+			if err == nil && !ok {
+				if hasTests {
+					drift.invalidateTests = true
+				}
+				if hasReview {
+					drift.invalidateReview = true
+				}
+				if drift.reason == "" {
+					drift.reason = "live workspace snapshot diverged from recorded code_modified milestone snapshot"
+				}
+			}
+		}
+	}
+
+	return drift, nil
+}
+
+func applyPartialMilestoneInvalidation(t *types.ImprovementTask, drift partialMilestoneDrift) bool {
+	if t == nil || !drift.hasChange() || t.Milestones == nil {
+		return false
+	}
+	m := t.Milestones
+	changed := false
+	if drift.resetCodeMod && (m.CodeModified || m.CodeModifiedSnapshotSHA != "" || m.CodeModifiedRevision != 0 || m.CodeModifiedAt != nil) {
+		m.CodeModified = false
+		m.CodeModifiedSnapshotSHA = ""
+		m.CodeModifiedRevision = 0
+		m.CodeModifiedAt = nil
+		changed = true
+	}
+	if drift.invalidateTests && (m.TestsPassed || m.TestsStatus == "passed" || m.TestsSnapshotSHA != "" || m.TestsRevision != 0 || len(m.TestsCommandIDs) > 0 || m.TestsPassedAt != nil) {
+		clearTestsMilestones(m, t.VerificationMode)
+		changed = true
+	}
+	if drift.invalidateReview && (m.IndependentReviewPassed || m.ReReviewAuditID != "" || m.ReviewerModel != "" || m.ReviewSnapshotSHA != "" || m.ReviewRevision != 0 || m.ReviewPassedAt != nil) {
+		clearReviewMilestones(m)
+		changed = true
+	}
+	if changed {
+		reason := strings.TrimSpace(drift.reason)
+		if reason == "" {
+			reason = "live workspace snapshot diverged from recorded milestone snapshot"
+		}
+		m.InvalidatedReason = reason
+	}
+	return changed
+}
+
+func (tc *tasksCoordinator) persistPartialMilestoneInvalidation(
+	auditID, taskID string,
+	expectedRev uint64,
+	expectedStatus types.ImprovementTaskStatus,
+	drift partialMilestoneDrift,
+) (*persistence.CollabState, *types.ImprovementTask, error) {
+	if tc == nil || tc.collab == nil || !drift.hasChange() {
+		return nil, nil, nil
+	}
+	var updatedTask *types.ImprovementTask
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
+		curIdx := findTaskIdxByID(st.Tasks, taskID)
+		if curIdx < 0 {
+			return errTxNoChange
+		}
+		curTask := &st.Tasks[curIdx]
+		if curTask.Revision != expectedRev || curTask.Status != expectedStatus {
+			return errTxNoChange
+		}
+		if !applyPartialMilestoneInvalidation(curTask, drift) {
+			return errTxNoChange
+		}
+		curTask.UpdatedAt = time.Now().UTC()
+		cp := types.CloneImprovementTask(*curTask)
+		updatedTask = &cp
+		return nil
+	})
+	if errors.Is(err, errTxNoChange) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return updatedCS, updatedTask, nil
+}
+
+func (tc *tasksCoordinator) persistPartialVerifyMilestones(
+	auditID, taskID string,
+	targetTask types.ImprovementTask,
+	sb *sandbox.Sandbox,
+	liveSnap workspaceSnapshot,
+	liveImplSHA string,
+	trackedVerifyHashes, trackedVerifyMeta, preVerifyExtraHashes map[string]string,
+	mode types.TaskVerificationMode,
+	cmdIDs []string,
+	now time.Time,
+) (*persistence.CollabState, *types.ImprovementTask, error) {
+	var (
+		updatedTask *types.ImprovementTask
+		driftErr    error
+	)
+	updatedCS, err := tc.collab.UpdateTx(auditID, func(st *persistence.CollabState) error {
+		if err := ensureLiveSessionInStore(tc.store, auditID); err != nil {
+			return err
+		}
+		curIdx := findTaskIdxByID(st.Tasks, taskID)
+		if curIdx < 0 {
+			return fmt.Errorf("improvement task %q disappeared before milestone persistence", taskID)
+		}
+		curTask := &st.Tasks[curIdx]
+		if curTask.Revision != targetTask.Revision {
+			return fmt.Errorf("%w: task %s revision changed from %d to %d during verification", collab.ErrTaskRevisionMismatch, curTask.ID, targetTask.Revision, curTask.Revision)
+		}
+		if curTask.Status != types.TaskImplemented && curTask.Status != types.TaskReReviewPending {
+			return fmt.Errorf("task %s status %s changed before milestone persistence", curTask.ID, curTask.Status)
+		}
+
+		recheckNow := time.Now().UTC()
+		recheckSnap, snapErr := captureWorkspaceSnapshot(sb, curTask.AffectedFiles)
+		if snapErr != nil {
+			return fmt.Errorf("live snapshot recheck before milestone persistence failed: %w", snapErr)
+		}
+		recheckImplSHA, recheckImplFullHashes, cSnapErr := matchTaskSnapshotAndHashes(sb, recheckSnap, curTask.AffectedFiles, strings.TrimSpace(curTask.ImplementedSnapshotSHA))
+		if cSnapErr != nil {
+			return fmt.Errorf("live matching snapshot recheck before milestone persistence failed: %w", cSnapErr)
+		}
+		recheckTrackedHashes := extractTrackedFileHashes(curTask.AffectedFiles, recheckImplFullHashes)
+		recheckTrackedMeta := extractTrackedMetadataHashes(curTask.AffectedFiles, recheckSnap.metadataHashes)
+		recheckExtraHashes, recheckImplOK := recordedWorkspaceMatchesSnapshot(
+			sb,
+			curTask.AffectedFiles,
+			curTask.ImplementedSnapshotSHA,
+			curTask.ImplementedSnapshotFormat,
+			curTask.ImplementedFileHashes,
+			curTask.ImplementedMetadataHashes,
+			recheckSnap,
+			recheckImplSHA,
+			recheckTrackedHashes,
+			recheckTrackedMeta,
+		)
+		if recheckImplSHA != liveImplSHA ||
+			recheckSnap.fullSnapshotSHA != liveSnap.fullSnapshotSHA ||
+			!fileHashMapsEqual(trackedVerifyHashes, recheckTrackedHashes) ||
+			!fileHashMapsEqual(trackedVerifyMeta, recheckTrackedMeta) ||
+			!fileHashMapsEqual(preVerifyExtraHashes, recheckExtraHashes) ||
+			!recheckImplOK {
+			curTask.Status = types.TaskRegressed
+			curTask.DriftDetected = true
+			curTask.DriftReason = "workspace modified between verification execution and milestone persistence"
+			_, stillHasBaselineDelta, bErr := compareTaskSnapshotAgainstBaseline(sb, *curTask, recheckSnap)
+			invalidateTaskMilestones(curTask, bErr == nil && !stillHasBaselineDelta, curTask.DriftReason)
+			curTask.Revision++
+			curTask.UpdatedAt = recheckNow
+			curTask.History = append(curTask.History, types.TaskTransition{
+				FromStatus:   targetTask.Status,
+				ToStatus:     types.TaskRegressed,
+				TaskRevision: curTask.Revision,
+				Actor:        "server",
+				Reason:       curTask.DriftReason,
+				SnapshotSHA:  recheckImplSHA,
+				RecordedAt:   recheckNow,
+			})
+			cp := types.CloneImprovementTask(*curTask)
+			updatedTask = &cp
+			driftErr = fmt.Errorf("%w: %s", collab.ErrSnapshotMaterializationMismatch, curTask.DriftReason)
+			return nil
+		}
+
+		applyPartialVerifyMilestones(curTask, mode, liveImplSHA, cmdIDs, now)
+		curTask.UpdatedAt = now
+		cp := types.CloneImprovementTask(*curTask)
+		updatedTask = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if driftErr != nil {
+		return updatedCS, updatedTask, driftErr
+	}
+	return updatedCS, updatedTask, nil
+}
+
+func computeUnmetDependencies(tasks []types.ImprovementTask, task types.ImprovementTask) []string {
+	if len(task.DependsOnTaskIDs) == 0 {
+		return nil
+	}
+	var unmet []string
+	seen := make(map[string]bool, len(task.DependsOnTaskIDs))
+	for _, rawDep := range task.DependsOnTaskIDs {
+		depID := strings.TrimSpace(rawDep)
+		if depID == "" || seen[depID] {
+			continue
+		}
+		seen[depID] = true
+		dIdx := findTaskIdxByID(tasks, depID)
+		if dIdx < 0 || tasks[dIdx].Status != types.TaskVerified {
+			unmet = append(unmet, depID)
+		}
+	}
+	return unmet
+}
+
+func effectiveTaskMilestones(t types.ImprovementTask) *types.TaskVerificationMilestones {
+	if t.Milestones != nil {
+		return types.CloneTaskVerificationMilestones(t.Milestones)
+	}
+	m := newInitialTaskMilestones(t.VerificationMode)
+	if t.Status == types.TaskImplemented || t.Status == types.TaskReReviewPending || t.Status == types.TaskVerified {
+		if t.Status == types.TaskVerified ||
+			(strings.TrimSpace(t.ImplementedSnapshotSHA) != "" &&
+				strings.TrimSpace(t.BaselineSnapshotSHA) != "" &&
+				strings.TrimSpace(t.ImplementedSnapshotSHA) != strings.TrimSpace(t.BaselineSnapshotSHA)) {
+			m.CodeModified = true
+			m.CodeModifiedSnapshotSHA = t.ImplementedSnapshotSHA
+		}
+	}
+	if t.Status == types.TaskVerified {
+		m.IndependentReviewPassed = true
+		m.ReReviewAuditID = t.ReReviewAuditID
+		m.ReviewerModel = t.ReReviewEffectiveModel
+		m.ReviewSnapshotSHA = t.ImplementedSnapshotSHA
+		if t.VerificationMode != types.TaskVerifyIndependentReviewOnly {
+			m.TestsStatus = "passed"
+			m.TestsPassed = true
+			m.TestsMode = "materialized_command"
+			m.TestsSnapshotSHA = t.ImplementedSnapshotSHA
+			m.TestsCommandIDs = slices.Clone(t.VerifyCommandIDs)
+		}
+	}
+	return m
+}
+
+func computeTaskNextStep(auditID string, t types.ImprovementTask, unmet []string, m *types.TaskVerificationMilestones) string {
+	if t.HostLifecycleStatus == "cancelled" || t.Status == types.TaskDeferred {
+		return fmt.Sprintf("Task %s is cancelled/deferred; call verify_tasks(action=update, task_id=%s, status=OPEN|IN_PROGRESS) to re-open if needed.", t.ID, t.ID)
+	}
+	if t.Status == types.TaskVerified {
+		return fmt.Sprintf("Task %s is VERIFIED (CodeModified, Tests, and IndependentReviewPassed complete).", t.ID)
+	}
+	if t.Status == types.TaskRegressed {
+		return fmt.Sprintf("Task %s regressed (%s); fix workspace changes, update(status=IMPLEMENTED), run fresh re-review, and re-verify.", t.ID, fallbackTaskDetail(t.DriftReason, "workspace diverged"))
+	}
+	if len(unmet) > 0 {
+		return fmt.Sprintf("Blocked by unverified dependencies (%s); verify dependencies before executing or verifying %s.", strings.Join(unmet, ", "), t.ID)
+	}
+	if t.HostLifecycleStatus == "paused" {
+		return fmt.Sprintf("Host lifecycle paused (%s); call verify_tasks(action=resume, task_id=%s) when ready to continue.", fallbackTaskDetail(t.HostLifecycleReason, "paused"), t.ID)
+	}
+	if t.ActiveExecution != nil {
+		switch t.ActiveExecution.Status {
+		case types.TaskExecAwaitingConfirmation:
+			return fmt.Sprintf("Confirm consequential staged patch out-of-band via `crossverify tasks confirm --audit %s --task %s --attempt %s` and call verify_tasks(action=resume).", auditID, t.ID, t.ActiveExecution.AttemptID)
+		case types.TaskExecPaused:
+			return fmt.Sprintf("Staged execution %s is PAUSED; call verify_tasks(action=resume, task_id=%s, attempt_id=%s) or cancel.", t.ActiveExecution.AttemptID, t.ID, t.ActiveExecution.AttemptID)
+		case types.TaskExecFailed:
+			return fmt.Sprintf("Execution %s failed; inspect diagnosis_summary/command_results, adjust edits, and retry execute or implement manually.", t.ActiveExecution.AttemptID)
+		}
+	}
+	if t.Status == types.TaskOpen || t.Status == types.TaskInProgress {
+		files := "workspace files"
+		if len(t.AffectedFiles) > 0 {
+			files = strings.Join(t.AffectedFiles, ", ")
+		}
+		return fmt.Sprintf("Implement changes for %s (%s), run tests, then call verify_tasks(action=update, task_id=%s, status=IMPLEMENTED) or verify_tasks(action=execute).", t.ID, files, t.ID)
+	}
+	if t.VerificationMode != types.TaskVerifyIndependentReviewOnly && (m == nil || !m.TestsPassed) {
+		return fmt.Sprintf("Code modified; run independent PASS re-review using re_review_plan_text, then call verify_tasks(action=verify, task_id=%s, expected_revision=%d, re_review_audit_id=<id>) to execute materialized commands and verify closure.", t.ID, t.Revision)
+	}
+	return fmt.Sprintf("Code and tests ready; run independent cross-model PASS re-review using re_review_plan_text, then call verify_tasks(action=verify, task_id=%s, expected_revision=%d, re_review_audit_id=<id>).", t.ID, t.Revision)
+}
+
+func fallbackTaskDetail(s, def string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return def
+	}
+	return trimmed
+}
+
+func buildTaskReReviewPlanText(t types.ImprovementTask, cs *persistence.CollabState) string {
+	var enrichments map[string]types.FindingEnrichment
+	if cs != nil {
+		enrichments = cs.Enrichments
+	}
+	var findingRefs []string
+	var extraFindingSummaries []string
+	for _, rawFID := range t.FindingIDs {
+		fid := strings.TrimSpace(rawFID)
+		if fid == "" {
+			continue
+		}
+		rawID := resolveTaskFindingRawID(fid, enrichments)
+		if rawID != "" && rawID != fid {
+			findingRefs = append(findingRefs, fmt.Sprintf("%s (%s)", fid, rawID))
+		} else {
+			findingRefs = append(findingRefs, fid)
+		}
+		if len(enrichments) > 0 {
+			if enr, ok := enrichments[fid]; ok {
+				if sum := strings.TrimSpace(enr.Summary); sum != "" {
+					extraFindingSummaries = append(extraFindingSummaries, sum)
+				}
+			}
+		}
+	}
+
+	var reqLine strings.Builder
+	reqLine.WriteString(t.ID)
+	if len(findingRefs) > 0 {
+		reqLine.WriteString(" [")
+		reqLine.WriteString(strings.Join(findingRefs, ", "))
+		reqLine.WriteString("]")
+	}
+	reqLine.WriteString(": ")
+	reqLine.WriteString(strings.TrimSpace(t.Title))
+	if desc := strings.TrimSpace(t.Description); desc != "" {
+		reqLine.WriteString(" — ")
+		reqLine.WriteString(desc)
+	}
+	if len(t.AcceptedSolutionKeys) > 0 {
+		reqLine.WriteString(" (accepted solutions: ")
+		reqLine.WriteString(strings.Join(t.AcceptedSolutionKeys, ", "))
+		reqLine.WriteString(")")
+	}
+	if critTokens := extractTaskCriterionTokens(t, enrichments); len(critTokens) > 0 {
+		existingTokens := extractTokenSet(reqLine.String())
+		var missing []string
+		for _, tok := range critTokens {
+			if !tokenMatchesSet(tok, existingTokens) {
+				missing = append(missing, tok)
+			}
+		}
+		if len(missing) > 0 {
+			reqLine.WriteString(" [criteria: ")
+			reqLine.WriteString(strings.Join(missing, " "))
+			reqLine.WriteString("]")
+		}
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "Task %s (audit %s): %s", t.ID, t.AuditID, reqLine.String())
+	if len(t.AffectedFiles) > 0 {
+		fmt.Fprintf(&out, "\nAffected files (artifact_paths): %s", strings.Join(t.AffectedFiles, ", "))
+	}
+	if len(extraFindingSummaries) > 0 {
+		fmt.Fprintf(&out, "\nFinding summaries: %s", strings.Join(extraFindingSummaries, "; "))
+	}
+	fmt.Fprintf(&out, "\nStage1PlanChecks requirement anchor: %s", reqLine.String())
+	return out.String()
+}
+
+func buildTaskWorkflowCoordination(auditID string, cs *persistence.CollabState) *types.TaskWorkflowCoordination {
+	if cs == nil || len(cs.Tasks) == 0 {
+		return nil
+	}
+	taskByID := make(map[string]types.ImprovementTask, len(cs.Tasks))
+	idxByID := make(map[string]int, len(cs.Tasks))
+	indegree := make(map[string]int, len(cs.Tasks))
+	dependents := make(map[string][]string, len(cs.Tasks))
+
+	for i, t := range cs.Tasks {
+		taskByID[t.ID] = t
+		idxByID[t.ID] = i
+		indegree[t.ID] = 0
+	}
+	for _, t := range cs.Tasks {
+		seenDeps := make(map[string]bool, len(t.DependsOnTaskIDs))
+		for _, rawDep := range t.DependsOnTaskIDs {
+			depID := strings.TrimSpace(rawDep)
+			if depID == "" || depID == t.ID || seenDeps[depID] {
+				continue
+			}
+			if _, ok := taskByID[depID]; !ok {
+				continue
+			}
+			seenDeps[depID] = true
+			dependents[depID] = append(dependents[depID], t.ID)
+			indegree[t.ID]++
+		}
+	}
+
+	var queue []string
+	for _, t := range cs.Tasks {
+		if indegree[t.ID] == 0 {
+			queue = append(queue, t.ID)
+		}
+	}
+	sortTaskQueue := func(q []string) {
+		sort.Slice(q, func(i, j int) bool {
+			if idxByID[q[i]] != idxByID[q[j]] {
+				return idxByID[q[i]] < idxByID[q[j]]
+			}
+			return q[i] < q[j]
+		})
+	}
+	sortTaskQueue(queue)
+
+	topoOrder := make([]string, 0, len(cs.Tasks))
+	visited := make(map[string]bool, len(cs.Tasks))
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		topoOrder = append(topoOrder, cur)
+		for _, depTarget := range dependents[cur] {
+			indegree[depTarget]--
+			if indegree[depTarget] == 0 {
+				queue = append(queue, depTarget)
+			}
+		}
+		sortTaskQueue(queue)
+	}
+	for _, t := range cs.Tasks {
+		if !visited[t.ID] {
+			topoOrder = append(topoOrder, t.ID)
+		}
+	}
+
+	var readyIDs []string
+	blocked := make(map[string][]string)
+	perTask := make(map[string]types.TaskActionGuidance, len(cs.Tasks))
+	for _, tid := range topoOrder {
+		t := taskByID[tid]
+		unmet := computeUnmetDependencies(cs.Tasks, t)
+		isCancelled := t.HostLifecycleStatus == "cancelled" || t.Status == types.TaskDeferred
+		isPaused := t.HostLifecycleStatus == "paused"
+		ready := (t.Status == types.TaskOpen || t.Status == types.TaskInProgress) &&
+			!isPaused && !isCancelled && len(unmet) == 0
+		if ready {
+			readyIDs = append(readyIDs, t.ID)
+		}
+		if len(unmet) > 0 && t.Status != types.TaskVerified && !isCancelled {
+			blocked[t.ID] = slices.Clone(unmet)
+		}
+		ms := effectiveTaskMilestones(t)
+		perTask[t.ID] = types.TaskActionGuidance{
+			TaskID:           t.ID,
+			Status:           t.Status,
+			Ready:            ready,
+			BlockedBy:        slices.Clone(unmet),
+			Milestones:       ms,
+			NextStep:         computeTaskNextStep(auditID, t, unmet, ms),
+			ReReviewPlanText: buildTaskReReviewPlanText(t, cs),
+		}
+	}
+	if len(blocked) == 0 {
+		blocked = nil
+	}
+	return &types.TaskWorkflowCoordination{
+		ReadyTaskIDs:     readyIDs,
+		BlockedTasks:     blocked,
+		TopologicalOrder: topoOrder,
+		PerTaskGuidance:  perTask,
 	}
 }
 

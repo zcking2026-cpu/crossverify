@@ -82,12 +82,13 @@ Actions:
   understand  Synthesize epistemically stratified project understanding (operator-controlled adaptive reasoning default; see flags)
   discover    Discover prioritized capability gaps, quality issues, and evolution risks (operator-controlled adaptive reasoning default; see flags)
   impact      Analyze 9-dimension change blast radius, requirement conflicts, and simplifications (operator-controlled adaptive reasoning default; see flags)
-  improve     Run a strictly read-only, static ($0) continuous improvement scan over repeated defects, rolled-back tasks, stale decisions, and architectural hotspots with in-memory auto-sync (never writes persistent graph state; advisory)
+  improve     Run a strictly read-only continuous improvement scan over repeated defects, rolled-back tasks, stale decisions, baseline drift, and architectural hotspots with in-memory auto-sync (defaults to $0 static; supports opt-in --deep / --use-model without modifying workspace files or persistent graph state; advisory)
 
-Model Reasoning Defaults & Budgets (understand/discover/impact):
+Model Reasoning Defaults & Budgets (understand/discover/impact & opt-in improve):
   Operator default: fresh Collaborative/Autonomous 'crossverify init' enables defaults.adaptive_project_reasoning: true
   with a $0.25 per-request budget (defaults.project_reasoning_budget_usd); legacy configs omitting it and read-only mode
-  remain $0 static-first.
+  remain $0 static-first. Action 'improve' always defaults to $0 static read-only (works with zero config file) unless
+  explicitly opted into model execution via --deep, --use-model, or --adaptive=true.
   Zero-call opt-outs: --disable-model, --use-model=false, or --adaptive=false / --adaptive-reasoning=false (note:
   explicit --adaptive=false / --adaptive-reasoning=false takes precedence over --use-model=true and returns static_only
   with disabled_by_caller).
@@ -115,10 +116,11 @@ Flags:
       --task-type <type>                  Engineering task type adapting discovery/impact/reasoning depth (BUG_FIX|FEATURE_IMPLEMENTATION|FEATURE_EXTENSION|ARCHITECTURE_REVIEW|PRODUCT_IMPROVEMENT|...)
       --objective <text>                  Short engineering objective used to classify task complexity and focus reasoning
       --reasoning-depth <fast|standard|deep>  Reasoning depth override (when unset, adapts from --task-type/--objective)
-      --use-model[=true|false]            Enable or explicitly disable optional tool-free model synthesis (understand/discover/impact only; explicit --use-model=false forces $0 static_only/disabled_by_caller; --adaptive=false / --adaptive-reasoning=false takes precedence over --use-model=true; rejected when true on static sync/invalidate/query/improve)
-      --disable-model                     Hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller; cannot combine with --use-model=true)
-      --adaptive[=true|false]             Override task-aware adaptive model reasoning (alias --adaptive-reasoning; understand/discover/impact only; unset inherits operator defaults.adaptive_project_reasoning, true with $0.25 defaults.project_reasoning_budget_usd on fresh Collaborative/Autonomous init or $0 static-first on legacy/read-only configs; explicit false takes precedence over --use-model=true and returns static_only with disabled_by_caller)
-      --max-model-calls <int>             Optional request-wide ceiling on outbound provider send attempts (0 uses depth default, max 16; understand/discover/impact only)
+      --use-model[=true|false]            Enable or explicitly disable optional tool-free model synthesis (understand/discover/impact/improve; explicit --use-model=false forces $0 static_only/disabled_by_caller; --adaptive=false / --adaptive-reasoning=false takes precedence over --use-model=true; rejected when true on strictly static sync/invalidate/query)
+      --deep                              Opt-in Deep Improvement Mode for 'improve' (default false keeps improve $0 static read-only; when true runs budgeted primary + independent cross-family analysis, bounded discussion, and deterministic pre-merge adjudication without modifying workspace files or KG)
+      --disable-model                     Hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller; cannot combine with --use-model=true or --deep)
+      --adaptive[=true|false]             Override task-aware adaptive model reasoning (alias --adaptive-reasoning; rejected when true on strictly static sync/invalidate/query; unset inherits operator defaults.adaptive_project_reasoning on understand/discover/impact — true with $0.25 defaults.project_reasoning_budget_usd on fresh Collaborative/Autonomous init or $0 static-first on legacy/read-only configs — and keeps improve $0 static read-only unless opted in; explicit false takes precedence over --use-model=true and returns static_only with disabled_by_caller)
+      --max-model-calls <int>             Optional request-wide ceiling on outbound provider send attempts (0 uses depth default, max 16; rejected when >0 on strictly static sync/invalidate/query)
       --models <alias>                    Explicit reviewer model alias/ID for model reasoning (repeatable or comma-separated)
       --budget <usd>                      Optional non-negative caller durable workspace USD cost ceiling (cost_budget_usd; distinct from operator per-request defaults.project_reasoning_budget_usd; both apply atomically when configured)
       --detail <full|compact>             Response detail level: full (default, untruncated) or compact (caps business_workflows display/lists; re-run with full for complete output)
@@ -195,6 +197,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	reasoningDepthFlag := fs.String("reasoning-depth", "", "Reasoning depth override (fast|standard|deep)")
 	var useModelFlag optionalBoolFlag
 	fs.Var(&useModelFlag, "use-model", "Enable or explicitly disable tool-free model synthesis (true|false; --adaptive=false/--adaptive-reasoning=false takes precedence)")
+	deepMode := fs.Bool("deep", false, "Opt-in Deep Improvement Mode for improve (runs budgeted primary + independent cross-family analysis, bounded discussion, and deterministic pre-merge adjudication without modifying workspace files or KG)")
 	disableModel := fs.Bool("disable-model", false, "Hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller)")
 	var adaptiveFlag optionalBoolFlag
 	fs.Var(&adaptiveFlag, "adaptive", "Override task-aware adaptive model reasoning (true|false; alias: --adaptive-reasoning; explicit false beats --use-model=true)")
@@ -274,6 +277,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		Objective:             *objectiveFlag,
 		ReasoningDepth:        types.WorkflowDepth(*reasoningDepthFlag),
 		UseModel:              useModelFlag.val != nil && *useModelFlag.val,
+		DeepMode:              *deepMode,
 		DisableModel:          *disableModel,
 		AdaptiveReasoning:     adaptiveFlag.val,
 		MaxModelCalls:         *maxModelCalls,
@@ -303,14 +307,19 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	// Step 4: Load operator config (fail closed on explicit --config missing or invalid YAML).
-	// Strictly static actions (sync/invalidate/query/improve) never require model config.
+	// Strictly static actions (sync/invalidate/query) and default static improve never require a config file;
+	// improve requires config only when opting into model execution (--deep, --use-model, or --adaptive=true)
+	// without an explicit opt-out (--disable-model / --use-model=false / --adaptive=false).
 	cfgPath := strings.TrimSpace(*cfgPathFlag)
 	if !cfgVisited {
 		cfgPath = config.DefaultConfigPath()
 	}
 	staticOnly := transport.IsStaticOnlyProjectAction(req.Action)
-	explicitAdaptiveOptOut := req.AdaptiveReasoning != nil && !*req.AdaptiveReasoning
-	requireModelConfig := req.UseModel && !staticOnly && !req.DisableModel && !explicitAdaptiveOptOut
+	explicitDisabled := req.DisableModel || rawReq.IsUseModelExplicitFalse() || (req.AdaptiveReasoning != nil && !*req.AdaptiveReasoning)
+	improveOptIn := req.Action == transport.ProjectActionImprove &&
+		(req.DeepMode || req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning)) &&
+		!explicitDisabled
+	requireModelConfig := !staticOnly && !explicitDisabled && (req.UseModel || improveOptIn)
 	cfg, warnings, err := loadProjectConfig(cfgPath, cfgVisited, requireModelConfig)
 	if err != nil {
 		writeRedactedErrf(stderr, "project config error: %v\n", err)
@@ -325,7 +334,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	svc := buildServiceWithStore(cfg, store)
 
 	var onProgress engine.ProgressCallback
-	wantProgress := !*asJSON && !staticOnly
+	wantProgress := !*asJSON && !staticOnly && (req.Action != transport.ProjectActionImprove || improveOptIn)
 	if wantProgress {
 		var stopProgress func()
 		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
