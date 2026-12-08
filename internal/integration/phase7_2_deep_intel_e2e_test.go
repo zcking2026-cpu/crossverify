@@ -2191,8 +2191,8 @@ func TestPhase72E2E_BenchmarkCohortsAndMCPCLIBoundary(t *testing.T) {
 			t.Fatalf("missing cohort summaries: curated=%v external=%v live=%v",
 				rep.CuratedFixtures, rep.ExternalRepos, rep.LiveInternalRepos)
 		}
-		if rep.CuratedFixtures.ProjectCount != 5 || rep.ExternalRepos.ProjectCount != 3 || rep.LiveInternalRepos.ProjectCount != 2 {
-			t.Fatalf("unexpected cohort counts: curated=%d external=%d live=%d (want 5, 3, 2)",
+		if rep.CuratedFixtures.ProjectCount != 5 || rep.ExternalRepos.ProjectCount != 5 || rep.LiveInternalRepos.ProjectCount != 2 {
+			t.Fatalf("unexpected cohort counts: curated=%d external=%d live=%d (want 5, 5, 2)",
 				rep.CuratedFixtures.ProjectCount, rep.ExternalRepos.ProjectCount, rep.LiveInternalRepos.ProjectCount)
 		}
 		seen := map[string]string{}
@@ -2208,8 +2208,8 @@ func TestPhase72E2E_BenchmarkCohortsAndMCPCLIBoundary(t *testing.T) {
 				seen[id] = name
 			}
 		}
-		if len(seen) != 10 || len(rep.Projects) != 10 {
-			t.Fatalf("disjoint union=%d len(Projects)=%d, want 10", len(seen), len(rep.Projects))
+		if len(seen) != 12 || len(rep.Projects) != 12 {
+			t.Fatalf("disjoint union=%d len(Projects)=%d, want 12", len(seen), len(rep.Projects))
 		}
 		if rep.ModelAssisted == nil || rep.ModelAssisted.Executed || rep.ModelAssisted.RegressionPairedApplicable {
 			t.Fatalf("expected offline ModelAssisted Executed=false & RegressionPairedApplicable=false, got %+v", rep.ModelAssisted)
@@ -2433,7 +2433,7 @@ func HandleOrder%02d(w http.ResponseWriter, r *http.Request) {
 			t.Fatalf("expected at least one workflow exceeding compact step (>6) and local transition (>6) bounds")
 		}
 
-		// 3. Compact understand -> strictly capped to MCP compact bounds.
+		// 3. Compact understand -> strictly capped to unified orchestrator compact bounds (5, 5, 4, 5).
 		compact := decodeProjectToolResp(sendRPC(4, "tools/call", map[string]any{
 			"name": "verify_project",
 			"arguments": map[string]any{
@@ -2446,14 +2446,14 @@ func HandleOrder%02d(w http.ResponseWriter, r *http.Request) {
 			t.Fatalf("compact understand missing BusinessWorkflows")
 		}
 		bwCmp := compact.Understanding.BusinessWorkflows
-		if len(bwCmp.Entities) != 10 || len(bwCmp.StateTransitions) != 15 ||
-			len(bwCmp.Workflows) != 8 || len(bwCmp.Gaps) != 10 {
-			t.Fatalf("expected compact truncation to (10, 15, 8, 10), got entities=%d transitions=%d workflows=%d gaps=%d",
+		if len(bwCmp.Entities) != 5 || len(bwCmp.StateTransitions) != 5 ||
+			len(bwCmp.Workflows) != 4 || len(bwCmp.Gaps) != 5 {
+			t.Fatalf("expected compact truncation to (5, 5, 4, 5), got entities=%d transitions=%d workflows=%d gaps=%d",
 				len(bwCmp.Entities), len(bwCmp.StateTransitions), len(bwCmp.Workflows), len(bwCmp.Gaps))
 		}
 		for _, wf := range bwCmp.Workflows {
-			if len(wf.Steps) > 6 || len(wf.StateTransitions) > 6 {
-				t.Fatalf("compact workflow exceeded step/transition cap (<=6): steps=%d transitions=%d (%+v)",
+			if len(wf.Steps) > 6 || len(wf.StateTransitions) > 3 {
+				t.Fatalf("compact workflow exceeded step/transition cap (<=6/<=3): steps=%d transitions=%d (%+v)",
 					len(wf.Steps), len(wf.StateTransitions), wf)
 			}
 		}
