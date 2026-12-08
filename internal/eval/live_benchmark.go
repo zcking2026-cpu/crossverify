@@ -89,9 +89,29 @@ func RunLiveIndependentIntelligenceBenchmark(
 	sort.Strings(projectNames)
 	oracleDir := filepath.Join(filepath.Dir(independentDir), filepath.Base(independentDir)+"_oracles")
 
+	if uerr := validateUniqueStaticProjectResults(report.Projects); uerr != nil {
+		return nil, uerr
+	}
 	staticByID := make(map[string]IndependentProjectResult, len(report.Projects))
+	manifestReg := newBenchmarkProjectRegistry(len(projectNames) + len(report.Projects))
 	for _, sp := range report.Projects {
 		staticByID[sp.ProjectID] = sp
+		if sp.IsLiveProductionCode {
+			if uerr := manifestReg.register(sp.ProjectID, formatBenchmarkSource(cohortLabelForResult(sp), sp.ProjectID)); uerr != nil {
+				return nil, uerr
+			}
+		}
+	}
+	manifests := make([]IndependentProjectManifest, 0, len(projectNames))
+	for _, name := range projectNames {
+		manifest, merr := loadIndependentManifest(name, oracleDir)
+		if merr != nil {
+			return nil, fmt.Errorf("load oracle manifest %s: %w", name, merr)
+		}
+		if uerr := manifestReg.register(manifest.ProjectID, formatBenchmarkSource(cohortLabelForManifest(manifest, false), name)); uerr != nil {
+			return nil, uerr
+		}
+		manifests = append(manifests, manifest)
 	}
 
 	_, allPerspectiveStrings := independentDiscoveryPerspectives()
@@ -120,12 +140,9 @@ func RunLiveIndependentIntelligenceBenchmark(
 		liveRep.Warnings = append(liveRep.Warnings, fmt.Sprintf("project %s: %s", projectID, diag))
 	}
 
-	for _, name := range projectNames {
+	for i, name := range projectNames {
 		projDir := filepath.Join(independentDir, name)
-		manifest, merr := loadIndependentManifest(name, oracleDir)
-		if merr != nil {
-			return nil, fmt.Errorf("load oracle manifest %s: %w", name, merr)
-		}
+		manifest := manifests[i]
 		if budgetExhausted {
 			liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
 			continue
@@ -171,7 +188,7 @@ func RunLiveIndependentIntelligenceBenchmark(
 			Perspectives:          allPerspectiveStrings,
 			IncludeEvolutionRisks: &includeEvo,
 			MaxOpportunities:      independentProjectMaxOpportunities,
-			CostBudgetUSD:         remaining,
+			CostBudgetUSD:         0, // suiteLedger (BudgetScopeSuite) is sole suite authority; request cap uses ProjectReasoningBudgetUSD
 		}, "crossverify-eval", nil)
 
 		if derr != nil {
@@ -191,7 +208,8 @@ func RunLiveIndependentIntelligenceBenchmark(
 				continue
 			}
 			if errors.Is(derr, engine.ErrCostBudgetExceeded) || errors.Is(derr, engine.ErrBudgetCeilingActivated) {
-				if engine.CostBudgetScope(derr) == engine.BudgetScopeRequest {
+				switch engine.CostBudgetScope(derr) {
+				case engine.BudgetScopeRequest:
 					diag := fmt.Sprintf("per-request project_reasoning_budget_usd exceeded; continuing remaining projects under suite budget (%v)", derr)
 					if firstActionableErr == nil {
 						firstActionableErr = fmt.Errorf("project %s: per-request project_reasoning_budget_usd exceeded: %w", manifest.ProjectID, derr)
@@ -199,11 +217,12 @@ func RunLiveIndependentIntelligenceBenchmark(
 					recordProjectDiagnostic(manifest.ProjectID, diag)
 					liveRep.DegradedProjectIDs = append(liveRep.DegradedProjectIDs, manifest.ProjectID)
 					continue
+				case engine.BudgetScopeSuite:
+					budgetExhausted = true
+					liveRep.StopReason = "suite_budget_exhausted"
+					liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
+					continue
 				}
-				budgetExhausted = true
-				liveRep.StopReason = "suite_budget_exhausted"
-				liveRep.SkippedProjectIDs = append(liveRep.SkippedProjectIDs, manifest.ProjectID)
-				continue
 			}
 			if firstActionableErr == nil {
 				firstActionableErr = fmt.Errorf("project %s: %w", manifest.ProjectID, derr)

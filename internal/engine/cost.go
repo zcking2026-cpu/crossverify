@@ -613,6 +613,44 @@ func DeduplicateCostLedgers(primary, secondary *CostLedger, additional []*CostLe
 	return out
 }
 
+// OrderCostLedgersByScope returns active ledgers stably ordered by admission scope
+// priority: BudgetScopeRequest first, BudgetScopeSuite (and any other non-request,
+// non-workspace ledgers) second, and BudgetScopeWorkspace last. Ordering ensures an
+// inadmissible request fails on private or intermediate ceilings before touching any
+// durable shared workspace ledger.
+func OrderCostLedgersByScope(ledgers []*CostLedger) []*CostLedger {
+	if len(ledgers) == 0 {
+		return make([]*CostLedger, 0)
+	}
+	if len(ledgers) == 1 {
+		if ledgers[0] == nil {
+			return make([]*CostLedger, 0)
+		}
+		return []*CostLedger{ledgers[0]}
+	}
+	reqs := make([]*CostLedger, 0, len(ledgers))
+	mids := make([]*CostLedger, 0, len(ledgers))
+	workspaces := make([]*CostLedger, 0, len(ledgers))
+	for _, l := range ledgers {
+		if l == nil {
+			continue
+		}
+		switch l.Scope() {
+		case BudgetScopeRequest:
+			reqs = append(reqs, l)
+		case BudgetScopeWorkspace:
+			workspaces = append(workspaces, l)
+		default:
+			mids = append(mids, l)
+		}
+	}
+	out := make([]*CostLedger, 0, len(reqs)+len(mids)+len(workspaces))
+	out = append(out, reqs...)
+	out = append(out, mids...)
+	out = append(out, workspaces...)
+	return out
+}
+
 // AnyLedgerHasBudget reports whether any ledger in ledgers currently enforces a positive USD ceiling.
 func AnyLedgerHasBudget(ledgers []*CostLedger) bool {
 	for _, l := range ledgers {

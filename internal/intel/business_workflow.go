@@ -23,6 +23,7 @@ type wfBranchFrame struct {
 	Arm          int
 	ExitsEarly   bool
 	InLoop       bool
+	Conditional  bool
 	OwnerFuncKey string
 	InvocationID int
 	StartOrder   int

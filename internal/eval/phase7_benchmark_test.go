@@ -1196,3 +1196,420 @@ func TestPhase7LiveBenchmarkAllRequestCapDeniedFailsClosedWithDiagnosticF005(t *
 		t.Fatalf("must NOT falsely claim suite_budget_exhausted when suite spent $0, got: %v", err)
 	}
 }
+
+func TestPhase7LiveBenchmarkOversizedFirstProjectContinuesToAffordableSecondF002(t *testing.T) {
+	tmpRoot := t.TempDir()
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+
+	// Project 1: large workspace whose discovery wire prompt upper bound (~$0.34+) exceeds BOTH
+	// the $0.10 per-request ProjectReasoningBudgetUSD AND the $0.20 suite budget.
+	p1ID := "p1_oversized_both_caps"
+	p1Root := filepath.Join(indDir, p1ID)
+	if err := os.MkdirAll(p1Root, 0o755); err != nil {
+		t.Fatalf("mkdir p1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(p1Root, "go.mod"), []byte("module example.com/"+p1ID+"\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write p1 go.mod: %v", err)
+	}
+	var readme strings.Builder
+	readme.WriteString("# Oversized Service Specification\n\n## Requirements\n")
+	for i := 1; i <= 60; i++ {
+		readme.WriteString(fmt.Sprintf("- Requirement %02d: Service module mod%02d MUST validate tenant authorization, idempotency keys, dead-letter isolation, and bounded retry deadlines before persisting records.\n", i, i))
+	}
+	if err := os.WriteFile(filepath.Join(p1Root, "README.md"), []byte(readme.String()), 0o600); err != nil {
+		t.Fatalf("write p1 README.md: %v", err)
+	}
+	for i := 1; i <= 60; i++ {
+		modDir := filepath.Join(p1Root, "pkg", fmt.Sprintf("module_%02d_service_component_with_long_name", i))
+		if err := os.MkdirAll(modDir, 0o755); err != nil {
+			t.Fatalf("mkdir mod %d: %v", i, err)
+		}
+		srcA := fmt.Sprintf("package module%02d\n\nfunc Execute%02d(id string) error { return nil }\n", i, i)
+		srcB := fmt.Sprintf("package module%02d\n\nfunc Validate%02d(id string) error { return nil }\n", i, i)
+		if err := os.WriteFile(filepath.Join(modDir, fmt.Sprintf("handler_%02d.go", i)), []byte(srcA), 0o600); err != nil {
+			t.Fatalf("write handler_%02d.go: %v", i, err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, fmt.Sprintf("validator_%02d.go", i)), []byte(srcB), 0o600); err != nil {
+			t.Fatalf("write validator_%02d.go: %v", i, err)
+		}
+	}
+
+	// Project 2: minimal single-file Go project whose worst-case bound (~$0.046) fits BOTH
+	// the $0.10 per-request cap and the $0.20 suite budget.
+	p2ID := "p2_affordable_both_caps"
+	p2PkgDir := filepath.Join(indDir, p2ID, "pkg")
+	if err := os.MkdirAll(p2PkgDir, 0o755); err != nil {
+		t.Fatalf("mkdir p2: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(indDir, p2ID, "go.mod"), []byte("module example.com/"+p2ID+"\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write p2 go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(p2PkgDir, "svc.go"), []byte("package pkg\n\nfunc Run(x int) error { return nil }\n"), 0o600); err != nil {
+		t.Fatalf("write p2 svc.go: %v", err)
+	}
+
+	for _, id := range []string{p1ID, p2ID} {
+		targetFile := "pkg/svc.go"
+		if id == p1ID {
+			targetFile = "pkg/module_01_service_component_with_long_name/handler_01.go"
+		}
+		m := IndependentProjectManifest{
+			ProjectID:   id,
+			Language:    "go",
+			Description: "F-002 oversized first project vs affordable second project slice " + id,
+			Targets: []IndependentTargetSpec{
+				{
+					ID:                  "GAP-" + id,
+					Kind:                "functional_gap",
+					File:                targetFile,
+					AllowedPerspectives: []string{"reliability", "functional_completeness"},
+					Keywords:            []string{"timeout", "validation"},
+				},
+			},
+		}
+		b, _ := json.MarshalIndent(m, "", "  ")
+		if err := os.WriteFile(filepath.Join(orcDir, id+".json"), b, 0o600); err != nil {
+			t.Fatalf("write oracle %s: %v", id, err)
+		}
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		payload := map[string]any{
+			"opportunities": []map[string]any{
+				{
+					"id":                        "model-timeout-gap",
+					"title":                     "Add context timeout validation in pkg/svc.go",
+					"perspective":               "functional_completeness",
+					"epistemic_tier":            "INFERRED",
+					"what_is_missing":           "Run lacks request timeout validation",
+					"why_it_matters":            "Unbounded operations can stall callers",
+					"affected_workflow":         "pkg.Run execution",
+					"evidence_refs":             []string{"pkg/svc.go"},
+					"consequence_if_unresolved": "Calls may hang indefinitely",
+					"recommended_solution":      "Accept context.Context with deadline validation",
+					"estimated_cost":            "Low",
+					"expected_benefit":          "Predictable latency bounds",
+					"user_value":                4,
+					"engineering_impact":        4,
+					"implementation_cost":       1,
+					"technical_risk":            1,
+					"confidence":                0.8,
+				},
+			},
+			"evolution_risks": []any{},
+		}
+		contentBytes, _ := json.Marshal(payload)
+		resp := map[string]any{
+			"id": "chatcmpl-f002",
+			"choices": []map[string]any{
+				{
+					"index": 0,
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": string(contentBytes),
+					},
+					"finish_reason": "stop",
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     800,
+				"completion_tokens": 200,
+				"total_tokens":      1000,
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Defaults.ProjectReasoningBudgetUSD = 0.10
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mock": {
+			Type:    config.ProviderTypeOpenAICompat,
+			BaseURL: srv.URL,
+			APIKey:  "sk-mock-f002",
+		},
+	}
+	cfg.Models = []types.ModelConfig{
+		{
+			Alias:    "mock-f002",
+			Family:   "openai",
+			Provider: "mock",
+			Model:    "gpt-mock",
+			Pricing: &types.ModelPricing{
+				InputPer1M:      8.0, // p1 (~$0.34+) exceeds BOTH $0.10 request cap AND $0.20 suite budget; p2 (~$0.046) fits BOTH
+				OutputPer1M:     0.5,
+				FixedPerCallUSD: 0.005,
+			},
+		},
+	}
+
+	suiteBudgetCap := 0.20
+	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, suiteBudgetCap)
+	if err != nil {
+		t.Fatalf("expected live benchmark to deny oversized p1 via request cap and continue to affordable p2, got err=%v", err)
+	}
+	ma := rep.ModelAssisted
+	if ma == nil || !ma.Executed {
+		t.Fatalf("expected ModelAssisted Executed=true, got %+v", ma)
+	}
+	if ma.StopReason != "completed" {
+		t.Fatalf("expected StopReason=completed (NOT suite_budget_exhausted), got %q (skipped=%v degraded=%v warnings=%v)",
+			ma.StopReason, ma.SkippedProjectIDs, ma.DegradedProjectIDs, ma.Warnings)
+	}
+	if ma.BoundViolated || ma.BoundViolationReason != "" {
+		t.Fatalf("unexpected BoundViolated=%t BoundViolationReason=%q", ma.BoundViolated, ma.BoundViolationReason)
+	}
+	if len(ma.SkippedProjectIDs) != 0 {
+		t.Fatalf("expected zero SkippedProjectIDs, got %v", ma.SkippedProjectIDs)
+	}
+	if len(ma.DegradedProjectIDs) != 1 || ma.DegradedProjectIDs[0] != p1ID {
+		t.Fatalf("expected [%s] in DegradedProjectIDs, got %v", p1ID, ma.DegradedProjectIDs)
+	}
+	diag := ma.ProjectDiagnostics[p1ID]
+	t.Logf("p1 request-cap diagnostic: %s", diag)
+	if !strings.Contains(diag, "per-request project_reasoning_budget_usd exceeded") || strings.Contains(diag, "suite_budget_exhausted") {
+		t.Fatalf("expected actionable request-cap diagnostic for %s without suite_budget_exhausted, got %q", p1ID, diag)
+	}
+	if _, after, ok := strings.Cut(diag, "projected "); ok {
+		var projectedUSD float64
+		if n, serr := fmt.Sscanf(after, "%f USD", &projectedUSD); serr != nil || n != 1 {
+			t.Fatalf("failed to parse projected USD from diagnostic %q: n=%d err=%v", diag, n, serr)
+		}
+		if projectedUSD < 0.30 {
+			t.Fatalf("test setup invariant violated: expected p1 projected upper bound >= $0.30 (exceeding both $0.10 request cap and $%.2f suite budget), got $%.6f", suiteBudgetCap, projectedUSD)
+		}
+	} else {
+		t.Fatalf("expected projected upper bound in request-cap diagnostic, got %q", diag)
+	}
+	if len(ma.Warnings) == 0 || !strings.Contains(strings.Join(ma.Warnings, "\n"), p1ID) {
+		t.Fatalf("expected per-project warning recorded for %s, got %v", p1ID, ma.Warnings)
+	}
+	if len(ma.PairedProjectIDs) != 1 || ma.PairedProjectIDs[0] != p2ID {
+		t.Fatalf("expected [%s] paired after p1 request-cap denial, got paired=%v", p2ID, ma.PairedProjectIDs)
+	}
+	if ma.DeltaSummary == nil || ma.DeltaSummary.PairedProjectCount != 1 {
+		t.Fatalf("expected DeltaSummary over 1 paired project (%s), got %+v", p2ID, ma.DeltaSummary)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected exactly 1 HTTP call (0 for oversized p1, 1 for affordable p2), got %d", calls.Load())
+	}
+	if ma.TotalCostUSD <= 0 || ma.TotalCostUSD > suiteBudgetCap {
+		t.Fatalf("expected positive TotalCostUSD <= %.2f from p2 execution, got %.6f", suiteBudgetCap, ma.TotalCostUSD)
+	}
+}
+
+func TestPhase7DuplicateProjectIDAcrossCohortsRejectedF001(t *testing.T) {
+	writeFile := func(t *testing.T, p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	makeLiveCfg := func(t *testing.T, calls *atomic.Int32) (*config.Config, func()) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			http.Error(w, "unexpected outbound provider call on duplicate manifest IDs", http.StatusInternalServerError)
+		}))
+		cfg := config.DefaultConfig()
+		cfg.Providers = map[string]config.ProviderConfig{
+			"mock": {
+				Type:    config.ProviderTypeOpenAICompat,
+				BaseURL: srv.URL,
+				APIKey:  "sk-mock-dup-id",
+			},
+		}
+		cfg.Models = []types.ModelConfig{
+			{
+				Alias:    "mock-dup",
+				Family:   "openai",
+				Provider: "mock",
+				Model:    "gpt-mock",
+				Pricing: &types.ModelPricing{
+					InputPer1M:      1.0,
+					OutputPer1M:     1.0,
+					FixedPerCallUSD: 0.01,
+				},
+			},
+		}
+		return cfg, srv.Close
+	}
+
+	t.Run("curated_fixture_and_external_oss_slice_collision", func(t *testing.T) {
+		tmpRoot := t.TempDir()
+		indDir := filepath.Join(tmpRoot, "ind")
+		orcDir := filepath.Join(tmpRoot, "ind_oracles")
+
+		writeFile(t, filepath.Join(indDir, "01_curated_alpha", "go.mod"), "module example.com/alpha\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(indDir, "01_curated_alpha", "pkg", "svc.go"), "package pkg\n\nfunc Alpha() {}\n")
+		writeFile(t, filepath.Join(indDir, "02_external_beta", "go.mod"), "module example.com/beta\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(indDir, "02_external_beta", "pkg", "svc.go"), "package pkg\n\nfunc Beta() {}\n")
+
+		const sharedID = "shared_cohort_collision_id"
+		curatedManifest := IndependentProjectManifest{
+			ProjectID:   sharedID,
+			Language:    "go",
+			Description: "Curated fixture slice",
+		}
+		extManifest := IndependentProjectManifest{
+			ProjectID:   sharedID,
+			Language:    "go",
+			SourceKind:  "external_oss_slice",
+			Description: "External OSS slice",
+		}
+		cb, _ := json.MarshalIndent(curatedManifest, "", "  ")
+		eb, _ := json.MarshalIndent(extManifest, "", "  ")
+		writeFile(t, filepath.Join(orcDir, "01_curated_alpha.json"), string(cb))
+		writeFile(t, filepath.Join(orcDir, "02_external_beta.json"), string(eb))
+
+		_, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, "")
+		if err == nil {
+			t.Fatalf("expected duplicate project_id error across curated_fixtures and external_repos, got nil")
+		}
+		msg := err.Error()
+		for _, want := range []string{sharedID, "curated_fixtures", "external_repos", "01_curated_alpha", "02_external_beta"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected error to mention %q, got: %s", want, msg)
+			}
+		}
+
+		var calls atomic.Int32
+		cfg, closeSrv := makeLiveCfg(t, &calls)
+		defer closeSrv()
+
+		rep, liveErr := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 1.0)
+		if liveErr == nil {
+			t.Fatalf("expected RunLiveIndependentIntelligenceBenchmark to fail closed on duplicate project_id, got report=%+v", rep)
+		}
+		if rep != nil {
+			t.Fatalf("expected nil report on duplicate project_id failure, got %+v", rep)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected ZERO live HTTP provider calls when duplicate project_id is rejected, got %d", calls.Load())
+		}
+		liveMsg := liveErr.Error()
+		for _, want := range []string{sharedID, "curated_fixtures", "external_repos", "01_curated_alpha", "02_external_beta"} {
+			if !strings.Contains(liveMsg, want) {
+				t.Fatalf("expected live benchmark error to mention %q, got: %s", want, liveMsg)
+			}
+		}
+	})
+
+	t.Run("curated_fixture_and_live_internal_slice_collision", func(t *testing.T) {
+		tmpRoot := t.TempDir()
+		indDir := filepath.Join(tmpRoot, "ind")
+		orcDir := filepath.Join(tmpRoot, "ind_oracles")
+		liveRepoDir := filepath.Join(tmpRoot, "live_repo")
+
+		const sharedLiveID = "06_live_crossverify_core_packages"
+		writeFile(t, filepath.Join(indDir, "01_curated_dup_live", "go.mod"), "module example.com/dup\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(indDir, "01_curated_dup_live", "pkg", "svc.go"), "package pkg\n\nfunc Run() {}\n")
+		writeFile(t, filepath.Join(liveRepoDir, "go.mod"), "module example.com/live\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(liveRepoDir, "internal", "pathutil", "pathutil.go"), "package pathutil\n\nfunc Clean(p string) string { return p }\n")
+
+		curatedManifest := IndependentProjectManifest{
+			ProjectID:   sharedLiveID,
+			Language:    "go",
+			Description: "Curated fixture colliding with live internal Go slice",
+		}
+		liveManifest := IndependentProjectManifest{
+			ProjectID:            sharedLiveID,
+			Language:             "go",
+			SourceKind:           "live_go_slice",
+			LivePackages:         []string{"internal/pathutil"},
+			ControlFiles:         []string{"internal/pathutil/pathutil.go"},
+			ImpactTargetFiles:    []string{"internal/pathutil/pathutil.go"},
+			RegressionTargetFile: "internal/pathutil/pathutil.go",
+		}
+		cb, _ := json.MarshalIndent(curatedManifest, "", "  ")
+		lb, _ := json.MarshalIndent(liveManifest, "", "  ")
+		writeFile(t, filepath.Join(orcDir, "01_curated_dup_live.json"), string(cb))
+		writeFile(t, filepath.Join(orcDir, sharedLiveID+".json"), string(lb))
+
+		_, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, liveRepoDir)
+		if err == nil {
+			t.Fatalf("expected duplicate project_id error across curated_fixtures and live_internal_repos, got nil")
+		}
+		msg := err.Error()
+		for _, want := range []string{sharedLiveID, "curated_fixtures", "live_internal_repos", "01_curated_dup_live"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected error to mention %q, got: %s", want, msg)
+			}
+		}
+
+		var calls atomic.Int32
+		cfg, closeSrv := makeLiveCfg(t, &calls)
+		defer closeSrv()
+
+		rep, liveErr := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, liveRepoDir, cfg, 1.0)
+		if liveErr == nil {
+			t.Fatalf("expected RunLiveIndependentIntelligenceBenchmark to fail closed on live-slice collision, got report=%+v", rep)
+		}
+		if rep != nil {
+			t.Fatalf("expected nil report on duplicate project_id failure, got %+v", rep)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected ZERO live HTTP provider calls on live-slice collision, got %d", calls.Load())
+		}
+	})
+
+	t.Run("same_cohort_curated_fixtures_collision", func(t *testing.T) {
+		tmpRoot := t.TempDir()
+		indDir := filepath.Join(tmpRoot, "ind")
+		orcDir := filepath.Join(tmpRoot, "ind_oracles")
+
+		writeFile(t, filepath.Join(indDir, "01_fixture_a", "go.mod"), "module example.com/a\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(indDir, "01_fixture_a", "pkg", "svc.go"), "package pkg\n\nfunc A() {}\n")
+		writeFile(t, filepath.Join(indDir, "02_fixture_b", "go.mod"), "module example.com/b\n\ngo 1.22\n")
+		writeFile(t, filepath.Join(indDir, "02_fixture_b", "pkg", "svc.go"), "package pkg\n\nfunc B() {}\n")
+
+		const sharedID = "same_cohort_dup_id"
+		for _, dirName := range []string{"01_fixture_a", "02_fixture_b"} {
+			m := IndependentProjectManifest{
+				ProjectID:   sharedID,
+				Language:    "go",
+				Description: "Same-cohort slice " + dirName,
+			}
+			mb, _ := json.MarshalIndent(m, "", "  ")
+			writeFile(t, filepath.Join(orcDir, dirName+".json"), string(mb))
+		}
+
+		_, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, "")
+		if err == nil {
+			t.Fatalf("expected duplicate project_id error across same-cohort fixtures, got nil")
+		}
+		msg := err.Error()
+		for _, want := range []string{sharedID, "curated_fixtures", "01_fixture_a", "02_fixture_b"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected error to mention %q, got: %s", want, msg)
+			}
+		}
+
+		var calls atomic.Int32
+		cfg, closeSrv := makeLiveCfg(t, &calls)
+		defer closeSrv()
+
+		rep, liveErr := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 1.0)
+		if liveErr == nil {
+			t.Fatalf("expected RunLiveIndependentIntelligenceBenchmark to fail closed on same-cohort collision, got report=%+v", rep)
+		}
+		if rep != nil {
+			t.Fatalf("expected nil report on same-cohort duplicate project_id, got %+v", rep)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected ZERO live HTTP provider calls on same-cohort collision, got %d", calls.Load())
+		}
+	})
+}

@@ -1895,6 +1895,22 @@ func isLeaseQuarantinedForMemory(lease *types.WorkspaceExecutionLease) bool {
 	return false
 }
 
+func contractBaselineAllowedBySandbox(sb *sandbox.Sandbox, contractBaseline []types.DecisionContractSignature) bool {
+	if len(contractBaseline) == 0 {
+		return true
+	}
+	if sb == nil {
+		return false
+	}
+	for _, base := range contractBaseline {
+		norm := normalizeRelSlash(base.Path)
+		if norm == "" || norm == "." || sb.IsSensitivePath(norm) || pathResolvesSensitive(sb, norm) {
+			return false
+		}
+	}
+	return true
+}
+
 func computeCitedEvidenceDigest(sb *sandbox.Sandbox, contractBaseline []types.DecisionContractSignature) (string, bool) {
 	if sb == nil || len(contractBaseline) == 0 {
 		return "", false
@@ -1903,7 +1919,7 @@ func computeCitedEvidenceDigest(sb *sandbox.Sandbox, contractBaseline []types.De
 	paths := make([]string, 0, len(contractBaseline))
 	for _, base := range contractBaseline {
 		norm := normalizeRelSlash(base.Path)
-		if norm == "" || norm == "." || sb.IsSensitivePath(norm) {
+		if norm == "" || norm == "." || sb.IsSensitivePath(norm) || pathResolvesSensitive(sb, norm) {
 			return "", false
 		}
 		if _, dup := seen[norm]; dup {
@@ -1937,18 +1953,54 @@ func hasMatchingVerifiedWorkspaceProof(
 	if t.Status != types.TaskVerified || t.DriftDetected {
 		return false
 	}
+	return hasMatchingVerifiedWorkspaceProofAtRev(sb, t, t.Revision, false, dec, liveFPv2, liveCodeInvSHA)
+}
+
+func hasMatchingVerifiedWorkspaceProofAtRev(
+	sb *sandbox.Sandbox,
+	t types.ImprovementTask,
+	verifiedRev uint64,
+	allowDocDriftReReviewPending bool,
+	dec types.DecisionRecord,
+	liveFPv2 string,
+	liveCodeInvSHA string,
+) bool {
+	if allowDocDriftReReviewPending {
+		if len(t.AffectedFiles) != 0 || t.Status != types.TaskReReviewPending || !t.DriftDetected || verifiedRev == 0 {
+			return false
+		}
+	} else {
+		if t.Status != types.TaskVerified || t.DriftDetected {
+			return false
+		}
+		if verifiedRev == 0 {
+			verifiedRev = t.Revision
+		}
+	}
 	if snapFmt := strings.TrimSpace(t.ImplementedSnapshotFormat); snapFmt != "" && !isNativeV2SnapshotFormat(snapFmt) {
 		return false
 	}
+	// F-002: even on the exact full-snapshot fast path, fail closed if any path in ContractBaseline
+	// is now denied by current sandbox policy so policy-tightened citations cannot verify freshness.
+	if !contractBaselineAllowedBySandbox(sb, dec.ContractBaseline) {
+		return false
+	}
 
-	// Fast path: exact full v2: workspace snapshot match on current task revision.
+	proofMatchesRev := func(p types.TaskVerificationProof) bool {
+		if !p.ServerObserved {
+			return false
+		}
+		if verifiedRev > 0 && p.TaskRevision != verifiedRev {
+			return false
+		}
+		return true
+	}
+
+	// Fast path: exact full v2: workspace snapshot match on current verified task revision.
 	liveFPv2 = strings.TrimSpace(liveFPv2)
-	if liveFPv2 != "" && sandbox.IsV2WorkspaceFingerprint(liveFPv2) {
+	if !allowDocDriftReReviewPending && liveFPv2 != "" && sandbox.IsV2WorkspaceFingerprint(liveFPv2) {
 		for _, p := range t.VerificationProofs {
-			if !p.ServerObserved {
-				continue
-			}
-			if t.Revision > 0 && p.TaskRevision != t.Revision {
+			if !proofMatchesRev(p) {
 				continue
 			}
 			if p.Kind != "commit_live_recheck" && p.Kind != "workspace_live_recheck" {
@@ -1961,9 +2013,8 @@ func hasMatchingVerifiedWorkspaceProof(
 		}
 	}
 
-	// Doc-drift-tolerant path: when full snapshot drifted only due to uncited non-code docs,
-	// verify current-revision code_inventory_recheck AND cited_evidence_recheck (when ContractBaseline
-	// is non-empty) against live disk bytes (failing closed on missing/unreadable/sensitive paths).
+	// Doc-drift-tolerant path: verify verifiedRev code_inventory_recheck AND cited_evidence_recheck
+	// (when ContractBaseline is non-empty) against live disk bytes (failing closed on missing/unreadable/sensitive paths).
 	liveCodeInvSHA = strings.TrimSpace(liveCodeInvSHA)
 	if liveCodeInvSHA == "" {
 		return false
@@ -1973,10 +2024,7 @@ func hasMatchingVerifiedWorkspaceProof(
 	var liveCitedDigest string
 	var liveCitedChecked bool
 	for _, p := range t.VerificationProofs {
-		if !p.ServerObserved {
-			continue
-		}
-		if t.Revision > 0 && p.TaskRevision != t.Revision {
+		if !proofMatchesRev(p) {
 			continue
 		}
 		switch p.Kind {
@@ -1998,6 +2046,146 @@ func hasMatchingVerifiedWorkspaceProof(
 		}
 	}
 	return hasMatchingCodeInv && hasMatchingCitedEvidence
+}
+
+func attemptEventTimestamp(att types.TaskExecutionAttempt) time.Time {
+	if !att.UpdatedAt.IsZero() {
+		return att.UpdatedAt
+	}
+	if att.CompletedAt != nil && !att.CompletedAt.IsZero() {
+		return *att.CompletedAt
+	}
+	if !att.StartedAt.IsZero() {
+		return att.StartedAt
+	}
+	if att.PromotionIntent != nil && !att.PromotionIntent.UpdatedAt.IsZero() {
+		return att.PromotionIntent.UpdatedAt
+	}
+	return time.Time{}
+}
+
+func isTaskAttemptRollbackConflictOrInterrupted(att types.TaskExecutionAttempt) bool {
+	switch att.Status {
+	case types.TaskExecRolledBack, types.TaskExecRollbackConflict, types.TaskExecPromotionInterrupted:
+		return true
+	}
+	if att.PromotionIntent != nil {
+		switch att.PromotionIntent.Status {
+		case types.PromotionIntentRolledBack, types.PromotionIntentRollbackConflict, types.PromotionIntentInterrupted:
+			return true
+		}
+	}
+	return false
+}
+
+func reasonIndicatesRollbackOrQuarantine(reason string) bool {
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "rolled back") ||
+		strings.Contains(low, "rollback") ||
+		strings.Contains(low, "quarantine")
+}
+
+func isWorkspaceWideDocDriftOnlyAfterVerified(t types.ImprovementTask) (uint64, time.Time, bool) {
+	if len(t.AffectedFiles) != 0 {
+		return 0, time.Time{}, false
+	}
+	if t.Status != types.TaskReReviewPending || !t.DriftDetected {
+		return 0, time.Time{}, false
+	}
+	if strings.TrimSpace(t.ImplementedSnapshotSHA) == "" {
+		return 0, time.Time{}, false
+	}
+	if snapFmt := strings.TrimSpace(t.ImplementedSnapshotFormat); snapFmt != "" && !isNativeV2SnapshotFormat(snapFmt) {
+		return 0, time.Time{}, false
+	}
+	if len(t.History) < 2 {
+		return 0, time.Time{}, false
+	}
+	lastTr := t.History[len(t.History)-1]
+	prevTr := t.History[len(t.History)-2]
+	if lastTr.FromStatus != types.TaskVerified || lastTr.ToStatus != types.TaskReReviewPending {
+		return 0, time.Time{}, false
+	}
+	if lastTr.Actor != "server" || strings.TrimSpace(lastTr.SnapshotSHA) == "" {
+		return 0, time.Time{}, false
+	}
+	if strings.TrimSpace(lastTr.Reason) == "" ||
+		reasonIndicatesRollbackOrQuarantine(lastTr.Reason) ||
+		reasonIndicatesRollbackOrQuarantine(t.DriftReason) {
+		return 0, time.Time{}, false
+	}
+	if prevTr.ToStatus != types.TaskVerified || prevTr.Actor != "server" {
+		return 0, time.Time{}, false
+	}
+	verifiedRev := prevTr.TaskRevision
+	if verifiedRev == 0 || lastTr.TaskRevision != verifiedRev+1 || t.Revision != lastTr.TaskRevision {
+		return 0, time.Time{}, false
+	}
+	verifiedTS := prevTr.RecordedAt
+	if !lastTr.RecordedAt.IsZero() && !verifiedTS.IsZero() && lastTr.RecordedAt.Before(verifiedTS) {
+		return 0, time.Time{}, false
+	}
+	if t.ActiveExecution != nil {
+		ae := *t.ActiveExecution
+		if ae.Status != types.TaskExecPromoted {
+			return 0, time.Time{}, false
+		}
+		if ae.PromotionIntent != nil && ae.PromotionIntent.Status != "" && ae.PromotionIntent.Status != types.PromotionIntentCommitted {
+			return 0, time.Time{}, false
+		}
+		if ae.TaskRevision > 0 && uint64(ae.TaskRevision) >= verifiedRev {
+			return 0, time.Time{}, false
+		}
+		aeTS := attemptEventTimestamp(ae)
+		if ae.TaskRevision == 0 && (verifiedTS.IsZero() || aeTS.IsZero() || aeTS.After(verifiedTS)) {
+			return 0, time.Time{}, false
+		}
+		if !verifiedTS.IsZero() && !aeTS.IsZero() && aeTS.After(verifiedTS) {
+			return 0, time.Time{}, false
+		}
+	}
+	for _, att := range t.ExecutionHistory {
+		if att.TaskRevision > 0 && uint64(att.TaskRevision) >= verifiedRev {
+			return 0, time.Time{}, false
+		}
+		attTS := attemptEventTimestamp(att)
+		if !verifiedTS.IsZero() && !attTS.IsZero() && attTS.After(verifiedTS) {
+			return 0, time.Time{}, false
+		}
+		if isTaskAttemptRollbackConflictOrInterrupted(att) {
+			if verifiedTS.IsZero() || attTS.IsZero() || !attTS.Before(verifiedTS) {
+				return 0, time.Time{}, false
+			}
+		}
+	}
+	hasServerCodeInvProof := false
+	for _, p := range t.VerificationProofs {
+		if p.ServerObserved && p.TaskRevision == verifiedRev && p.Kind == "code_inventory_recheck" && strings.TrimSpace(p.SnapshotSHA) != "" {
+			hasServerCodeInvProof = true
+			break
+		}
+	}
+	if !hasServerCodeInvProof {
+		return 0, time.Time{}, false
+	}
+	return verifiedRev, verifiedTS, true
+}
+
+func safeTaskDriftReasonForMemory(sb *sandbox.Sandbox, t types.ImprovementTask) string {
+	reason := strings.TrimSpace(t.DriftReason)
+	if reason == "" && len(t.History) > 0 {
+		reason = strings.TrimSpace(t.History[len(t.History)-1].Reason)
+	}
+	if reason != "" && sb != nil && textMentionsDeniedPath(sb, reason, nil) {
+		reason = ""
+	}
+	if reason == "" {
+		return fmt.Sprintf("task %s workspace snapshot drifted since verification", t.ID)
+	}
+	return reason
 }
 
 func buildAcceptedMemoryEntryForSolution(
@@ -2056,6 +2244,7 @@ func buildAcceptedMemoryEntryForSolution(
 	latestTaskStatus := ""
 	safePaths := collectSafeTaskPathsForMemory(sb, ref.SafePaths, nil)
 	leaseQuarantined := isLeaseQuarantinedForMemory(activeLease)
+	docDriftVerifiedRevByTaskIdx := map[int]uint64{}
 
 	for taskIdx, ta := range linked {
 		t := ta.task
@@ -2142,6 +2331,13 @@ func buildAcceptedMemoryEntryForSolution(
 			}
 		}
 
+		docDriftVerifiedRev, docDriftVerifiedTS, docDriftOnly := isWorkspaceWideDocDriftOnlyAfterVerified(t)
+		docDriftLeaseQuarantined := leaseQuarantined && activeLease != nil && activeLease.AuditID == ta.auditID && activeLease.TaskID == t.ID
+		docDriftProofMatches := docDriftOnly &&
+			!docDriftLeaseQuarantined &&
+			fresh.SupersededBy == "" &&
+			hasMatchingVerifiedWorkspaceProofAtRev(sb, t, docDriftVerifiedRev, true, dec, liveFPv2, liveCodeInvSHA)
+
 		sawHistoryVerified := false
 		sawHistoryRegressed := false
 		for hIdx, tr := range t.History {
@@ -2156,6 +2352,9 @@ func buildAcceptedMemoryEntryForSolution(
 				if reason == "" {
 					reason = strings.TrimSpace(t.DriftReason)
 				}
+				if reason != "" && sb != nil && textMentionsDeniedPath(sb, reason, nil) {
+					reason = ""
+				}
 				if reason == "" {
 					reason = fmt.Sprintf("task %s regressed after verification", t.ID)
 				}
@@ -2167,7 +2366,7 @@ func buildAcceptedMemoryEntryForSolution(
 					reason:   reason,
 				})
 			case types.TaskVerified:
-				if t.Status == types.TaskVerified {
+				if t.Status == types.TaskVerified && !t.DriftDetected {
 					sawHistoryVerified = true
 					events = append(events, solutionOutcomeEvent{
 						ts:       trTS,
@@ -2175,10 +2374,23 @@ func buildAcceptedMemoryEntryForSolution(
 						seq:      len(attempts) + hIdx,
 						reverted: false,
 					})
+				} else if docDriftProofMatches && hIdx == len(t.History)-2 && tr.TaskRevision == docDriftVerifiedRev {
+					sawHistoryVerified = true
+					verifiedTS := docDriftVerifiedTS
+					if verifiedTS.IsZero() {
+						verifiedTS = trTS
+					}
+					events = append(events, solutionOutcomeEvent{
+						ts:       verifiedTS,
+						taskIdx:  taskIdx,
+						seq:      len(attempts) + hIdx,
+						reverted: false,
+					})
+					docDriftVerifiedRevByTaskIdx[taskIdx] = docDriftVerifiedRev
 				}
 			}
 		}
-		if t.Status == types.TaskVerified && !sawHistoryVerified {
+		if t.Status == types.TaskVerified && !t.DriftDetected && !sawHistoryVerified {
 			events = append(events, solutionOutcomeEvent{
 				ts:       t.UpdatedAt,
 				taskIdx:  taskIdx,
@@ -2186,8 +2398,24 @@ func buildAcceptedMemoryEntryForSolution(
 				reverted: false,
 			})
 		}
+		if (t.Status == types.TaskReReviewPending || t.Status == types.TaskVerified) && t.DriftDetected && !docDriftProofMatches {
+			driftTS := t.UpdatedAt
+			if len(t.History) > 0 && !t.History[len(t.History)-1].RecordedAt.IsZero() {
+				driftTS = t.History[len(t.History)-1].RecordedAt
+			}
+			events = append(events, solutionOutcomeEvent{
+				ts:       driftTS,
+				taskIdx:  taskIdx,
+				seq:      len(attempts) + len(t.History) + 1,
+				reverted: true,
+				reason:   safeTaskDriftReasonForMemory(sb, t),
+			})
+		}
 		if t.Status == types.TaskRegressed && !sawHistoryRegressed {
 			reason := strings.TrimSpace(t.DriftReason)
+			if reason != "" && sb != nil && textMentionsDeniedPath(sb, reason, nil) {
+				reason = ""
+			}
 			if reason == "" {
 				reason = fmt.Sprintf("task %s regressed", t.ID)
 			}
@@ -2237,6 +2465,8 @@ func buildAcceptedMemoryEntryForSolution(
 	reverted := false
 	revertedReason := ""
 	var latestVerifiedTask *types.ImprovementTask
+	latestVerifiedProofRev := uint64(0)
+	latestVerifiedAllowDocDrift := false
 	if len(events) > 0 {
 		last := events[len(events)-1]
 		reverted = last.reverted
@@ -2245,6 +2475,12 @@ func buildAcceptedMemoryEntryForSolution(
 			cand := linked[last.taskIdx].task
 			if cand.Status == types.TaskVerified && !cand.DriftDetected {
 				latestVerifiedTask = &cand
+				latestVerifiedProofRev = cand.Revision
+				latestVerifiedAllowDocDrift = false
+			} else if rev, ok := docDriftVerifiedRevByTaskIdx[last.taskIdx]; ok {
+				latestVerifiedTask = &cand
+				latestVerifiedProofRev = rev
+				latestVerifiedAllowDocDrift = true
 			}
 		}
 	}
@@ -2253,13 +2489,18 @@ func buildAcceptedMemoryEntryForSolution(
 	staleReason := fresh.StaleReason
 	contractChanged := fresh.ContractChanged
 	freshnessVerified := fresh.FreshnessVerified
-	if !reverted &&
+	if !contractBaselineAllowedBySandbox(sb, dec.ContractBaseline) {
+		freshnessVerified = false
+		stale = true
+		if staleReason == "" {
+			staleReason = "contract_citation_policy_denied"
+		}
+	} else if !reverted &&
 		latestVerifiedTask != nil &&
-		!latestVerifiedTask.DriftDetected &&
 		fresh.SupersededBy == "" &&
 		(fresh.RequirementComparison == "unchanged" || !dec.RequirementBaselineCaptured) &&
 		!fresh.RequirementsChanged &&
-		hasMatchingVerifiedWorkspaceProof(sb, *latestVerifiedTask, dec, liveFPv2, liveCodeInvSHA) {
+		hasMatchingVerifiedWorkspaceProofAtRev(sb, *latestVerifiedTask, latestVerifiedProofRev, latestVerifiedAllowDocDrift, dec, liveFPv2, liveCodeInvSHA) {
 		freshnessVerified = true
 		stale = false
 		staleReason = ""
@@ -2476,6 +2717,13 @@ func (ic *intelCoordinator) loadCrossSessionIntelligenceArtifactFree(
 			liveReqCaptured,
 			liveCodeInvSHA,
 		)
+		if len(pd.dec.ContractBaseline) > 0 && !contractBaselineAllowedBySandbox(sb, pd.dec.ContractBaseline) {
+			fresh.FreshnessVerified = false
+			fresh.Stale = true
+			if fresh.StaleReason == "" {
+				fresh.StaleReason = "contract_citation_policy_denied"
+			}
+		}
 		key := pd.auditID + "|" + pd.dec.ID
 		freshByKey[key] = fresh
 		decByKey[key] = pd.dec

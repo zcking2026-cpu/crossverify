@@ -966,3 +966,280 @@ func Charge(s Store, id string) {
 		t.Fatalf("expected incomplete_failure_handling workflow gap surfaced in ImprovementReport.Items, got %+v", rep.Items)
 	}
 }
+
+func TestPhase7DecisionFreshnessPolicyTighteningDeniesCitation(t *testing.T) {
+	ws := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	chargeCode := "package billing\n\nfunc Charge(amount int) error { return nil }\n"
+	privatePricingCode := "package billing\n\nfunc PrivateTierRate() int { return 42 }\n"
+	secretPricingCode := "package billing\n\nfunc SecretTierRate() int { return 99 }\n"
+	mustWrite("go.mod", "module example.com/policytighten\n\ngo 1.22\n")
+	mustWrite("billing/charge.go", chargeCode)
+	mustWrite("billing/private_pricing.go", privatePricingCode)
+	mustWrite("billing/secret_pricing.go", secretPricingCode)
+	mustWrite("docs/adr/001-pricing.md", "# ADR 001\n- Pricing rules.\n")
+
+	// 1. Initial permissive policy: billing/private_pricing.go and docs/adr/001-pricing.md are allowed.
+	sbInitial, err := sandbox.New(ws, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New initial: %v", err)
+	}
+	if sbInitial.IsSensitivePath("billing/private_pricing.go") {
+		t.Fatalf("precondition: billing/private_pricing.go must initially be allowed")
+	}
+	liveFPInitial, err := sbInitial.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFingerprint initial: %v", err)
+	}
+	reqBaseInitial, err := CollectRequirementBaseline(sbInitial, 100)
+	if err != nil {
+		t.Fatalf("CollectRequirementBaseline initial: %v", err)
+	}
+	codeSHAInitial, completeInitial, err := ComputeCodeInventorySHA256(sbInitial, 100)
+	if err != nil || !completeInitial {
+		t.Fatalf("ComputeCodeInventorySHA256 initial: complete=%v err=%v", completeInitial, err)
+	}
+
+	sigCharge := ComputeFileContractSignatureFromBytes("billing/charge.go", []byte(chargeCode))
+	sigPrivate := ComputeFileContractSignatureFromBytes("billing/private_pricing.go", []byte(privatePricingCode))
+	sigSecret := ComputeFileContractSignatureFromBytes("billing/secret_pricing.go", []byte(secretPricingCode))
+
+	cand := types.DiscoveryOpportunity{
+		ID:                  "disc-pricing-cache",
+		Title:               "Add pricing tier cache",
+		WhatIsMissing:       "pricing lacks cache",
+		RecommendedSolution: "cache billing private pricing lookup",
+		EvidenceRefs:        []string{"billing/charge.go"},
+	}
+	candKey := RecommendationRejectionKey(cand)
+
+	recInitial := types.DecisionRecord{
+		ID:                          "dec_policy_priv",
+		Outcome:                     types.DecisionReject,
+		SnapshotSHA:                 liveFPInitial,
+		SnapshotFormat:              "workspace_fingerprint_v2",
+		ContractBaseline:            []types.DecisionContractSignature{sigCharge, sigPrivate},
+		RequirementBaseline:         reqBaseInitial,
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         codeSHAInitial,
+		RejectedAlternatives:        []string{candKey},
+	}
+
+	stInitial := EvaluateDecisionFreshnessWithOptions(
+		sbInitial,
+		recInitial,
+		[]types.DecisionRecord{recInitial},
+		liveFPInitial,
+		reqBaseInitial,
+		true,
+		codeSHAInitial,
+	)
+	if stInitial.Stale || !stInitial.FreshnessVerified || stInitial.SnapshotComparison != "fresh" || stInitial.ContractComparison != "unchanged" {
+		t.Fatalf("expected initial permissive policy decision to verify cleanly, got %+v", stInitial)
+	}
+	keptInit, supInit := ApplyDecisionFeedback([]types.DiscoveryOpportunity{cand}, []types.RejectionMemoryEntry{
+		{
+			DecisionID:           recInitial.ID,
+			Outcome:              string(recInitial.Outcome),
+			SafePaths:            []string{"billing/charge.go"},
+			RejectedAlternatives: recInitial.RejectedAlternatives,
+			FreshnessVerified:    stInitial.FreshnessVerified,
+			Stale:                stInitial.Stale,
+			ContractChanged:      stInitial.ContractChanged,
+			RequirementsChanged:  stInitial.RequirementsChanged,
+		},
+	}, nil)
+	if len(keptInit) != 0 || len(supInit) != 1 {
+		t.Fatalf("expected initial verified rejection to suppress candidate, kept=%+v sup=%+v", keptInit, supInit)
+	}
+
+	// 2. Tighten deny_globs to deny billing/private_* WITHOUT modifying any files.
+	sbTightPrivate, err := sandbox.New(ws, nil, []string{"billing/private_*"})
+	if err != nil {
+		t.Fatalf("sandbox.New tight private: %v", err)
+	}
+	if !sbTightPrivate.IsSensitivePath("billing/private_pricing.go") {
+		t.Fatalf("precondition: tightened deny_globs must deny billing/private_pricing.go")
+	}
+	reqBaseTight, err := CollectRequirementBaseline(sbTightPrivate, 100)
+	if err != nil {
+		t.Fatalf("CollectRequirementBaseline tight: %v", err)
+	}
+	codeSHATight, _, err := ComputeCodeInventorySHA256(sbTightPrivate, 100)
+	if err != nil {
+		t.Fatalf("ComputeCodeInventorySHA256 tight: %v", err)
+	}
+	liveFPTight, err := sbTightPrivate.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFingerprint tight: %v", err)
+	}
+
+	assertNoDeniedLeak := func(t *testing.T, paths []string, forbidden string) {
+		t.Helper()
+		for _, p := range paths {
+			if p == forbidden || strings.Contains(p, "private_pricing") || strings.Contains(p, "secret_pricing") {
+				t.Fatalf("F-002 violation: denied path %q leaked into %v", p, paths)
+			}
+		}
+	}
+
+	// 2a. Exact snapshot match path (SnapshotComparison == "fresh") MUST still refuse FreshnessVerified=true!
+	stExactMatch := EvaluateDecisionFreshnessWithOptions(
+		sbTightPrivate,
+		recInitial,
+		[]types.DecisionRecord{recInitial},
+		liveFPInitial, // exact SnapshotSHA match
+		reqBaseTight,
+		true,
+		codeSHAInitial,
+	)
+	if stExactMatch.SnapshotComparison != "fresh" {
+		t.Fatalf("expected SnapshotComparison=fresh, got %+v", stExactMatch)
+	}
+	if stExactMatch.ContractComparison != "unknown" {
+		t.Fatalf("F-002 violation: expected ContractComparison=unknown when citation is denied, got %+v", stExactMatch)
+	}
+	if stExactMatch.FreshnessVerified {
+		t.Fatalf("F-002 violation: FreshnessVerified MUST be false even on exact snapshot match when citation is denied, got %+v", stExactMatch)
+	}
+	assertNoDeniedLeak(t, stExactMatch.ChangedPaths, "billing/private_pricing.go")
+
+	keptExact, supExact := ApplyDecisionFeedback([]types.DiscoveryOpportunity{cand}, []types.RejectionMemoryEntry{
+		{
+			DecisionID:           recInitial.ID,
+			Outcome:              string(recInitial.Outcome),
+			SafePaths:            []string{"billing/charge.go"},
+			RejectedAlternatives: recInitial.RejectedAlternatives,
+			FreshnessVerified:    stExactMatch.FreshnessVerified,
+			Stale:                stExactMatch.Stale,
+			StaleReason:          stExactMatch.StaleReason,
+			ContractChanged:      stExactMatch.ContractChanged,
+			RequirementsChanged:  stExactMatch.RequirementsChanged,
+		},
+	}, nil)
+	if len(supExact) != 0 || len(keptExact) != 1 || !keptExact[0].ReconsiderationJustified {
+		t.Fatalf("F-002 violation: tightened policy must NOT suppress candidate, kept=%+v sup=%+v", keptExact, supExact)
+	}
+
+	// 2b. Recomputed workspace_fingerprint_v2 under tightened policy (drifted) + empty snapshot (recovery)
+	// MUST also report ContractComparison="unknown", FreshnessVerified=false, and omit denied path.
+	for _, tc := range []struct {
+		name string
+		fp   string
+	}{
+		{name: "recomputed_tight_fingerprint", fp: liveFPTight},
+		{name: "empty_snapshot_recovery_path", fp: ""},
+	} {
+		stTight := EvaluateDecisionFreshnessWithOptions(
+			sbTightPrivate,
+			recInitial,
+			[]types.DecisionRecord{recInitial},
+			tc.fp,
+			reqBaseTight,
+			true,
+			codeSHATight,
+		)
+		if stTight.ContractComparison != "unknown" || stTight.FreshnessVerified {
+			t.Fatalf("%s: expected ContractComparison=unknown & FreshnessVerified=false, got %+v", tc.name, stTight)
+		}
+		assertNoDeniedLeak(t, stTight.ChangedPaths, "billing/private_pricing.go")
+	}
+
+	// 2c. Single-citation ContractBaseline citing billing/secret_pricing.go under ["billing/secret_*"]
+	// with exact matching workspace_fingerprint_v2 MUST report unknown, FreshnessVerified=false,
+	// omit billing/secret_pricing.go from ChangedPaths, and refuse suppression.
+	sbTightSecret, err := sandbox.New(ws, nil, []string{"billing/secret_*"})
+	if err != nil {
+		t.Fatalf("sandbox.New tight secret: %v", err)
+	}
+	liveFPSecret, err := sbTightSecret.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if err != nil {
+		t.Fatalf("ComputeWorkspaceFingerprint secret: %v", err)
+	}
+	recSecret := types.DecisionRecord{
+		ID:                   "dec_policy_secret",
+		Outcome:              types.DecisionReject,
+		SnapshotSHA:          liveFPSecret,
+		SnapshotFormat:       "workspace_fingerprint_v2",
+		ContractBaseline:     []types.DecisionContractSignature{sigSecret},
+		RejectedAlternatives: []string{candKey},
+	}
+	stSecret := EvaluateDecisionFreshnessAgainstSandbox(sbTightSecret, recSecret, []types.DecisionRecord{recSecret}, liveFPSecret)
+	if stSecret.SnapshotComparison != "fresh" || stSecret.ContractComparison != "unknown" || stSecret.FreshnessVerified {
+		t.Fatalf("F-002 violation on billing/secret_pricing.go: expected fresh snapshot, ContractComparison=unknown, FreshnessVerified=false; got %+v", stSecret)
+	}
+	assertNoDeniedLeak(t, stSecret.ChangedPaths, "billing/secret_pricing.go")
+	keptSecret, supSecret := ApplyDecisionFeedback([]types.DiscoveryOpportunity{cand}, []types.RejectionMemoryEntry{
+		{
+			DecisionID:           recSecret.ID,
+			Outcome:              string(recSecret.Outcome),
+			SafePaths:            []string{"billing/charge.go"},
+			RejectedAlternatives: recSecret.RejectedAlternatives,
+			FreshnessVerified:    stSecret.FreshnessVerified,
+			Stale:                stSecret.Stale,
+			ContractChanged:      stSecret.ContractChanged,
+		},
+	}, nil)
+	if len(supSecret) != 0 || len(keptSecret) != 1 {
+		t.Fatalf("expected denied billing/secret_pricing.go citation NOT to suppress, kept=%+v sup=%+v", keptSecret, supSecret)
+	}
+
+	// 3. RequirementBaseline policy tightening (docs/adr/*) with exact snapshot match MUST mark
+	// RequirementComparison="unknown", FreshnessVerified=false, and never leak denied path.
+	sbTightADR, err := sandbox.New(ws, nil, []string{"docs/adr/*"})
+	if err != nil {
+		t.Fatalf("sandbox.New tight ADR: %v", err)
+	}
+	reqBaseADR, err := CollectRequirementBaseline(sbTightADR, 100)
+	if err != nil {
+		t.Fatalf("CollectRequirementBaseline ADR: %v", err)
+	}
+	recContractAllowedOnly := recInitial
+	recContractAllowedOnly.ContractBaseline = []types.DecisionContractSignature{sigCharge}
+	stReqTight := EvaluateDecisionFreshnessWithOptions(
+		sbTightADR,
+		recContractAllowedOnly,
+		[]types.DecisionRecord{recContractAllowedOnly},
+		liveFPInitial,
+		reqBaseADR,
+		true,
+		codeSHAInitial,
+	)
+	if stReqTight.SnapshotComparison != "fresh" || stReqTight.RequirementComparison != "unknown" || stReqTight.FreshnessVerified {
+		t.Fatalf("F-002 violation on RequirementBaseline tightening: expected fresh snapshot, RequirementComparison=unknown, FreshnessVerified=false; got %+v", stReqTight)
+	}
+	for _, p := range stReqTight.ChangedRequirementPaths {
+		if strings.Contains(p, "001-pricing.md") {
+			t.Fatalf("denied requirement path %q leaked into ChangedRequirementPaths: %v", p, stReqTight.ChangedRequirementPaths)
+		}
+	}
+
+	// 4. Real allowed contract change alongside a denied citation reports ONLY the allowed path.
+	mustWrite("billing/charge.go", "package billing\n\nfunc Charge(amount int, currency string) error { return nil }\n")
+	stMixed := EvaluateDecisionFreshnessWithOptions(
+		sbTightPrivate,
+		recInitial,
+		[]types.DecisionRecord{recInitial},
+		liveFPInitial,
+		reqBaseTight,
+		true,
+		codeSHAInitial,
+	)
+	if stMixed.ContractComparison != "changed" || !stMixed.ContractChanged || !stMixed.Stale || stMixed.FreshnessVerified {
+		t.Fatalf("expected allowed change alongside denied path to report changed & FreshnessVerified=false, got %+v", stMixed)
+	}
+	assertNoDeniedLeak(t, stMixed.ChangedPaths, "billing/private_pricing.go")
+	if len(stMixed.ChangedPaths) != 1 || stMixed.ChangedPaths[0] != "billing/charge.go" {
+		t.Fatalf("expected ChangedPaths=[billing/charge.go], got %v", stMixed.ChangedPaths)
+	}
+}

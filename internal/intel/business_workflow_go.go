@@ -441,111 +441,203 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 
 	var postStateFallibleCalls []wfCallSite
 	var walkStmts func(stmts []ast.Stmt, activeGuard string, env map[string]string, branchPath []wfBranchFrame, inDefer bool, inLoop bool, scope *goBlockScope) map[string]string
-	walkExprForCalls := func(expr ast.Expr, line int, branchPath []wfBranchFrame, inDefer bool, env map[string]string) {
+	allocConditionalPath := func(branchPath []wfBranchFrame, inLoop bool) (int, []wfBranchFrame) {
+		scGid := st.allocBranchGroupID()
+		scStart := allocOrder()
+		scPath := appendBranchFrame(branchPath, wfBranchFrame{
+			GroupID:      scGid,
+			Arm:          0,
+			InLoop:       inLoop,
+			Conditional:  true,
+			OwnerFuncKey: ff.Key,
+			StartOrder:   scStart,
+		})
+		return scGid, scPath
+	}
+
+	var recordExprCalls func(expr ast.Expr, branchPath []wfBranchFrame, inDefer bool, inLoop bool)
+	recordExprCalls = func(expr ast.Expr, branchPath []wfBranchFrame, inDefer bool, inLoop bool) {
 		if expr == nil {
 			return
 		}
-		ast.Inspect(expr, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.CallExpr:
-				full, leaf := goCallFullName(node)
-				if full == "" {
-					return true
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+
+		case *ast.BinaryExpr:
+			if e.Op == token.LAND || e.Op == token.LOR {
+				recordExprCalls(e.X, branchPath, inDefer, inLoop)
+				if goExprContainsCall(e.Y) {
+					scGid, scPath := allocConditionalPath(branchPath, inLoop)
+					recordExprCalls(e.Y, scPath, inDefer, inLoop)
+					recordBranchEnd(scGid, 0, allocOrder())
+				} else {
+					recordExprCalls(e.Y, branchPath, inDefer, inLoop)
 				}
-				cLine := fset.Position(node.Pos()).Line
-				cOrder := 0
-				if !inDefer {
-					cOrder = allocOrder()
+				return
+			}
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+			recordExprCalls(e.Y, branchPath, inDefer, inLoop)
+
+		case *ast.UnaryExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+
+		case *ast.SelectorExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+
+		case *ast.IndexExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+			recordExprCalls(e.Index, branchPath, inDefer, inLoop)
+
+		case *ast.IndexListExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+			for _, idx := range e.Indices {
+				recordExprCalls(idx, branchPath, inDefer, inLoop)
+			}
+
+		case *ast.SliceExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+			recordExprCalls(e.Low, branchPath, inDefer, inLoop)
+			recordExprCalls(e.High, branchPath, inDefer, inLoop)
+			recordExprCalls(e.Max, branchPath, inDefer, inLoop)
+
+		case *ast.TypeAssertExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+
+		case *ast.StarExpr:
+			recordExprCalls(e.X, branchPath, inDefer, inLoop)
+
+		case *ast.KeyValueExpr:
+			recordExprCalls(e.Key, branchPath, inDefer, inLoop)
+			recordExprCalls(e.Value, branchPath, inDefer, inLoop)
+
+		case *ast.CompositeLit:
+			for _, elt := range e.Elts {
+				recordExprCalls(elt, branchPath, inDefer, inLoop)
+			}
+			tName := exprTypeString(e.Type)
+			for _, elt := range e.Elts {
+				kv, okKV := elt.(*ast.KeyValueExpr)
+				if !okKV {
+					continue
 				}
-				recordRawCall(full, leaf, branchPath, cLine, cOrder, inDefer)
-				if !inDefer && isOutboundHTTPClientCall(full, leaf) {
-					site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
-					ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, site)
-					if mutatedStateBeforeCall {
-						postStateFallibleCalls = append(postStateFallibleCalls, site)
-					}
+				kIdent, okK := kv.Key.(*ast.Ident)
+				if !okK || !isStatusFieldName(kIdent.Name) {
+					continue
 				}
-				if !inDefer && isWriteSideEffectName(full, leaf) {
-					site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
-					ff.WriteCalls = append(ff.WriteCalls, site)
-					if mutatedStateBeforeCall {
-						postStateFallibleCalls = append(postStateFallibleCalls, site)
-					}
+				toVal, isDyn := goStatusValueString(kv.Value)
+				if toVal == "" && !isDyn {
+					continue
 				}
-				if !inDefer && isReadStoreCallName(full, leaf) {
-					ff.ReadCalls = append(ff.ReadCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
-					if seenReadLine == 0 {
-						seenReadLine = cLine
-					}
+				cLine := fset.Position(kv.Pos()).Line
+				ent := tName
+				if ent == "" {
+					ent = ff.Receiver
 				}
-				// Detect http.HandleFunc("/route", handler) or mux.Post("/route", handler)
-				lowLeaf := strings.ToLower(leaf)
-				if (lowLeaf == "handlefunc" || lowLeaf == "handle" || lowLeaf == "post" || lowLeaf == "put" || lowLeaf == "patch") && len(node.Args) >= 1 {
-					if bl, okB := node.Args[0].(*ast.BasicLit); okB && bl.Kind == token.STRING {
-						route := strings.Trim(bl.Value, `"'`+"`")
-						if strings.HasPrefix(route, "/") && len(node.Args) >= 2 {
-							hFull, hLeaf := "", ""
-							if id, okI := node.Args[1].(*ast.Ident); okI {
-								hFull, hLeaf = id.Name, id.Name
-							} else if sel, okS := node.Args[1].(*ast.SelectorExpr); okS {
-								hLeaf = sel.Sel.Name
-								hFull = exprTypeString(sel)
-							}
-							if hLeaf != "" {
-								ff.LocalCallees = append(ff.LocalCallees, hFull)
-								_ = hLeaf
-							}
+				mutatedStateBeforeCall = true
+				ff.StatusMutations = append(ff.StatusMutations, wfStatusMutation{
+					Entity:      ent,
+					FieldName:   kIdent.Name,
+					ToState:     toVal,
+					IsDynamicTo: isDyn,
+					Line:        cLine,
+					Guarded:     true, // literal construction initializes a new value
+				})
+				st.transitions = append(st.transitions, wfTransitionFact{
+					Entity:        ent,
+					FieldName:     kIdent.Name,
+					ToState:       toVal,
+					IsDynamicTo:   isDyn,
+					TriggerSymbol: ff.Name,
+					GuardSummary:  "struct initialization",
+					Module:        ff.Module,
+					Path:          ff.Path,
+					Line:          cLine,
+					Lang:          "go",
+					Guarded:       true,
+					FromGoAST:     true,
+				})
+			}
+
+		case *ast.FuncLit:
+			if e.Body != nil {
+				litScope := newGoBlockScope()
+				declareFuncLitScopeVars(litScope, e.Type, varTypes)
+				scGid, litPath := allocConditionalPath(branchPath, inLoop)
+				walkStmts(e.Body.List, "", map[string]string{}, litPath, inDefer, inLoop, litScope)
+				litScope.restoreTypesOnly(varTypes)
+				recordBranchEnd(scGid, 0, allocOrder())
+			}
+
+		case *ast.CallExpr:
+			// In Go, receiver/callee and arguments evaluate left-to-right BEFORE the call itself.
+			if fl, okFL := goUnwrapParens(e.Fun).(*ast.FuncLit); okFL {
+				for _, arg := range e.Args {
+					recordExprCalls(arg, branchPath, inDefer, inLoop)
+				}
+				if fl.Body != nil {
+					litScope := newGoBlockScope()
+					declareFuncLitScopeVars(litScope, fl.Type, varTypes)
+					walkStmts(fl.Body.List, "", map[string]string{}, branchPath, inDefer, inLoop, litScope)
+					litScope.restoreTypesOnly(varTypes)
+				}
+				return
+			}
+			recordExprCalls(e.Fun, branchPath, inDefer, inLoop)
+			for _, arg := range e.Args {
+				recordExprCalls(arg, branchPath, inDefer, inLoop)
+			}
+			full, leaf := goCallFullName(e)
+			if full == "" {
+				return
+			}
+			cLine := fset.Position(e.Pos()).Line
+			cOrder := 0
+			if !inDefer {
+				cOrder = allocOrder()
+			}
+			recordRawCall(full, leaf, branchPath, cLine, cOrder, inDefer)
+			if !inDefer && isOutboundHTTPClientCall(full, leaf) {
+				site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
+				ff.OutboundHTTPCalls = append(ff.OutboundHTTPCalls, site)
+				if mutatedStateBeforeCall {
+					postStateFallibleCalls = append(postStateFallibleCalls, site)
+				}
+			}
+			if !inDefer && isWriteSideEffectName(full, leaf) {
+				site := wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)}
+				ff.WriteCalls = append(ff.WriteCalls, site)
+				if mutatedStateBeforeCall {
+					postStateFallibleCalls = append(postStateFallibleCalls, site)
+				}
+			}
+			if !inDefer && isReadStoreCallName(full, leaf) {
+				ff.ReadCalls = append(ff.ReadCalls, wfCallSite{FuncKey: ff.Key, Name: full, Line: cLine, Order: cOrder, BranchPath: cloneBranchPath(branchPath)})
+				if seenReadLine == 0 {
+					seenReadLine = cLine
+				}
+			}
+			// Detect http.HandleFunc("/route", handler) or mux.Post("/route", handler)
+			lowLeaf := strings.ToLower(leaf)
+			if (lowLeaf == "handlefunc" || lowLeaf == "handle" || lowLeaf == "post" || lowLeaf == "put" || lowLeaf == "patch") && len(e.Args) >= 1 {
+				if bl, okB := e.Args[0].(*ast.BasicLit); okB && bl.Kind == token.STRING {
+					route := strings.Trim(bl.Value, `"'`+"`")
+					if strings.HasPrefix(route, "/") && len(e.Args) >= 2 {
+						hFull, hLeaf := "", ""
+						if id, okI := e.Args[1].(*ast.Ident); okI {
+							hFull, hLeaf = id.Name, id.Name
+						} else if sel, okS := e.Args[1].(*ast.SelectorExpr); okS {
+							hLeaf = sel.Sel.Name
+							hFull = exprTypeString(sel)
+						}
+						if hLeaf != "" {
+							ff.LocalCallees = append(ff.LocalCallees, hFull)
+							_ = hLeaf
 						}
 					}
 				}
-			case *ast.CompositeLit:
-				tName := exprTypeString(node.Type)
-				for _, elt := range node.Elts {
-					kv, okKV := elt.(*ast.KeyValueExpr)
-					if !okKV {
-						continue
-					}
-					kIdent, okK := kv.Key.(*ast.Ident)
-					if !okK || !isStatusFieldName(kIdent.Name) {
-						continue
-					}
-					toVal, isDyn := goStatusValueString(kv.Value)
-					if toVal == "" && !isDyn {
-						continue
-					}
-					cLine := fset.Position(kv.Pos()).Line
-					ent := tName
-					if ent == "" {
-						ent = ff.Receiver
-					}
-					mutatedStateBeforeCall = true
-					ff.StatusMutations = append(ff.StatusMutations, wfStatusMutation{
-						Entity:      ent,
-						FieldName:   kIdent.Name,
-						ToState:     toVal,
-						IsDynamicTo: isDyn,
-						Line:        cLine,
-						Guarded:     true, // literal construction initializes a new value
-					})
-					st.transitions = append(st.transitions, wfTransitionFact{
-						Entity:        ent,
-						FieldName:     kIdent.Name,
-						ToState:       toVal,
-						IsDynamicTo:   isDyn,
-						TriggerSymbol: ff.Name,
-						GuardSummary:  "struct initialization",
-						Module:        ff.Module,
-						Path:          ff.Path,
-						Line:          cLine,
-						Lang:          "go",
-						Guarded:       true,
-						FromGoAST:     true,
-					})
-				}
 			}
-			return true
-		})
-		_ = env
+		}
 	}
 
 	walkStmts = func(stmts []ast.Stmt, activeGuard string, env map[string]string, branchPath []wfBranchFrame, inDefer bool, inLoop bool, scope *goBlockScope) map[string]string {
@@ -562,7 +654,7 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					if isLockOrCASKeywordText(full) {
 						ff.HasLockOrCAS = true
 					}
-					walkExprForCalls(s.Call, fset.Position(s.Pos()).Line, branchPath, true, curEnv)
+					recordExprCalls(s.Call, branchPath, true, inLoop)
 				}
 
 			case *ast.DeclStmt:
@@ -572,9 +664,8 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 						if !okVS {
 							continue
 						}
-						vLine := fset.Position(vs.Pos()).Line
 						for _, val := range vs.Values {
-							walkExprForCalls(val, vLine, branchPath, inDefer, curEnv)
+							recordExprCalls(val, branchPath, inDefer, inLoop)
 						}
 						specType := ""
 						if vs.Type != nil {
@@ -620,9 +711,12 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 						}
 					}
 				}
-				// Evaluate RHS calls before shadowing/resetting/updating LHS object state.
+				// Evaluate LHS sub-expressions and RHS calls before shadowing/resetting/updating LHS object state.
+				for _, lhs := range s.Lhs {
+					recordExprCalls(lhs, branchPath, inDefer, inLoop)
+				}
 				for _, rhs := range s.Rhs {
-					walkExprForCalls(rhs, sLine, branchPath, inDefer, curEnv)
+					recordExprCalls(rhs, branchPath, inDefer, inLoop)
 				}
 				// Track newly declared/shadowed bindings in the current lexical block.
 				if s.Tok == token.DEFINE {
@@ -713,6 +807,7 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				}
 
 			case *ast.IncDecStmt:
+				recordExprCalls(s.X, branchPath, inDefer, inLoop)
 				if sel, okS := s.X.(*ast.SelectorExpr); okS && seenReadLine > 0 {
 					lowField := strings.ToLower(sel.Sel.Name)
 					if wfRMWFieldTokens[lowField] {
@@ -721,16 +816,32 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				}
 
 			case *ast.ExprStmt:
-				walkExprForCalls(s.X, fset.Position(s.Pos()).Line, branchPath, inDefer, curEnv)
+				recordExprCalls(s.X, branchPath, inDefer, inLoop)
 
 			case *ast.ReturnStmt:
 				for _, r := range s.Results {
-					walkExprForCalls(r, fset.Position(s.Pos()).Line, branchPath, inDefer, curEnv)
+					recordExprCalls(r, branchPath, inDefer, inLoop)
 					if id, okI := r.(*ast.Ident); okI && id.Name == "err" {
 						ff.HasErrorProp = true
 					} else if _, okC := r.(*ast.CallExpr); okC && ff.ReturnsError {
 						ff.HasErrorProp = true
 					}
+				}
+
+			case *ast.SendStmt:
+				recordExprCalls(s.Chan, branchPath, inDefer, inLoop)
+				recordExprCalls(s.Value, branchPath, inDefer, inLoop)
+
+			case *ast.GoStmt:
+				if s.Call != nil {
+					scGid, scPath := allocConditionalPath(branchPath, inLoop)
+					recordExprCalls(s.Call, scPath, inDefer, inLoop)
+					recordBranchEnd(scGid, 0, allocOrder())
+				}
+
+			case *ast.LabeledStmt:
+				if s.Stmt != nil {
+					curEnv = walkStmts([]ast.Stmt{s.Stmt}, localGuard, curEnv, branchPath, inDefer, inLoop, scope)
 				}
 
 			case *ast.BranchStmt:
@@ -743,9 +854,10 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				if s.Init != nil {
 					curEnv = walkStmts([]ast.Stmt{s.Init}, localGuard, curEnv, branchPath, inDefer, inLoop, ifScope)
 				}
-				// Check `if err != nil { ... }`
+				recordExprCalls(s.Cond, branchPath, inDefer, inLoop)
+				// Check `if err != nil { ... }` or `if fallibleCall(...) != nil`
 				condText := goNodeText(fset, src, s.Cond)
-				if strings.Contains(condText, "err != nil") || strings.Contains(condText, "err == nil") {
+				if strings.Contains(condText, "err != nil") || strings.Contains(condText, "err == nil") || goExprChecksFallibleNil(s.Cond) {
 					hasAnyErrorCheck = true
 				}
 				// Check status guard condition.
@@ -827,11 +939,37 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 				if s.Init != nil {
 					curEnv = walkStmts([]ast.Stmt{s.Init}, localGuard, curEnv, branchPath, inDefer, inLoop, swScope)
 				}
+				recordExprCalls(s.Tag, branchPath, inDefer, inLoop)
+				tagHasFallibleCall := goExprContainsFallibleCall(s.Tag)
 				tagKey, _, tagSummary, hasStatusTag := exprMentionsStatus(s.Tag)
 				if hasStatusTag && ff.StatusGuardExpr == "" {
 					ff.StatusGuardExpr = tagSummary
 				}
 				if s.Body != nil {
+					// Evaluate switch case expressions in Go's top-to-bottom, left-to-right order
+					// BEFORE any case body executes (including a syntactically earlier `default:` clause).
+					nonDefaultCaseIdx := 0
+					for _, item := range s.Body.List {
+						cc, okCC := item.(*ast.CaseClause)
+						if !okCC || len(cc.List) == 0 {
+							continue
+						}
+						for exprIdx, expr := range cc.List {
+							if tagHasFallibleCall && isGoNilIdent(expr) {
+								hasAnyErrorCheck = true
+							}
+							if nonDefaultCaseIdx == 0 && exprIdx == 0 {
+								recordExprCalls(expr, branchPath, inDefer, inLoop)
+							} else if goExprContainsCall(expr) {
+								scGid, scPath := allocConditionalPath(branchPath, inLoop)
+								recordExprCalls(expr, scPath, inDefer, inLoop)
+								recordBranchEnd(scGid, 0, allocOrder())
+							} else {
+								recordExprCalls(expr, branchPath, inDefer, inLoop)
+							}
+						}
+						nonDefaultCaseIdx++
+					}
 					gid := st.allocBranchGroupID()
 					hasDefault := false
 					hasFallthroughIn := false
@@ -1019,18 +1157,39 @@ func (st *wfWorkspaceState) inspectGoFuncBody(
 					clearObjectStateEnv(loopEnv, pref)
 				}
 				if s.Post != nil {
-					loopEnv = walkStmts([]ast.Stmt{s.Post}, localGuard, loopEnv, branchPath, inDefer, true, forScope)
+					for _, pref := range goFindMutatedObjectPrefixes(fset, src, &ast.BlockStmt{List: []ast.Stmt{s.Post}}) {
+						clearObjectStateEnv(loopEnv, pref)
+					}
+				}
+				if s.Cond != nil {
+					recordExprCalls(s.Cond, branchPath, inDefer, true)
 				}
 				if s.Body != nil {
 					bodyScope := newGoBlockScope()
 					loopEnv = walkStmts(s.Body.List, localGuard, loopEnv, branchPath, inDefer, true, bodyScope)
 					bodyScope.restoreTo(loopEnv, varTypes)
 				}
+				if s.Post != nil {
+					switch goLoopBodyReachesPost(s.Body) {
+					case goLoopPostReachable:
+						loopEnv = walkStmts([]ast.Stmt{s.Post}, localGuard, loopEnv, branchPath, inDefer, true, forScope)
+					case goLoopPostConditional:
+						postGID, postPath := allocConditionalPath(branchPath, true)
+						loopEnv = walkStmts([]ast.Stmt{s.Post}, localGuard, loopEnv, postPath, inDefer, true, forScope)
+						recordBranchEnd(postGID, 0, allocOrder())
+					case goLoopPostUnreachable:
+						// Body unconditionally exits via return/break before reaching post; skip s.Post effects.
+					}
+				}
 				curEnv = intersectStringMaps(curEnv, loopEnv)
 				forScope.restoreTo(curEnv, varTypes)
 
 			case *ast.RangeStmt:
-				walkExprForCalls(s.X, fset.Position(s.Pos()).Line, branchPath, inDefer, curEnv)
+				recordExprCalls(s.X, branchPath, inDefer, inLoop)
+				if s.Tok != token.DEFINE {
+					recordExprCalls(s.Key, branchPath, inDefer, inLoop)
+					recordExprCalls(s.Value, branchPath, inDefer, inLoop)
+				}
 				rangeScope := newGoBlockScope()
 				loopEnv := cloneStringMap(curEnv)
 				if s.Tok == token.DEFINE {
@@ -1636,6 +1795,216 @@ func goStatusValueString(expr ast.Expr) (val string, isDynamic bool) {
 		return "", true
 	default:
 		return "", true
+	}
+}
+
+func declareFuncLitScopeVars(litScope *goBlockScope, ft *ast.FuncType, varTypes map[string]string) {
+	if litScope == nil || ft == nil {
+		return
+	}
+	dummyEnv := map[string]string{}
+	for _, fieldList := range []*ast.FieldList{ft.Params, ft.Results} {
+		if fieldList == nil {
+			continue
+		}
+		for _, f := range fieldList.List {
+			for _, id := range f.Names {
+				if id != nil && id.Name != "" && id.Name != "_" {
+					litScope.declareVar(id.Name, dummyEnv, varTypes)
+				}
+			}
+		}
+	}
+}
+
+func goExprHasCallMatching(expr ast.Expr, pred func(*ast.CallExpr) bool) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if c, ok := n.(*ast.CallExpr); ok && (pred == nil || pred(c)) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func goExprContainsCall(expr ast.Expr) bool {
+	return goExprHasCallMatching(expr, nil)
+}
+
+func goExprContainsFallibleCall(expr ast.Expr) bool {
+	return goExprHasCallMatching(expr, func(c *ast.CallExpr) bool {
+		full, leaf := goCallFullName(c)
+		return isWriteSideEffectName(full, leaf) || isOutboundHTTPClientCall(full, leaf)
+	})
+}
+
+func isGoNilIdent(expr ast.Expr) bool {
+	id, ok := goUnwrapParens(expr).(*ast.Ident)
+	return ok && id.Name == "nil"
+}
+
+func goExprChecksFallibleNil(expr ast.Expr) bool {
+	expr = goUnwrapParens(expr)
+	if expr == nil {
+		return false
+	}
+	be, ok := expr.(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+	switch be.Op {
+	case token.LAND, token.LOR:
+		return goExprChecksFallibleNil(be.X) || goExprChecksFallibleNil(be.Y)
+	case token.EQL, token.NEQ:
+		if isGoNilIdent(be.X) && goExprContainsFallibleCall(be.Y) {
+			return true
+		}
+		if isGoNilIdent(be.Y) && goExprContainsFallibleCall(be.X) {
+			return true
+		}
+	}
+	return false
+}
+
+type goLoopPostReachability int
+
+const (
+	goLoopPostUnreachable goLoopPostReachability = iota
+	goLoopPostReachable
+	goLoopPostConditional
+)
+
+type goLoopStmtFlow struct {
+	fallsThrough bool
+	jumpsToPost  bool
+	exitsLoop    bool
+	unresolved   bool
+}
+
+// goLoopBodyReachesPost classifies whether a Go for-loop body reaches its Post statement
+// (unconditionally, conditionally/unresolved, or never due to guaranteed return/break).
+func goLoopBodyReachesPost(body *ast.BlockStmt) goLoopPostReachability {
+	if body == nil || len(body.List) == 0 {
+		return goLoopPostReachable
+	}
+	flow := goAnalyzeLoopStmts(body.List)
+	canReachPost := flow.fallsThrough || flow.jumpsToPost
+	if flow.unresolved {
+		return goLoopPostConditional
+	}
+	if !canReachPost {
+		return goLoopPostUnreachable
+	}
+	if flow.exitsLoop {
+		return goLoopPostConditional
+	}
+	return goLoopPostReachable
+}
+
+func goAnalyzeLoopStmts(stmts []ast.Stmt) goLoopStmtFlow {
+	stillRunning := true
+	anyJumpsToPost := false
+	anyExitsLoop := false
+	anyUnresolved := false
+	for _, st := range stmts {
+		if !stillRunning {
+			break
+		}
+		f := goAnalyzeLoopStmt(st)
+		anyJumpsToPost = anyJumpsToPost || f.jumpsToPost
+		anyExitsLoop = anyExitsLoop || f.exitsLoop
+		anyUnresolved = anyUnresolved || f.unresolved
+		stillRunning = f.fallsThrough
+	}
+	return goLoopStmtFlow{
+		fallsThrough: stillRunning,
+		jumpsToPost:  anyJumpsToPost,
+		exitsLoop:    anyExitsLoop,
+		unresolved:   anyUnresolved,
+	}
+}
+
+func goAnalyzeLoopStmt(st ast.Stmt) goLoopStmtFlow {
+	switch s := st.(type) {
+	case nil:
+		return goLoopStmtFlow{fallsThrough: true}
+	case *ast.ReturnStmt:
+		return goLoopStmtFlow{exitsLoop: true}
+	case *ast.ExprStmt:
+		if call, ok := goUnwrapParens(s.X).(*ast.CallExpr); ok {
+			if id, okID := goUnwrapParens(call.Fun).(*ast.Ident); okID && id.Name == "panic" {
+				return goLoopStmtFlow{exitsLoop: true}
+			}
+		}
+		return goLoopStmtFlow{fallsThrough: true}
+	case *ast.BranchStmt:
+		switch s.Tok {
+		case token.BREAK:
+			if s.Label == nil {
+				return goLoopStmtFlow{exitsLoop: true}
+			}
+			return goLoopStmtFlow{exitsLoop: true, unresolved: true}
+		case token.CONTINUE:
+			if s.Label == nil {
+				return goLoopStmtFlow{jumpsToPost: true}
+			}
+			return goLoopStmtFlow{unresolved: true}
+		case token.GOTO:
+			return goLoopStmtFlow{unresolved: true}
+		}
+		return goLoopStmtFlow{fallsThrough: true}
+	case *ast.BlockStmt:
+		return goAnalyzeLoopStmts(s.List)
+	case *ast.LabeledStmt:
+		// A label inside the loop may be targeted by a goto; preserve conservative reachability.
+		f := goAnalyzeLoopStmt(s.Stmt)
+		f.unresolved = true
+		return f
+	case *ast.IfStmt:
+		thenFlow := goAnalyzeLoopStmt(s.Body)
+		elseFlow := goLoopStmtFlow{fallsThrough: true}
+		if s.Else != nil {
+			elseFlow = goAnalyzeLoopStmt(s.Else)
+		}
+		return goLoopStmtFlow{
+			fallsThrough: thenFlow.fallsThrough || elseFlow.fallsThrough,
+			jumpsToPost:  thenFlow.jumpsToPost || elseFlow.jumpsToPost,
+			exitsLoop:    thenFlow.exitsLoop || elseFlow.exitsLoop,
+			unresolved:   thenFlow.unresolved || elseFlow.unresolved,
+		}
+	case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.ForStmt, *ast.RangeStmt:
+		// Inside nested switches/selects/loops, unlabeled break/continue target the inner construct;
+		// inspect conservatively for outer-affecting return/goto/labeled-branch/continue.
+		unresolved := false
+		ast.Inspect(s, func(n ast.Node) bool {
+			if n == nil || unresolved {
+				return false
+			}
+			switch inner := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.ReturnStmt:
+				unresolved = true
+				return false
+			case *ast.BranchStmt:
+				if inner.Tok == token.GOTO || inner.Label != nil || inner.Tok == token.CONTINUE {
+					unresolved = true
+					return false
+				}
+			}
+			return true
+		})
+		return goLoopStmtFlow{fallsThrough: true, unresolved: unresolved}
+	default:
+		return goLoopStmtFlow{fallsThrough: true}
 	}
 }
 

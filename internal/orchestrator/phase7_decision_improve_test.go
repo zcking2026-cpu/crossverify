@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -3481,4 +3482,518 @@ func TestPhase7RecoveryProofDocDriftCitedVsUncitedAndSpecReopenF006(t *testing.T
 		}
 	}
 	assertSuppressed("mode-only executable-bit change on scripts/deploy.sh", false)
+}
+
+func TestPhase7WorkspaceWideTaskReadPreservesDocTolerantRecoveryF003(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	const origSpec = "# Orders Spec\nCreateOrder must return an error on empty ID.\n"
+	const origGuide = "# Orders Guide\nCreateOrder validates IDs before persisting.\n"
+	mustWrite("go.mod", "module example.com/f003wwdocdrift\n\ngo 1.24\n")
+	mustWrite("SPEC.md", origSpec)
+	mustWrite("docs/guide.md", origGuide)
+	mustWrite("orders/handler.go", "package orders\n\nfunc CreateOrder(id string) error {\n\treturn nil\n}\n")
+	mustWrite("scripts/deploy.sh", "#!/bin/sh\necho deploy\n")
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		out, gerr := cmd.CombinedOutput()
+		if gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("add", "-A")
+	runGit("commit", "-m", "initial")
+
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := testConfig()
+	var verifyTaskID string
+	var verifyTaskTitle string
+	reg := engine.NewRegistry()
+	reg.Register(&fakeEngine{
+		handler: func(ctx context.Context, req engine.RoundRequest, onProgress engine.ProgressCallback) (engine.RoundOutcome, error) {
+			ev := []types.FileEvidence{
+				testFileEvidence(t, ws, "orders/handler.go", 1, 5),
+				testFileEvidence(t, ws, "docs/guide.md", 1, 2),
+			}
+			raw, _ := os.ReadFile(filepath.Join(ws, filepath.FromSlash("orders/handler.go")))
+			if strings.Contains(string(raw), "recovered_impl") {
+				reqText := "F-001: Workspace-wide recovery task error validation and CreateOrder coverage"
+				if verifyTaskID != "" {
+					reqText = fmt.Sprintf("%s (F-001): %s error validation and CreateOrder coverage", verifyTaskID, verifyTaskTitle)
+				} else if tid := extractTestPromptTaskID(req.UserPrompt); tid != "" {
+					reqText = fmt.Sprintf("%s (F-001): Workspace-wide recovery task error validation and CreateOrder coverage", tid)
+				}
+				res := &types.RoundResult{
+					Verdict:            types.VerdictPass,
+					Summary:            "Independent re-review verified workspace-wide recovery edit",
+					DerivedInvariants:  testPassInvariants(),
+					Stage1PlanChecks:   []types.Stage1Check{{Requirement: reqText, Status: "IMPLEMENTED", Evidence: "orders/handler.go:1-10"}},
+					Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				}
+				return fakeValidatedOutcome(req, res, ev, testPassCmds(), nil, nil)
+			}
+			res := &types.RoundResult{
+				Verdict:            types.VerdictFail,
+				Summary:            "Order handler and cited guide need alignment",
+				DerivedInvariants:  testPassInvariants(),
+				Stage1PlanChecks:   []types.Stage1Check{{Requirement: "validate order id", Status: "MISSING", Evidence: "orders/handler.go:3"}},
+				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
+				Findings: []types.Finding{
+					{
+						ID:       "F-001",
+						Stage:    2,
+						Severity: types.SeverityHigh,
+						Location: "orders/handler.go:3",
+						Summary:  "Missing error validation and test coverage in CreateOrder",
+						Status:   types.StatusOpen,
+					},
+					{
+						ID:       "F-002",
+						Stage:    2,
+						Severity: types.SeverityMedium,
+						Location: "docs/guide.md:1",
+						Summary:  "Cited operational guide documents CreateOrder contract",
+						Status:   types.StatusOpen,
+					},
+				},
+			}
+			return fakeValidatedOutcome(req, res, ev, nil, nil, nil)
+		},
+	})
+	svc := New(cfg, store, reg, prompts.NewBuilder(""))
+
+	discInit, err := svc.Project(ctx, transport.ProjectRequest{
+		Action:        transport.ProjectActionDiscover,
+		WorkspacePath: ws,
+	}, nil)
+	if err != nil {
+		t.Fatalf("initial discover: %v", err)
+	}
+	var targetOpp types.DiscoveryOpportunity
+	for _, o := range discInit.Opportunities {
+		for _, r := range o.EvidenceRefs {
+			if strings.HasPrefix(intel.ParseCitationPath(r), "orders/") {
+				targetOpp = o
+				break
+			}
+		}
+		if targetOpp.ID != "" {
+			break
+		}
+	}
+	if targetOpp.ID == "" {
+		t.Fatalf("expected discovery opportunity referencing orders/, got %+v", discInit.Opportunities)
+	}
+	solKey := intel.RecommendationRejectionKey(targetOpp)
+
+	origAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Audit orders handler and cited guide",
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || origAudit.Verdict != types.VerdictFail {
+		t.Fatalf("StartAudit(orig): resp=%+v err=%v", origAudit, err)
+	}
+	decResp, err := svc.Decide(ctx, transport.DecideRequest{
+		Action:                  "record",
+		AuditID:                 origAudit.AuditID,
+		FindingIDs:              []string{"F-001", "F-002"},
+		Outcome:                 types.DecisionAccept,
+		Rationale:               "Accept remediation referencing orders/handler.go and docs/guide.md.",
+		AcceptedRecommendations: []string{solKey},
+	})
+	if err != nil {
+		t.Fatalf("Decide accept: %v", err)
+	}
+	hasGuideBaseline := false
+	for _, cb := range decResp.Decision.ContractBaseline {
+		if cb.Path == "docs/guide.md" {
+			hasGuideBaseline = true
+			break
+		}
+	}
+	if !hasGuideBaseline {
+		t.Fatalf("expected docs/guide.md in ContractBaseline, got %+v", decResp.Decision.ContractBaseline)
+	}
+
+	// Simulate prior task rollback.
+	tsk1, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              origAudit.AuditID,
+		DecisionID:           decResp.Decision.ID,
+		FindingIDs:           []string{"F-001"},
+		Title:                "Initial attempt",
+		AffectedFiles:        []string{"orders/handler.go"},
+		AcceptedSolutionKeys: []string{solKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create tsk1: %v", err)
+	}
+	tRB := time.Now().UTC().Add(-time.Minute)
+	if _, err := svc.decide.collab.UpdateTx(origAudit.AuditID, func(st *persistence.CollabState) error {
+		idx := findTaskIdxByID(st.Tasks, tsk1.Task.ID)
+		st.Tasks[idx].Status = types.TaskInProgress
+		st.Tasks[idx].UpdatedAt = tRB
+		st.Tasks[idx].ExecutionHistory = append(st.Tasks[idx].ExecutionHistory, types.TaskExecutionAttempt{
+			AttemptID:    "exec_rb_f003_ww_1",
+			TaskID:       tsk1.Task.ID,
+			TaskRevision: int(st.Tasks[idx].Revision),
+			AutonomyMode: "collaborative",
+			Status:       types.TaskExecRolledBack,
+			StartedAt:    tRB.Add(-30 * time.Second),
+			UpdatedAt:    tRB,
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed rollback: %v", err)
+	}
+
+	// Create a WORKSPACE-WIDE recovery task (AffectedFiles: nil!).
+	tsk2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:               "create",
+		AuditID:              origAudit.AuditID,
+		DecisionID:           decResp.Decision.ID,
+		FindingIDs:           []string{"F-001"},
+		Title:                "Workspace-wide recovery task",
+		AffectedFiles:        nil,
+		AcceptedSolutionKeys: []string{solKey},
+		VerificationMode:     types.TaskVerifyIndependentReviewOnly,
+	})
+	if err != nil {
+		t.Fatalf("Tasks create tsk2: %v", err)
+	}
+	verifyTaskID = tsk2.Task.ID
+	verifyTaskTitle = tsk2.Task.Title
+	if len(tsk2.Task.AffectedFiles) != 0 {
+		t.Fatalf("expected workspace-wide task with empty AffectedFiles, got %v", tsk2.Task.AffectedFiles)
+	}
+	mustWrite("orders/handler.go", "package orders\n\nimport \"errors\"\n\nfunc CreateOrder(id string, amountCents int) error {\n\tif id == \"\" {\n\t\treturn errors.New(\"recovered_impl: empty id\")\n\t}\n\treturn nil\n}\n")
+	impl2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "update",
+		AuditID:          origAudit.AuditID,
+		TaskID:           tsk2.Task.ID,
+		ExpectedRevision: tsk2.Task.Revision,
+		Status:           types.TaskImplemented,
+	})
+	if err != nil {
+		t.Fatalf("Tasks update IMPLEMENTED tsk2: %v", err)
+	}
+	rrAudit, err := svc.StartAudit(ctx, transport.StartAuditRequest{
+		WorkspacePath: ws,
+		Objective:     "Independent cross-family re-review for " + tsk2.Task.ID,
+		PlanText:      fmt.Sprintf("%s (F-001): %s", tsk2.Task.ID, tsk2.Task.Title),
+		AuditType:     types.AuditCodeDelivery,
+		DeliveryMode:  types.DeliveryPreCommit,
+		CallerFamily:  "anthropic",
+		Models:        []string{"codex-gpt"},
+		HostCommandOutputs: []types.HostCommandOutput{
+			{Command: "go test ./...", ExitCode: 0},
+		},
+		WaitSeconds: intPtr(10),
+	}, "", nil)
+	if err != nil || rrAudit.Verdict != types.VerdictPass {
+		t.Fatalf("StartAudit(rrAudit): resp=%+v err=%v", rrAudit, err)
+	}
+	ver2, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "verify",
+		AuditID:          origAudit.AuditID,
+		TaskID:           tsk2.Task.ID,
+		ExpectedRevision: impl2.Task.Revision,
+		ReReviewAuditID:  rrAudit.AuditID,
+	})
+	if err != nil || ver2.Task == nil || ver2.Task.Status != types.TaskVerified {
+		t.Fatalf("Tasks verify tsk2: resp=%+v err=%v", ver2, err)
+	}
+	verifiedRev := ver2.Task.Revision
+
+	// Edit uncited docs/tutorial.md, then read via BOTH Tasks(list) AND Tasks(get)!
+	mustWrite("docs/tutorial.md", "# Tutorial\nUncited non-code onboarding tutorial.\n")
+	listAfterDoc, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:  "list",
+		AuditID: origAudit.AuditID,
+	})
+	if err != nil {
+		t.Fatalf("Tasks list after tutorial edit: %v", err)
+	}
+	var listedTsk2 *types.ImprovementTask
+	for i := range listAfterDoc.Tasks {
+		if listAfterDoc.Tasks[i].ID == tsk2.Task.ID {
+			listedTsk2 = &listAfterDoc.Tasks[i]
+			break
+		}
+	}
+	if listedTsk2 == nil || listedTsk2.Status != types.TaskReReviewPending || !listedTsk2.DriftDetected {
+		t.Fatalf("expected verify_tasks(list) to keep strict full-snapshot verification scope and move workspace-wide task to RE_REVIEW_PENDING with DriftDetected=true, got %+v", listedTsk2)
+	}
+	getAfterDoc, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:  "get",
+		AuditID: origAudit.AuditID,
+		TaskID:  tsk2.Task.ID,
+	})
+	if err != nil || getAfterDoc.Task == nil || getAfterDoc.Task.Status != types.TaskReReviewPending || !getAfterDoc.Task.DriftDetected {
+		t.Fatalf("expected verify_tasks(get) to return RE_REVIEW_PENDING with DriftDetected=true, got resp=%+v err=%v", getAfterDoc, err)
+	}
+	if getAfterDoc.Task.Revision != verifiedRev+1 {
+		t.Fatalf("expected single drift transition revision %d, got %d", verifiedRev+1, getAfterDoc.Task.Revision)
+	}
+
+	assertSuppressed := func(step string, want bool) (*transport.ProjectResponse, *transport.ProjectResponse) {
+		t.Helper()
+		dResp, derr := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionDiscover,
+			WorkspacePath: ws,
+		}, nil)
+		if derr != nil {
+			t.Fatalf("%s discover: %v", step, derr)
+		}
+		iResp, ierr := svc.Project(ctx, transport.ProjectRequest{
+			Action:        transport.ProjectActionImprove,
+			WorkspacePath: ws,
+		}, nil)
+		if ierr != nil {
+			t.Fatalf("%s improve: %v", step, ierr)
+		}
+		hasDisc := len(dResp.SuppressedRecommendations) > 0 && dResp.SuppressedRecommendations[0].OpportunityID == targetOpp.ID
+		hasImp := len(iResp.SuppressedRecommendations) > 0 && iResp.SuppressedRecommendations[0].OpportunityID == targetOpp.ID
+		if want && (!hasDisc || !hasImp) {
+			t.Fatalf("%s expected suppression kept in discover and improve, disc=%+v imp=%+v", step, dResp.SuppressedRecommendations, iResp.SuppressedRecommendations)
+		}
+		if !want && (len(dResp.SuppressedRecommendations) != 0 || len(iResp.SuppressedRecommendations) != 0) {
+			t.Fatalf("%s expected recommendation reopened in discover and improve, disc=%+v imp=%+v", step, dResp.SuppressedRecommendations, iResp.SuppressedRecommendations)
+		}
+		return dResp, iResp
+	}
+
+	// Suppression MUST remain intact in both discover and improve after Tasks(list) & Tasks(get)!
+	assertSuppressed("after uncited docs/tutorial.md edit and Tasks(list)+Tasks(get)", true)
+	mustWrite("docs/tutorial.md", "# Tutorial\nSecond uncited tutorial update.\n")
+	assertSuppressed("after second uncited docs/tutorial.md update while RE_REVIEW_PENDING", true)
+
+	// Reopen Trigger 1: Mode-only executable bit change on scripts/deploy.sh -> REOPENS; restore -> keeps suppression.
+	runGit("update-index", "--chmod=+x", "scripts/deploy.sh")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(ws, "scripts", "deploy.sh"), 0o755); err != nil {
+			t.Fatalf("chmod +x scripts/deploy.sh: %v", err)
+		}
+	}
+	assertSuppressed("mode-only chmod +x scripts/deploy.sh", false)
+	runGit("update-index", "--chmod=-x", "scripts/deploy.sh")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(ws, "scripts", "deploy.sh"), 0o644); err != nil {
+			t.Fatalf("chmod -x scripts/deploy.sh: %v", err)
+		}
+	}
+	assertSuppressed("restored scripts/deploy.sh mode", true)
+
+	// Reopen Trigger 2: Real code edit (orders/helper.go) -> REOPENS; remove -> keeps suppression.
+	mustWrite("orders/helper.go", "package orders\n\nfunc Helper() string {\n\treturn \"added\"\n}\n")
+	assertSuppressed("real code edit orders/helper.go", false)
+	if err := os.Remove(filepath.Join(ws, "orders", "helper.go")); err != nil {
+		t.Fatalf("remove orders/helper.go: %v", err)
+	}
+	assertSuppressed("removed orders/helper.go", true)
+
+	// Reopen Trigger 3: Cited doc edit (docs/guide.md) -> REOPENS; restore -> keeps suppression.
+	mustWrite("docs/guide.md", "# Orders Guide\nModified cited contract guide.\n")
+	assertSuppressed("cited docs/guide.md edit", false)
+	mustWrite("docs/guide.md", origGuide)
+	assertSuppressed("restored cited docs/guide.md", true)
+
+	// Reopen Trigger 4: Requirement edit (SPEC.md) -> REOPENS (with requirements reason); restore -> keeps suppression.
+	mustWrite("SPEC.md", origSpec+"CreateOrder must reject zero amountCents.\n")
+	dSpec, _ := assertSuppressed("requirement SPEC.md edit", false)
+	reopenedSpec := false
+	for _, o := range dSpec.Opportunities {
+		if o.ID == targetOpp.ID && o.ReconsiderationJustified && strings.Contains(o.ReconsiderationReason, "requirements") {
+			reopenedSpec = true
+			break
+		}
+	}
+	if !reopenedSpec {
+		t.Fatalf("expected SPEC.md edit to reopen targetOpp with requirements reason, opps=%+v", dSpec.Opportunities)
+	}
+	mustWrite("SPEC.md", origSpec)
+	assertSuppressed("restored SPEC.md", true)
+
+	// Policy tightening (F-002): adding deny_globs covering docs/guide.md MUST reopen and leak ZERO denied paths!
+	if cfg.Projects == nil {
+		cfg.Projects = map[string]config.ProjectConfig{}
+	}
+	cfg.Projects[ws] = config.ProjectConfig{DenyGlobs: []string{"docs/guide.md"}}
+	dTight, iTight := assertSuppressed("policy-tightened deny_globs covering docs/guide.md", false)
+	for label, payload := range map[string]any{"discover": dTight, "improve": iTight} {
+		rawJSON, jerr := json.Marshal(payload)
+		if jerr != nil {
+			t.Fatalf("marshal %s response: %v", label, jerr)
+		}
+		if strings.Contains(string(rawJSON), "docs/guide.md") || strings.Contains(string(rawJSON), "guide.md") {
+			t.Fatalf("F-002 violation: denied path leaked in %s response: %s", label, string(rawJSON))
+		}
+	}
+
+	// Direct F-002 fast-path check: even if commit_live_recheck matches liveFPv2 verbatim on a non-drifted TaskVerified task,
+	// if ANY path in dec.ContractBaseline is now denied by sb.IsSensitivePath, recovery proof MUST return false and never verify freshness!
+	sbTight, _, _, sbErr := buildWorkspaceSandbox(ws, "", cfg)
+	if sbErr != nil {
+		t.Fatalf("buildWorkspaceSandbox(sbTight): %v", sbErr)
+	}
+	liveFPv2Tight, fpErr := sbTight.ComputeWorkspaceFingerprint(sandbox.WorkspaceFingerprintOptions{ExcludeSensitive: true})
+	if fpErr != nil {
+		t.Fatalf("ComputeWorkspaceFingerprint(sbTight): %v", fpErr)
+	}
+	liveCodeInvTight, completeTight, ciErr := intel.ComputeCodeInventorySHA256(sbTight, transport.DefaultProjectMaxFiles)
+	if ciErr != nil || !completeTight {
+		t.Fatalf("ComputeCodeInventorySHA256(sbTight): complete=%v err=%v", completeTight, ciErr)
+	}
+	fastVerifiedTask := types.ImprovementTask{
+		ID:                        "tsk_f002_fastpath",
+		AuditID:                   origAudit.AuditID,
+		Revision:                  3,
+		DecisionID:                decResp.Decision.ID,
+		AcceptedSolutionKeys:      []string{solKey},
+		ImplementedSnapshotFormat: taskSnapshotFormatV2Native,
+		ImplementedSnapshotSHA:    liveFPv2Tight,
+		Status:                    types.TaskVerified,
+		VerificationProofs: []types.TaskVerificationProof{
+			{
+				Kind:           "commit_live_recheck",
+				SnapshotSHA:    liveFPv2Tight,
+				TaskRevision:   3,
+				ServerObserved: true,
+			},
+			{
+				Kind:           "code_inventory_recheck",
+				SnapshotSHA:    liveCodeInvTight,
+				TaskRevision:   3,
+				ServerObserved: true,
+			},
+		},
+		History: []types.TaskTransition{
+			{
+				FromStatus:   types.TaskImplemented,
+				ToStatus:     types.TaskVerified,
+				TaskRevision: 3,
+				Actor:        "server",
+				RecordedAt:   time.Now().UTC(),
+			},
+		},
+	}
+	if hasMatchingVerifiedWorkspaceProof(sbTight, fastVerifiedTask, *decResp.Decision, liveFPv2Tight, liveCodeInvTight) {
+		t.Fatalf("F-002 violation: fast-path proof MUST fail closed when dec.ContractBaseline path is denied by sb.IsSensitivePath")
+	}
+	memTight := buildAcceptedMemoryEntryForSolution(
+		sbTight,
+		types.CrossSessionRef{SourceAuditID: origAudit.AuditID, CanonicalID: decResp.Decision.ID, SafePaths: []string{"orders/handler.go"}},
+		*decResp.Decision,
+		types.DecisionFreshnessStatus{
+			DecisionID:            decResp.Decision.ID,
+			FreshnessVerified:     true,
+			RequirementComparison: "unchanged",
+		},
+		solKey,
+		1,
+		[]taskWithAudit{{auditID: origAudit.AuditID, task: fastVerifiedTask}},
+		nil,
+		liveFPv2Tight,
+		liveCodeInvTight,
+	)
+	if memTight.FreshnessVerified || !memTight.Stale {
+		t.Fatalf("F-002 violation: expected FreshnessVerified=false and Stale=true on policy-tightened citation, got %+v", memTight)
+	}
+
+	// Restore policy and verify negative guard: once a subsequent attempt (e.g. planTask) touches tsk2 after RE_REVIEW_PENDING,
+	// isWorkspaceWideDocDriftOnlyAfterVerified MUST return false and suppression MUST reopen!
+	delete(cfg.Projects, ws)
+	assertSuppressed("restored policy before subsequent plan attempt guard", true)
+	if _, perr := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "plan",
+		AuditID:          origAudit.AuditID,
+		TaskID:           tsk2.Task.ID,
+		ExpectedRevision: getAfterDoc.Task.Revision,
+		Edits: []types.FileEditOp{{
+			Action:  "modify",
+			Path:    "orders/handler.go",
+			Content: "package orders\n\nfunc CreateOrder(id string) error {\n\treturn nil\n}\n",
+		}},
+		Reason: "Subsequent execution plan invalidating prior verified doc-drift recovery",
+	}); perr != nil {
+		t.Fatalf("Tasks plan after RE_REVIEW_PENDING: %v", perr)
+	}
+	assertSuppressed("after subsequent plan attempt on RE_REVIEW_PENDING task", false)
+
+	// Unit edge-case checks for isWorkspaceWideDocDriftOnlyAfterVerified & safeTaskDriftReasonForMemory.
+	baseWWTask := types.CloneImprovementTask(*getAfterDoc.Task)
+	if rev, _, ok := isWorkspaceWideDocDriftOnlyAfterVerified(baseWWTask); !ok || rev != verifiedRev {
+		t.Fatalf("expected baseline RE_REVIEW_PENDING workspace-wide task to qualify at rev %d, got ok=%v rev=%d", verifiedRev, ok, rev)
+	}
+	// Staged-promoted attempt strictly before verifiedRev remains allowed.
+	promotedPreVerify := types.CloneImprovementTask(baseWWTask)
+	promotedPreVerify.ActiveExecution = &types.TaskExecutionAttempt{
+		AttemptID:       "att_pre_verify_promoted",
+		TaskID:          promotedPreVerify.ID,
+		TaskRevision:    int(verifiedRev) - 1,
+		Status:          types.TaskExecPromoted,
+		PromotionIntent: &types.PromotionIntent{Status: types.PromotionIntentCommitted},
+		UpdatedAt:       baseWWTask.History[len(baseWWTask.History)-2].RecordedAt.Add(-time.Second),
+	}
+	if rev, _, ok := isWorkspaceWideDocDriftOnlyAfterVerified(promotedPreVerify); !ok || rev != verifiedRev {
+		t.Fatalf("expected pre-verification committed promotion to qualify at rev %d, got ok=%v rev=%d", verifiedRev, ok, rev)
+	}
+	// Rollback after verified transition, scoped task, and rollback transition must all be rejected.
+	rbAfter := types.CloneImprovementTask(baseWWTask)
+	rbAfter.ExecutionHistory = append(rbAfter.ExecutionHistory, types.TaskExecutionAttempt{
+		AttemptID:    "att_rb_after",
+		TaskID:       rbAfter.ID,
+		TaskRevision: int(verifiedRev),
+		Status:       types.TaskExecRolledBack,
+		UpdatedAt:    baseWWTask.History[len(baseWWTask.History)-2].RecordedAt.Add(time.Second),
+	})
+	if _, _, ok := isWorkspaceWideDocDriftOnlyAfterVerified(rbAfter); ok {
+		t.Fatalf("expected rollback attempt after verified transition to fail isWorkspaceWideDocDriftOnlyAfterVerified")
+	}
+	scopedTask := types.CloneImprovementTask(baseWWTask)
+	scopedTask.AffectedFiles = []string{"orders/handler.go"}
+	if _, _, ok := isWorkspaceWideDocDriftOnlyAfterVerified(scopedTask); ok {
+		t.Fatalf("expected scoped task to fail isWorkspaceWideDocDriftOnlyAfterVerified")
+	}
+	rbTransition := types.CloneImprovementTask(baseWWTask)
+	rbTransition.ImplementedSnapshotSHA = ""
+	rbTransition.History[len(rbTransition.History)-1].SnapshotSHA = ""
+	rbTransition.History[len(rbTransition.History)-1].Reason = "rolled back attempt att_1"
+	if _, _, ok := isWorkspaceWideDocDriftOnlyAfterVerified(rbTransition); ok {
+		t.Fatalf("expected rollback transition to fail isWorkspaceWideDocDriftOnlyAfterVerified")
+	}
+	// safeTaskDriftReasonForMemory must scrub denied paths from DriftReason.
+	deniedReasonTask := types.CloneImprovementTask(baseWWTask)
+	deniedReasonTask.DriftReason = "recorded workspace file docs/guide.md drifted since verified snapshot"
+	if scrubbed := safeTaskDriftReasonForMemory(sbTight, deniedReasonTask); strings.Contains(scrubbed, "guide.md") {
+		t.Fatalf("expected safeTaskDriftReasonForMemory to scrub denied path, got %q", scrubbed)
+	}
 }

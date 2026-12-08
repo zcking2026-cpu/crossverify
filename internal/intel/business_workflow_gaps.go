@@ -1083,12 +1083,22 @@ func (st *wfWorkspaceState) detectWorkflowGaps(
 		// Require >=2 distinct write/outbound targets executable on ONE feasible execution path.
 		expandedWrites, expandedHTTPs, hasAmbiguousFlow := st.collectExpandedWriteSites(ff)
 		distinctWrites, totalRawSites, feasibleFirstLine, hasUnresolvedOrder := analyzeFeasibleWriteTargets(ff.Key, expandedWrites, expandedHTTPs)
+		uncondWrites := filterUnconditionalCallSites(expandedWrites)
+		uncondHTTPs := filterUnconditionalCallSites(expandedHTTPs)
+		hasConditionalWrites := len(uncondWrites) < len(expandedWrites) || len(uncondHTTPs) < len(expandedHTTPs)
+		uncondDistinctWrites := distinctWrites
+		uncondFirstLine := feasibleFirstLine
+		if hasConditionalWrites {
+			uncondDistinctWrites, _, uncondFirstLine, _ = analyzeFeasibleWriteTargets(ff.Key, uncondWrites, uncondHTTPs)
+		}
 		if distinctWrites >= 2 && !hasTx && !hasRollback {
-			if st.coverageIncomplete || hasUnresolved || hasAmbiguousFlow || hasUnresolvedOrder {
+			if st.coverageIncomplete || hasUnresolved || hasAmbiguousFlow || hasUnresolvedOrder || (hasConditionalWrites && uncondDistinctWrites < 2) {
 				st.abstain(string(types.WorkflowGapPartialTransactionFailure))
 			} else {
 				firstLine := ff.Line
-				if feasibleFirstLine > 0 {
+				if uncondFirstLine > 0 {
+					firstLine = uncondFirstLine
+				} else if feasibleFirstLine > 0 {
 					firstLine = feasibleFirstLine
 				}
 				ref := discFormatCitation(ff.Path, firstLine)
@@ -1205,6 +1215,28 @@ func composeBranchPathsWithInv(prefix, suffix []wfBranchFrame, invID int, ownerF
 	return out
 }
 
+func hasConditionalBranchFrame(bp []wfBranchFrame) bool {
+	for _, f := range bp {
+		if f.Conditional {
+			return true
+		}
+	}
+	return false
+}
+
+func filterUnconditionalCallSites(sites []wfCallSite) []wfCallSite {
+	if len(sites) == 0 {
+		return nil
+	}
+	out := make([]wfCallSite, 0, len(sites))
+	for _, s := range sites {
+		if !hasConditionalBranchFrame(s.BranchPath) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func branchPathSignature(bp []wfBranchFrame) string {
 	if len(bp) == 0 {
 		return ""
@@ -1214,7 +1246,7 @@ func branchPathSignature(bp []wfBranchFrame) string {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		fmt.Fprintf(&b, "%d:%d:%t:%d", f.GroupID, f.Arm, f.ExitsEarly, f.InvocationID)
+		fmt.Fprintf(&b, "%d:%d:%t:%t:%d", f.GroupID, f.Arm, f.ExitsEarly, f.Conditional, f.InvocationID)
 	}
 	return b.String()
 }

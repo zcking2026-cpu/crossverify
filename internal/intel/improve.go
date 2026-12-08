@@ -223,39 +223,70 @@ func EvaluateDecisionFreshnessWithOptions(
 	}
 
 	// 2. Digest-bound live-bytes contract baseline comparison.
-	if sb != nil && len(rec.ContractBaseline) > 0 {
-		var changedPaths []string
-		for _, base := range rec.ContractBaseline {
-			norm := normalizeSlashPath(base.Path)
-			if norm == "" || norm == "." || sb.IsSensitivePath(norm) {
-				continue
+	hasDeniedContractCitation := false
+	hasUnverifiedContractCitation := false
+	if len(rec.ContractBaseline) > 0 {
+		if sb != nil {
+			var changedPaths []string
+			for _, base := range rec.ContractBaseline {
+				norm := normalizeSlashPath(base.Path)
+				if norm == "" || norm == "." {
+					hasUnverifiedContractCitation = true
+					continue
+				}
+				if sb.IsSensitivePath(norm) {
+					hasDeniedContractCitation = true
+					continue
+				}
+				data, _, relSlash, _, err := sb.ReadWorkspaceBytes(norm)
+				if err != nil {
+					if sb.IsSensitivePath(relSlash) || strings.Contains(strings.ToLower(err.Error()), "sensitive file denylist") {
+						hasDeniedContractCitation = true
+						continue
+					}
+					changedPaths = append(changedPaths, norm)
+					continue
+				}
+				if sb.IsSensitivePath(relSlash) {
+					hasDeniedContractCitation = true
+					continue
+				}
+				liveSig := ComputeFileContractSignatureFromBytes(norm, data)
+				if liveSig.FileSHA256 != base.FileSHA256 ||
+					(base.ExportedSignatureDigest != "" && liveSig.ExportedSignatureDigest != base.ExportedSignatureDigest) {
+					changedPaths = append(changedPaths, norm)
+				}
 			}
-			data, _, _, _, err := sb.ReadWorkspaceBytes(norm)
-			if err != nil {
-				changedPaths = append(changedPaths, norm)
-				continue
-			}
-			liveSig := ComputeFileContractSignatureFromBytes(norm, data)
-			if liveSig.FileSHA256 != base.FileSHA256 ||
-				(base.ExportedSignatureDigest != "" && liveSig.ExportedSignatureDigest != base.ExportedSignatureDigest) {
-				changedPaths = append(changedPaths, norm)
-			}
-		}
-		if len(changedPaths) > 0 {
-			sort.Strings(changedPaths)
-			st.ContractComparison = "changed"
-			st.ContractChanged = true
-			st.ChangedPaths = changedPaths
-			st.Stale = true
-			if st.StaleReason == "" {
-				st.StaleReason = "contract_or_evidence_changed"
+			if len(changedPaths) > 0 {
+				sort.Strings(changedPaths)
+				st.ContractComparison = "changed"
+				st.ContractChanged = true
+				st.ChangedPaths = changedPaths
+				st.Stale = true
+				if st.StaleReason == "" {
+					st.StaleReason = "contract_or_evidence_changed"
+				}
+			} else if hasDeniedContractCitation || hasUnverifiedContractCitation {
+				st.ContractComparison = "unknown"
+			} else {
+				st.ContractComparison = "unchanged"
 			}
 		} else {
-			st.ContractComparison = "unchanged"
+			hasUnverifiedContractCitation = true
 		}
 	}
 
 	// 3. Scoped RequirementBaseline comparison (legacy uncaptured records stay "unknown").
+	hasDeniedReqCitation := false
+	if sb != nil && len(rec.RequirementBaseline) > 0 {
+		for _, b := range rec.RequirementBaseline {
+			norm := normalizeSlashPath(b.Path)
+			if norm != "" && norm != "." && isRequirementBaselinePath(norm) && sb.IsSensitivePath(norm) {
+				hasDeniedReqCitation = true
+				break
+			}
+		}
+	}
 	if rec.RequirementBaselineCaptured && liveReqCaptured {
 		recReqMap := make(map[string]string, len(rec.RequirementBaseline))
 		for _, b := range rec.RequirementBaseline {
@@ -299,6 +330,8 @@ func EvaluateDecisionFreshnessWithOptions(
 			if st.StaleReason == "" {
 				st.StaleReason = "requirements_changed"
 			}
+		} else if hasDeniedReqCitation {
+			st.RequirementComparison = "unknown"
 		} else {
 			st.RequirementComparison = "unchanged"
 		}
@@ -319,6 +352,11 @@ func EvaluateDecisionFreshnessWithOptions(
 		}
 	}
 
+	contractsCompatible := len(rec.ContractBaseline) == 0 ||
+		(!hasDeniedContractCitation && !hasUnverifiedContractCitation && st.ContractComparison == "unchanged")
+	reqsCompatible := !hasDeniedReqCitation &&
+		(!rec.RequirementBaselineCaptured || !liveReqCaptured || st.RequirementComparison == "unchanged")
+
 	// 5. Typed snapshot provenance comparison.
 	snapFormat := strings.TrimSpace(rec.SnapshotFormat)
 	snapSHA := strings.TrimSpace(rec.SnapshotSHA)
@@ -331,8 +369,9 @@ func EvaluateDecisionFreshnessWithOptions(
 				st.SnapshotComparison = "drifted"
 				unrelatedDocSafe := !st.Stale &&
 					st.CodeInventoryComparison == "unchanged" &&
+					!hasDeniedReqCitation &&
 					(!rec.RequirementBaselineCaptured || st.RequirementComparison == "unchanged") &&
-					(len(rec.ContractBaseline) == 0 || st.ContractComparison == "unchanged")
+					contractsCompatible
 				if !unrelatedDocSafe {
 					st.Stale = true
 					if st.StaleReason == "" {
@@ -347,16 +386,20 @@ func EvaluateDecisionFreshnessWithOptions(
 		st.SnapshotComparison = "unknown"
 	}
 
-	// 6. Suppression gate: require verified non-stale freshness (live-code authoritative).
-	// git_head_sha is strictly commit_provenance_only and NEVER verifies live worktree freshness,
-	// even if baselines are unchanged.
+	// 6. Suppression gate: require verified non-stale freshness (live-code authoritative) and
+	// policy-compatible citations on every freshness path (including exact snapshot matches
+	// and contract/doc-drift recovery). git_head_sha is strictly commit_provenance_only and
+	// NEVER verifies live worktree freshness, even if baselines are unchanged.
 	unrelatedDocSafe := st.SnapshotComparison == "drifted" &&
 		st.CodeInventoryComparison == "unchanged" &&
+		!hasDeniedReqCitation &&
 		(!rec.RequirementBaselineCaptured || st.RequirementComparison == "unchanged") &&
-		(len(rec.ContractBaseline) == 0 || st.ContractComparison == "unchanged")
+		contractsCompatible
 	if !st.Stale &&
 		snapFormat != "git_head_sha" &&
 		st.SnapshotComparison != "commit_provenance_only" &&
+		contractsCompatible &&
+		reqsCompatible &&
 		(st.SnapshotComparison == "fresh" || st.ContractComparison == "unchanged" || unrelatedDocSafe) {
 		st.FreshnessVerified = true
 	}

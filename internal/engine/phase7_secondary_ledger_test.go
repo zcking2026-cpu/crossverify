@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/types"
@@ -823,6 +826,490 @@ func TestPhase7AdditionalCostLedgersDeduplicationAndMultiLedgerEnforcement(t *te
 		}
 		if sawSend {
 			t.Fatalf("provider should not be called without pricing under active AdditionalCostLedgers cap")
+		}
+	})
+}
+
+type trackedBudgetStore struct {
+	*fakeBudgetStore
+	trackMu    sync.Mutex
+	reserveIDs []string
+	onReserve  func(entry types.CostEntry)
+}
+
+func newTrackedBudgetStore(initial types.CostLedgerSnapshot) *trackedBudgetStore {
+	return &trackedBudgetStore{fakeBudgetStore: newFakeBudgetStore(initial)}
+}
+
+func (s *trackedBudgetStore) Reserve(operationBudgetUSD float64, boundUnenforced bool, entry types.CostEntry) (types.CostEntry, types.CostLedgerSnapshot, error) {
+	s.trackMu.Lock()
+	s.reserveIDs = append(s.reserveIDs, entry.AuditID)
+	hook := s.onReserve
+	s.trackMu.Unlock()
+	if hook != nil {
+		hook(entry)
+	}
+	return s.fakeBudgetStore.Reserve(operationBudgetUSD, boundUnenforced, entry)
+}
+
+func (s *trackedBudgetStore) callsFor(auditID string) int {
+	s.trackMu.Lock()
+	defer s.trackMu.Unlock()
+	n := 0
+	for _, id := range s.reserveIDs {
+		if id == auditID {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *trackedBudgetStore) totalTrackedCalls() int {
+	s.trackMu.Lock()
+	defer s.trackMu.Unlock()
+	return len(s.reserveIDs)
+}
+
+func TestPhase7CostLedgerAdmissionOrderingAndConcurrentIsolation(t *testing.T) {
+	pricing := types.ModelPricing{
+		InputPer1M:  10.0,
+		OutputPer1M: 10.0,
+	}
+	makeBound := func(maxUSD float64) BillableUpperBound {
+		return BillableUpperBound{
+			MaxInputTokens:  1000,
+			MaxOutputTokens: 1000,
+			Pricing:         pricing,
+			MaxCostUSD:      maxUSD,
+		}
+	}
+
+	t.Run("order_cost_ledgers_by_scope_and_deduplicate_preservation", func(t *testing.T) {
+		wsLedger := NewCostLedger(1.00, nil).SetScope(BudgetScopeWorkspace)
+		suiteLedger := NewCostLedger(1.00, nil).SetScope(BudgetScopeSuite)
+		otherLedger := NewCostLedger(1.00, nil)
+		reqLedger := NewCostLedger(0.50, nil).SetScope(BudgetScopeRequest)
+
+		deduped := DeduplicateCostLedgers(wsLedger, suiteLedger, []*CostLedger{nil, wsLedger, otherLedger, reqLedger, suiteLedger})
+		if len(deduped) != 4 {
+			t.Fatalf("expected 4 unique ledgers from DeduplicateCostLedgers, got %d", len(deduped))
+		}
+		if deduped[0] != wsLedger || deduped[1] != suiteLedger || deduped[2] != otherLedger || deduped[3] != reqLedger {
+			t.Fatalf("expected DeduplicateCostLedgers to preserve unique first-seen order without dropping ledgers")
+		}
+
+		ordered := OrderCostLedgersByScope(deduped)
+		if len(ordered) != 4 {
+			t.Fatalf("expected 4 ordered ledgers, got %d", len(ordered))
+		}
+		if ordered[0] != reqLedger || ordered[1] != suiteLedger || ordered[2] != otherLedger || ordered[3] != wsLedger {
+			t.Fatalf("expected scope admission order [request, suite, unscoped, workspace], got [%q, %q, %q, %q]",
+				ordered[0].Scope(), ordered[1].Scope(), ordered[2].Scope(), ordered[3].Scope())
+		}
+	})
+
+	t.Run("request_cap_denial_never_touches_workspace_or_suite_and_allows_concurrent_admissible_attempt", func(t *testing.T) {
+		workspaceStore := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 1.00})
+		workspaceLedger := NewCostLedgerWithStore(1.00, workspaceStore).SetScope(BudgetScopeWorkspace)
+
+		suiteStore := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 1.00})
+		suiteLedger := NewCostLedgerWithStore(1.00, suiteStore).SetScope(BudgetScopeSuite)
+
+		reqStoreA := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 0.10})
+		reqLedgerA := NewCostLedgerWithStore(0.10, reqStoreA).SetScope(BudgetScopeRequest)
+
+		reqStoreB := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 1.00})
+		reqLedgerB := NewCostLedgerWithStore(1.00, reqStoreB).SetScope(BudgetScopeRequest)
+
+		attemptAInReq := make(chan struct{})
+		releaseAttemptA := make(chan struct{})
+		reqStoreA.onReserve = func(entry types.CostEntry) {
+			if entry.AuditID == "attempt_a" {
+				close(attemptAInReq)
+				select {
+				case <-releaseAttemptA:
+				case <-time.After(3 * time.Second):
+				}
+			}
+		}
+
+		attemptBStarted := make(chan struct{})
+		var sendACalled, sendBCalled atomic.Bool
+		var errA, errB error
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			_, errA = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:              "mock",
+				Model:                 "m1",
+				AuditID:               "attempt_a",
+				Ledger:                workspaceLedger,
+				SecondaryLedger:       suiteLedger,
+				AdditionalCostLedgers: []*CostLedger{reqLedgerA},
+				Bound:                 makeBound(0.80),
+				Pricing:               pricing,
+				BudgetEnforced:        true,
+			}, func(ctx context.Context) (ProviderChatResponse, error) {
+				sendACalled.Store(true)
+				return ProviderChatResponse{}, nil
+			})
+		}()
+
+		select {
+		case <-attemptAInReq:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for Attempt A to enter request Reserve")
+		}
+
+		go func() {
+			defer wg.Done()
+			close(attemptBStarted)
+			_, errB = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:              "mock",
+				Model:                 "m1",
+				AuditID:               "attempt_b",
+				Ledger:                workspaceLedger,
+				SecondaryLedger:       suiteLedger,
+				AdditionalCostLedgers: []*CostLedger{reqLedgerB},
+				Bound:                 makeBound(0.80),
+				Pricing:               pricing,
+				BudgetEnforced:        true,
+			}, func(ctx context.Context) (ProviderChatResponse, error) {
+				sendBCalled.Store(true)
+				return ProviderChatResponse{
+					AssistantText: "ok",
+					Usage: types.TokenUsage{
+						PromptTokens:     1000,
+						CompletionTokens: 1000,
+						UsageComplete:    true,
+					},
+				}, nil
+			})
+		}()
+
+		<-attemptBStarted
+		time.Sleep(15 * time.Millisecond)
+		if workspaceStore.totalTrackedCalls() != 0 || suiteStore.totalTrackedCalls() != 0 {
+			close(releaseAttemptA)
+			wg.Wait()
+			t.Fatalf("expected 0 workspace/suite Reserve calls while Attempt A held request admission, got ws=%d suite=%d",
+				workspaceStore.totalTrackedCalls(), suiteStore.totalTrackedCalls())
+		}
+
+		close(releaseAttemptA)
+		wg.Wait()
+
+		if !errors.Is(errA, ErrCostBudgetExceeded) || CostBudgetScope(errA) != BudgetScopeRequest {
+			t.Fatalf("expected Attempt A denied at request scope, got err=%v scope=%q", errA, CostBudgetScope(errA))
+		}
+		if sendACalled.Load() {
+			t.Fatalf("expected Attempt A not to invoke sendFn")
+		}
+		if workspaceStore.callsFor("attempt_a") != 0 {
+			t.Fatalf("expected Attempt A to make 0 workspace Reserve calls, got %d", workspaceStore.callsFor("attempt_a"))
+		}
+		if suiteStore.callsFor("attempt_a") != 0 {
+			t.Fatalf("expected Attempt A to make 0 suite Reserve calls, got %d", suiteStore.callsFor("attempt_a"))
+		}
+
+		if errB != nil {
+			t.Fatalf("expected admissible concurrent Attempt B to succeed, got %v", errB)
+		}
+		if !sendBCalled.Load() {
+			t.Fatalf("expected Attempt B to invoke sendFn")
+		}
+		if workspaceStore.callsFor("attempt_b") != 1 || suiteStore.callsFor("attempt_b") != 1 {
+			t.Fatalf("expected Attempt B to reserve once on workspace and suite, got ws=%d suite=%d",
+				workspaceStore.callsFor("attempt_b"), suiteStore.callsFor("attempt_b"))
+		}
+		for name, l := range map[string]*CostLedger{"workspace": workspaceLedger, "suite": suiteLedger, "reqB": reqLedgerB} {
+			tot := l.Totals()
+			if tot.EntryCount != 1 || tot.ReservedUSD != 0 || math.Abs(tot.SpentUSD-0.02) > 1e-9 {
+				t.Fatalf("expected %s settled with Attempt B spend $0.02 and 1 entry, got %+v", name, tot)
+			}
+		}
+	})
+
+	t.Run("suite_denial_after_request_pass_never_touches_workspace_and_allows_concurrent_admissible_attempt", func(t *testing.T) {
+		workspaceStore := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 1.00})
+		workspaceLedger := NewCostLedgerWithStore(1.00, workspaceStore).SetScope(BudgetScopeWorkspace)
+
+		// Suite has $0.70 remaining headroom ($1.00 cap - $0.30 spent).
+		suiteStore := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 1.00, SpentUSD: 0.30})
+		suiteLedger := NewCostLedgerWithStore(1.00, suiteStore).SetScope(BudgetScopeSuite)
+
+		reqLedgerA := NewCostLedger(1.00, nil).SetScope(BudgetScopeRequest)
+		reqLedgerB := NewCostLedger(1.00, nil).SetScope(BudgetScopeRequest)
+
+		attemptAInSuite := make(chan struct{})
+		releaseAttemptA := make(chan struct{})
+		suiteStore.onReserve = func(entry types.CostEntry) {
+			if entry.AuditID == "attempt_a" {
+				close(attemptAInSuite)
+				select {
+				case <-releaseAttemptA:
+				case <-time.After(3 * time.Second):
+				}
+			}
+		}
+
+		attemptBStarted := make(chan struct{})
+		var sendACalled, sendBCalled atomic.Bool
+		var errA, errB error
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			_, errA = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:              "mock",
+				Model:                 "m1",
+				AuditID:               "attempt_a",
+				Ledger:                workspaceLedger,
+				SecondaryLedger:       suiteLedger,
+				AdditionalCostLedgers: []*CostLedger{reqLedgerA},
+				Bound:                 makeBound(0.80), // passes req ($1.00), exceeds suite ($0.70 remaining)
+				Pricing:               pricing,
+				BudgetEnforced:        true,
+			}, func(ctx context.Context) (ProviderChatResponse, error) {
+				sendACalled.Store(true)
+				return ProviderChatResponse{}, nil
+			})
+		}()
+
+		select {
+		case <-attemptAInSuite:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for Attempt A to reach suite Reserve")
+		}
+
+		go func() {
+			defer wg.Done()
+			close(attemptBStarted)
+			_, errB = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:              "mock",
+				Model:                 "m1",
+				AuditID:               "attempt_b",
+				Ledger:                workspaceLedger,
+				SecondaryLedger:       suiteLedger,
+				AdditionalCostLedgers: []*CostLedger{reqLedgerB},
+				Bound:                 makeBound(0.60), // fits req ($1.00), suite ($0.70), and workspace ($1.00)
+				Pricing:               pricing,
+				BudgetEnforced:        true,
+			}, func(ctx context.Context) (ProviderChatResponse, error) {
+				sendBCalled.Store(true)
+				return ProviderChatResponse{
+					AssistantText: "ok",
+					Usage: types.TokenUsage{
+						PromptTokens:     1000,
+						CompletionTokens: 1000,
+						UsageComplete:    true,
+					},
+				}, nil
+			})
+		}()
+
+		<-attemptBStarted
+		time.Sleep(15 * time.Millisecond)
+		if workspaceStore.totalTrackedCalls() != 0 || suiteStore.callsFor("attempt_b") != 0 {
+			close(releaseAttemptA)
+			wg.Wait()
+			t.Fatalf("expected 0 workspace calls and Attempt B serialized before suite Reserve while Attempt A held admission lock, ws=%d suiteB=%d",
+				workspaceStore.totalTrackedCalls(), suiteStore.callsFor("attempt_b"))
+		}
+
+		close(releaseAttemptA)
+		wg.Wait()
+
+		if !errors.Is(errA, ErrCostBudgetExceeded) || CostBudgetScope(errA) != BudgetScopeSuite {
+			t.Fatalf("expected Attempt A denied at suite scope, got err=%v scope=%q", errA, CostBudgetScope(errA))
+		}
+		if sendACalled.Load() {
+			t.Fatalf("expected Attempt A not to invoke sendFn")
+		}
+		if workspaceStore.callsFor("attempt_a") != 0 {
+			t.Fatalf("expected Attempt A to make 0 durable workspace Reserve calls after suite denial, got %d", workspaceStore.callsFor("attempt_a"))
+		}
+		reqASnap := reqLedgerA.Snapshot()
+		if reqASnap.ReservedUSD != 0 || len(reqASnap.Entries) != 1 || reqASnap.Entries[0].Status != "released" {
+			t.Fatalf("expected Attempt A request reservation rolled back cleanly, got %+v", reqASnap)
+		}
+
+		if errB != nil {
+			t.Fatalf("expected admissible concurrent Attempt B to succeed, got %v", errB)
+		}
+		if !sendBCalled.Load() {
+			t.Fatalf("expected Attempt B to invoke sendFn")
+		}
+		if workspaceStore.callsFor("attempt_b") != 1 {
+			t.Fatalf("expected Attempt B to reserve once on workspace, got %d", workspaceStore.callsFor("attempt_b"))
+		}
+		wsTot := workspaceLedger.Totals()
+		if wsTot.EntryCount != 1 || wsTot.ReservedUSD != 0 || math.Abs(wsTot.SpentUSD-0.02) > 1e-9 {
+			t.Fatalf("expected workspace settled cleanly with Attempt B only, got %+v", wsTot)
+		}
+	})
+
+	t.Run("workspace_denial_rolls_back_shared_suite_before_releasing_admission_mutex", func(t *testing.T) {
+		// Workspace has $0.70 remaining headroom ($1.00 cap - $0.30 spent), while suite has full $1.00 headroom.
+		// Attempt A ($0.80) reserves request + suite ($0.80, leaving only $0.20 on suite), then fails on workspace.
+		// Attempt B ($0.60) fits all ceilings and MUST NOT observe Attempt A's transient $0.80 suite reservation.
+		workspaceStore := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 1.00, SpentUSD: 0.30})
+		workspaceLedger := NewCostLedgerWithStore(1.00, workspaceStore).SetScope(BudgetScopeWorkspace)
+
+		suiteStore := newTrackedBudgetStore(types.CostLedgerSnapshot{BudgetUSD: 1.00})
+		suiteLedger := NewCostLedgerWithStore(1.00, suiteStore).SetScope(BudgetScopeSuite)
+
+		reqLedgerA := NewCostLedger(1.00, nil).SetScope(BudgetScopeRequest)
+		reqLedgerB := NewCostLedger(1.00, nil).SetScope(BudgetScopeRequest)
+
+		attemptAInWS := make(chan struct{})
+		releaseAttemptA := make(chan struct{})
+		workspaceStore.onReserve = func(entry types.CostEntry) {
+			if entry.AuditID == "attempt_a" {
+				close(attemptAInWS)
+				select {
+				case <-releaseAttemptA:
+				case <-time.After(3 * time.Second):
+				}
+			}
+		}
+
+		attemptBStarted := make(chan struct{})
+		var sendBCalled atomic.Bool
+		var errA, errB error
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			_, errA = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:              "mock",
+				Model:                 "m1",
+				AuditID:               "attempt_a",
+				Ledger:                workspaceLedger,
+				SecondaryLedger:       suiteLedger,
+				AdditionalCostLedgers: []*CostLedger{reqLedgerA},
+				Bound:                 makeBound(0.80),
+				Pricing:               pricing,
+				BudgetEnforced:        true,
+			}, func(ctx context.Context) (ProviderChatResponse, error) {
+				return ProviderChatResponse{}, nil
+			})
+		}()
+
+		select {
+		case <-attemptAInWS:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for Attempt A to enter workspace Reserve")
+		}
+
+		go func() {
+			defer wg.Done()
+			close(attemptBStarted)
+			_, errB = DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:              "mock",
+				Model:                 "m1",
+				AuditID:               "attempt_b",
+				Ledger:                workspaceLedger,
+				SecondaryLedger:       suiteLedger,
+				AdditionalCostLedgers: []*CostLedger{reqLedgerB},
+				Bound:                 makeBound(0.60),
+				Pricing:               pricing,
+				BudgetEnforced:        true,
+			}, func(ctx context.Context) (ProviderChatResponse, error) {
+				sendBCalled.Store(true)
+				return ProviderChatResponse{
+					AssistantText: "ok",
+					Usage: types.TokenUsage{
+						PromptTokens:     1000,
+						CompletionTokens: 1000,
+						UsageComplete:    true,
+					},
+				}, nil
+			})
+		}()
+
+		<-attemptBStarted
+		time.Sleep(15 * time.Millisecond)
+		if suiteStore.callsFor("attempt_b") != 0 {
+			close(releaseAttemptA)
+			wg.Wait()
+			t.Fatalf("expected Attempt B blocked on sharedLedgerAdmissionMu until Attempt A rolled back suite, got suite calls=%d",
+				suiteStore.callsFor("attempt_b"))
+		}
+
+		close(releaseAttemptA)
+		wg.Wait()
+
+		if !errors.Is(errA, ErrCostBudgetExceeded) || CostBudgetScope(errA) != BudgetScopeWorkspace {
+			t.Fatalf("expected Attempt A denied at workspace scope, got err=%v scope=%q", errA, CostBudgetScope(errA))
+		}
+		if errB != nil || !sendBCalled.Load() {
+			t.Fatalf("expected Attempt B to succeed cleanly after Attempt A rolled back suite, got err=%v send=%v", errB, sendBCalled.Load())
+		}
+		suiteSnap := suiteLedger.Snapshot()
+		if suiteSnap.ReservedUSD != 0 || math.Abs(suiteSnap.SpentUSD-0.02) > 1e-9 || len(suiteSnap.Entries) != 2 {
+			t.Fatalf("expected suite ledger with Attempt A rolled back and Attempt B settled ($0.02), got %+v", suiteSnap)
+		}
+	})
+
+	t.Run("provider_io_runs_concurrently_outside_shared_ledger_admission_mutex", func(t *testing.T) {
+		wsLedger := NewCostLedger(2.00, nil).SetScope(BudgetScopeWorkspace)
+		suiteLedger := NewCostLedger(2.00, nil).SetScope(BudgetScopeSuite)
+		reqB1 := NewCostLedger(1.00, nil).SetScope(BudgetScopeRequest)
+		reqB2 := NewCostLedger(1.00, nil).SetScope(BudgetScopeRequest)
+
+		var inSend atomic.Int32
+		bothInSend := make(chan struct{})
+		var once sync.Once
+
+		runCall := func(auditID string, reqL *CostLedger) error {
+			_, err := DoWithRetryAndBreaker(context.Background(), RetryOptions{
+				Provider:              "mock",
+				Model:                 "m1",
+				AuditID:               auditID,
+				Ledger:                wsLedger,
+				SecondaryLedger:       suiteLedger,
+				AdditionalCostLedgers: []*CostLedger{reqL},
+				Bound:                 makeBound(0.80),
+				Pricing:               pricing,
+				BudgetEnforced:        true,
+			}, func(ctx context.Context) (ProviderChatResponse, error) {
+				if inSend.Add(1) == 2 {
+					once.Do(func() { close(bothInSend) })
+				}
+				select {
+				case <-bothInSend:
+				case <-time.After(2 * time.Second):
+					return ProviderChatResponse{}, errors.New("timed out waiting for concurrent sendFn entry (admission mutex leaked into I/O)")
+				}
+				return ProviderChatResponse{
+					AssistantText: "ok",
+					Usage: types.TokenUsage{
+						PromptTokens:     500,
+						CompletionTokens: 500,
+						UsageComplete:    true,
+					},
+				}, nil
+			})
+			return err
+		}
+
+		var err1, err2 error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); err1 = runCall("b1", reqB1) }()
+		go func() { defer wg.Done(); err2 = runCall("b2", reqB2) }()
+		wg.Wait()
+
+		if err1 != nil || err2 != nil {
+			t.Fatalf("expected concurrent multi-ledger provider calls to overlap outside admission mutex, got err1=%v err2=%v", err1, err2)
+		}
+		if tot := wsLedger.Totals(); tot.EntryCount != 2 || tot.ReservedUSD != 0 || math.Abs(tot.SpentUSD-0.02) > 1e-9 {
+			t.Fatalf("expected both concurrent calls settled cleanly ($0.02 total), got %+v", tot)
 		}
 	})
 }

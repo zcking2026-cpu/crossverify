@@ -80,11 +80,15 @@ func RunIndependentIntelligenceBenchmark(
 
 	oracleDir := filepath.Join(filepath.Dir(independentDir), filepath.Base(independentDir)+"_oracles")
 
+	reg := newBenchmarkProjectRegistry(len(projectNames) + len(liveGoProductionSlices))
 	for _, name := range projectNames {
 		projDir := filepath.Join(independentDir, name)
 		res, perr := evaluateIndependentProject(ctx, projDir, oracleDir)
 		if perr != nil {
 			return nil, fmt.Errorf("evaluate independent project %s: %w", name, perr)
+		}
+		if uerr := reg.register(res.ProjectID, formatBenchmarkSource(cohortLabelForResult(res), name)); uerr != nil {
+			return nil, uerr
 		}
 		report.Projects = append(report.Projects, res)
 	}
@@ -94,12 +98,100 @@ func RunIndependentIntelligenceBenchmark(
 		if lerr != nil {
 			return nil, fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, lerr)
 		}
-		report.Projects = append(report.Projects, liveResults...)
+		for _, lr := range liveResults {
+			if uerr := reg.register(lr.result.ProjectID, formatBenchmarkSource(cohortLabelForResult(lr.result), lr.sliceName)); uerr != nil {
+				return nil, uerr
+			}
+			report.Projects = append(report.Projects, lr.result)
+		}
+	}
+
+	if uerr := validateUniqueStaticProjectResults(report.Projects); uerr != nil {
+		return nil, uerr
 	}
 
 	aggregateIndependentReport(report)
 	populateIndependentReportDisclosures(report)
 	return report, nil
+}
+
+type seenBenchmarkProject struct {
+	rawID  string
+	source string
+}
+
+type benchmarkProjectRegistry struct {
+	seen map[string]seenBenchmarkProject
+}
+
+func newBenchmarkProjectRegistry(capHint int) *benchmarkProjectRegistry {
+	return &benchmarkProjectRegistry{
+		seen: make(map[string]seenBenchmarkProject, capHint),
+	}
+}
+
+func normalizedBenchmarkProjectID(projectID string) string {
+	return strings.ToLower(strings.TrimSpace(projectID))
+}
+
+func cohortLabelForResult(res IndependentProjectResult) string {
+	switch {
+	case res.IsExternalOSSSlice:
+		return "external_repos"
+	case res.IsLiveProductionCode:
+		return "live_internal_repos"
+	default:
+		return "curated_fixtures"
+	}
+}
+
+func cohortLabelForManifest(m IndependentProjectManifest, isLiveSlice bool) string {
+	switch {
+	case m.SourceKind == "external_oss_slice":
+		return "external_repos"
+	case isLiveSlice:
+		return "live_internal_repos"
+	default:
+		return "curated_fixtures"
+	}
+}
+
+func formatBenchmarkSource(cohort, sliceName string) string {
+	sliceName = strings.TrimSpace(sliceName)
+	if sliceName == "" {
+		return cohort
+	}
+	return fmt.Sprintf("%s (%s)", cohort, sliceName)
+}
+
+func formatDuplicateBenchmarkProjectError(curID, prevID, prevSource, curSource string) error {
+	if prevID != curID {
+		return fmt.Errorf("duplicate benchmark project_id %q (conflicts with %q) across %s and %s", curID, prevID, prevSource, curSource)
+	}
+	return fmt.Errorf("duplicate benchmark project_id %q across %s and %s", curID, prevSource, curSource)
+}
+
+func (r *benchmarkProjectRegistry) register(rawID, source string) error {
+	key := normalizedBenchmarkProjectID(rawID)
+	if key == "" {
+		return fmt.Errorf("empty benchmark project_id in %s", source)
+	}
+	if prev, dup := r.seen[key]; dup {
+		return formatDuplicateBenchmarkProjectError(rawID, prev.rawID, prev.source, source)
+	}
+	r.seen[key] = seenBenchmarkProject{rawID: rawID, source: source}
+	return nil
+}
+
+func validateUniqueStaticProjectResults(projects []IndependentProjectResult) error {
+	reg := newBenchmarkProjectRegistry(len(projects))
+	for i, p := range projects {
+		src := formatBenchmarkSource(cohortLabelForResult(p), fmt.Sprintf("index %d", i))
+		if err := reg.register(p.ProjectID, src); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func defaultHumanEvaluationReport() *HumanEvaluationReport {
@@ -487,12 +579,17 @@ var liveGoProductionSlices = []liveGoSliceLocator{
 	},
 }
 
+type liveSliceResult struct {
+	sliceName string
+	result    IndependentProjectResult
+}
+
 // evaluateLiveProductionCodebases benchmarks CrossVerify's real intelligence pipeline on two
 // non-synthetic multi-package production Go slices from the live repository using the same
 // sibling *_oracles JSON manifest contract and fail-closed oracle-leakage checks as fixtures:
 //  1. 06_live_crossverify_core_packages: internal/pathutil, internal/config, internal/transport
 //  2. 07_live_crossverify_intel_collab_packages: internal/types, internal/roles, internal/collab, internal/gate, internal/intel
-func evaluateLiveProductionCodebases(ctx context.Context, liveRepoDir, oracleDir string) ([]IndependentProjectResult, error) {
+func evaluateLiveProductionCodebases(ctx context.Context, liveRepoDir, oracleDir string) ([]liveSliceResult, error) {
 	goModPath := filepath.Join(liveRepoDir, "go.mod")
 	goModInfo, err := os.Stat(goModPath)
 	if err != nil {
@@ -505,14 +602,14 @@ func evaluateLiveProductionCodebases(ctx context.Context, liveRepoDir, oracleDir
 		return nil, fmt.Errorf("go.mod path %q is a directory", goModPath)
 	}
 
-	var out []IndependentProjectResult
+	var out []liveSliceResult
 	for _, loc := range liveGoProductionSlices {
 		res, ok, serr := evaluateSingleLiveGoSlice(ctx, liveRepoDir, goModPath, oracleDir, loc)
 		if serr != nil {
 			return nil, serr
 		}
 		if ok {
-			out = append(out, res)
+			out = append(out, liveSliceResult{sliceName: loc.projectID, result: res})
 		}
 	}
 	return out, nil

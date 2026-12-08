@@ -1954,3 +1954,345 @@ func SwitchFallthroughSameState(order *Order) {
 		t.Fatalf("expected fallthrough with identical incoming state PAID -> SHIPPED, got %+v", trSame)
 	}
 }
+
+func TestPhase7BusinessWorkflowPredicateWritesAndShortCircuitAbstention(t *testing.T) {
+	t.Run("predicate_and_switch_tag_writes_before_branch_write_flag_partial_tx", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{
+				name: "if_init_write_then_branch_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutInit(repo *Repo, billing *Billing, o *Order) error {
+	if err := repo.SaveOrder(o); err == nil {
+		billing.ChargeCard(o)
+		return nil
+	}
+	return nil
+}
+`,
+			},
+			{
+				name: "if_cond_direct_predicate_write_then_branch_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutDirectPred(repo *Repo, billing *Billing, o *Order) error {
+	if repo.SaveOrder(o) == nil {
+		billing.ChargeCard(o)
+		return nil
+	}
+	return nil
+}
+`,
+			},
+			{
+				name: "switch_tag_write_then_case_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutSwitchTag(repo *Repo, billing *Billing, o *Order) error {
+	switch repo.SaveOrder(o) {
+	case nil:
+		billing.ChargeCard(o)
+		return nil
+	}
+	return nil
+}
+`,
+			},
+			{
+				name: "switch_first_case_expr_write_then_case_body_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutSwitchCaseExpr(repo *Repo, billing *Billing, o *Order) error {
+	switch {
+	case repo.SaveOrder(o) == nil:
+		billing.ChargeCard(o)
+		return nil
+	}
+	return nil
+}
+`,
+			},
+			{
+				name: "for_cond_write_then_body_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutForCond(repo *Repo, billing *Billing, o *Order) error {
+	for repo.SaveOrder(o) == nil {
+		billing.ChargeCard(o)
+		break
+	}
+	return nil
+}
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sb, g, _ := wfSetupWorkspace(t, map[string]string{
+					"go.mod":          "module example.com/predwrite\n\ngo 1.22\n",
+					"svc/checkout.go": tc.code,
+				})
+				wf := AnalyzeBusinessWorkflows(sb, g, nil)
+				if _, ok := wfFindGap(wf.Gaps, types.WorkflowGapPartialTransactionFailure); !ok {
+					t.Fatalf("%s: expected partial_transaction_failure gap, got gaps=%+v abstained=%v",
+						tc.name, wf.Gaps, wf.AbstainedDetectors)
+				}
+			})
+		}
+	})
+
+	t.Run("ambiguous_short_circuit_and_secondary_case_writes_abstain", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{
+				name: "short_circuit_or_rhs_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutShortCircuitOr(repo *Repo, billing *Billing, o *Order, skip bool) error {
+	if skip || repo.SaveOrder(o) == nil {
+		billing.ChargeCard(o)
+		return nil
+	}
+	return nil
+}
+`,
+			},
+			{
+				name: "short_circuit_and_rhs_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutShortCircuitAnd(repo *Repo, billing *Billing, o *Order, ok bool) error {
+	if ok && repo.SaveOrder(o) == nil {
+		billing.ChargeCard(o)
+		return nil
+	}
+	return nil
+}
+`,
+			},
+			{
+				name: "short_circuit_or_rhs_callee_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func saveOrderHelper(repo *Repo, o *Order) error { return repo.SaveOrder(o) }
+func CheckoutShortCircuitHelper(repo *Repo, billing *Billing, o *Order, skip bool) error {
+	if skip || saveOrderHelper(repo, o) == nil {
+		billing.ChargeCard(o)
+		return nil
+	}
+	return nil
+}
+`,
+			},
+			{
+				name: "secondary_switch_case_expr_write",
+				code: `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutSecondaryCase(repo *Repo, billing *Billing, o *Order, fast bool) error {
+	switch {
+	case fast:
+		billing.ChargeCard(o)
+	case repo.SaveOrder(o) == nil:
+		return nil
+	}
+	return nil
+}
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sb, g, _ := wfSetupWorkspace(t, map[string]string{
+					"go.mod":          "module example.com/shortcircuit\n\ngo 1.22\n",
+					"svc/checkout.go": tc.code,
+				})
+				wf := AnalyzeBusinessWorkflows(sb, g, nil)
+				if gap, ok := wfFindGap(wf.Gaps, types.WorkflowGapPartialTransactionFailure); ok {
+					t.Fatalf("%s: expected abstention rather than partial_transaction_failure gap, got %+v", tc.name, gap)
+				}
+				if !wfContainsString(wf.AbstainedDetectors, string(types.WorkflowGapPartialTransactionFailure)) {
+					t.Fatalf("%s: expected partial_transaction_failure in AbstainedDetectors, got %v", tc.name, wf.AbstainedDetectors)
+				}
+			})
+		}
+	})
+
+	t.Run("mutually_exclusive_else_if_and_pure_short_circuit_predicate", func(t *testing.T) {
+		// Mutually exclusive else-if predicate write must produce 0 gaps without false abstention.
+		sbExcl, gExcl, _ := wfSetupWorkspace(t, map[string]string{
+			"go.mod": "module example.com/elseifexcl\n\ngo 1.22\n",
+			"svc/checkout.go": `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutElseIfExclusive(repo *Repo, billing *Billing, o *Order, fast bool) error {
+	if fast {
+		return repo.SaveOrder(o)
+	} else if billing.ChargeCard(o) == nil {
+		return nil
+	}
+	return nil
+}
+`,
+		})
+		wfExcl := AnalyzeBusinessWorkflows(sbExcl, gExcl, nil)
+		if gap, ok := wfFindGap(wfExcl.Gaps, types.WorkflowGapPartialTransactionFailure); ok {
+			t.Fatalf("mutually exclusive else-if write must produce 0 partial_transaction_failure gaps, got %+v", gap)
+		}
+
+		// Pure predicate helper in short-circuit RHS must NOT prevent flagging genuine sequential writes.
+		sbPure, gPure, _ := wfSetupWorkspace(t, map[string]string{
+			"go.mod": "module example.com/purepred\n\ngo 1.22\n",
+			"svc/checkout.go": `package svc
+type Order struct{ ID string; Ready bool }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func isOrderReady(o *Order) bool             { return o != nil && o.Ready }
+func CheckoutPureShortCircuit(repo *Repo, billing *Billing, o *Order, ok bool) error {
+	if ok && isOrderReady(o) {
+		if err := repo.SaveOrder(o); err != nil {
+			return err
+		}
+		return billing.ChargeCard(o)
+	}
+	return nil
+}
+`,
+		})
+		wfPure := AnalyzeBusinessWorkflows(sbPure, gPure, nil)
+		if _, ok := wfFindGap(wfPure.Gaps, types.WorkflowGapPartialTransactionFailure); !ok {
+			t.Fatalf("pure short-circuit predicate helper must still allow flagging sequential writes, got gaps=%+v abstained=%v",
+				wfPure.Gaps, wfPure.AbstainedDetectors)
+		}
+	})
+
+	t.Run("for_loop_post_statement_reachability_F005", func(t *testing.T) {
+		// 1. Unreachable post due to unconditional break -> MUST produce 0 partial_transaction_failure gaps.
+		sbUnreachBreak, gUnreachBreak, _ := wfSetupWorkspace(t, map[string]string{
+			"go.mod": "module example.com/postbreak\n\ngo 1.22\n",
+			"svc/checkout.go": `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutUnreachablePostBreak(repo *Repo, billing *Billing, o *Order) error {
+	for i := 0; i < 1; billing.ChargeCard(o) {
+		if err := repo.SaveOrder(o); err != nil {
+			return err
+		}
+		break
+	}
+	return nil
+}
+`,
+		})
+		wfUnreachBreak := AnalyzeBusinessWorkflows(sbUnreachBreak, gUnreachBreak, nil)
+		if gap, ok := wfFindGap(wfUnreachBreak.Gaps, types.WorkflowGapPartialTransactionFailure); ok {
+			t.Fatalf("F-005 violation: unreachable post after unconditional break must NOT emit partial_transaction_failure, got %+v", gap)
+		}
+
+		// 2. Reachable post (normal loop iteration falls through to post) -> MUST flag partial_transaction_failure.
+		sbReach, gReach, _ := wfSetupWorkspace(t, map[string]string{
+			"go.mod": "module example.com/postreach\n\ngo 1.22\n",
+			"svc/checkout.go": `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutReachablePost(repo *Repo, billing *Billing, o *Order) error {
+	for i := 0; i < 1; billing.ChargeCard(o) {
+		repo.SaveOrder(o)
+		i++
+	}
+	return nil
+}
+`,
+		})
+		wfReach := AnalyzeBusinessWorkflows(sbReach, gReach, nil)
+		if _, ok := wfFindGap(wfReach.Gaps, types.WorkflowGapPartialTransactionFailure); !ok {
+			t.Fatalf("expected partial_transaction_failure for reachable loop post write, got gaps=%+v abstained=%v",
+				wfReach.Gaps, wfReach.AbstainedDetectors)
+		}
+
+		// 3. Conditional break before post -> MUST abstain rather than overclaim.
+		sbCond, gCond, _ := wfSetupWorkspace(t, map[string]string{
+			"go.mod": "module example.com/postcond\n\ngo 1.22\n",
+			"svc/checkout.go": `package svc
+type Order struct{ ID string }
+type Repo struct{}
+type Billing struct{}
+func (r *Repo) SaveOrder(o *Order) error     { return nil }
+func (b *Billing) ChargeCard(o *Order) error { return nil }
+func CheckoutConditionalPost(repo *Repo, billing *Billing, o *Order, done bool) error {
+	for i := 0; i < 2; billing.ChargeCard(o) {
+		repo.SaveOrder(o)
+		if done {
+			break
+		}
+		i++
+	}
+	return nil
+}
+`,
+		})
+		wfCond := AnalyzeBusinessWorkflows(sbCond, gCond, nil)
+		if gap, ok := wfFindGap(wfCond.Gaps, types.WorkflowGapPartialTransactionFailure); ok {
+			t.Fatalf("conditional loop post write must abstain rather than emit partial_transaction_failure, got %+v", gap)
+		}
+		foundAbstain := false
+		for _, a := range wfCond.AbstainedDetectors {
+			if a == string(types.WorkflowGapPartialTransactionFailure) {
+				foundAbstain = true
+				break
+			}
+		}
+		if !foundAbstain {
+			t.Fatalf("expected partial_transaction_failure abstention on conditional loop post, got abstained=%v", wfCond.AbstainedDetectors)
+		}
+	})
+}

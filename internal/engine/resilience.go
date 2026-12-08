@@ -31,6 +31,12 @@ const (
 
 var ErrCircuitOpen = errors.New("provider circuit breaker is open")
 
+// sharedLedgerAdmissionMu serializes multi-ledger reserve+rollback critical sections
+// in-process so a doomed admission that rolls back an earlier shared ledger cannot
+// expose transient headroom depletion to a concurrent admissible request. It is never
+// held across provider HTTP I/O, settlement, re-estimation, or retry backoff.
+var sharedLedgerAdmissionMu sync.Mutex
+
 // CircuitBreaker tracks consecutive infrastructure failures per provider and transitions
 // cleanly between CLOSED, OPEN, and HALF_OPEN states.
 type CircuitBreaker struct {
@@ -414,41 +420,11 @@ func DoWithRetryAndBreaker(
 			}
 		}
 
-		activeLedgers := DeduplicateCostLedgers(opts.Ledger, opts.SecondaryLedger, opts.AdditionalCostLedgers)
-		reserveLedgersOnce := func() ([]string, bool, error) {
-			if len(activeLedgers) == 0 {
-				return nil, false, nil
-			}
-			resIDs := make([]string, len(activeLedgers))
-			for i, l := range activeLedgers {
-				resID, err := l.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
-				if err != nil {
-					var rollbackErrs []error
-					for j := i - 1; j >= 0; j-- {
-						if resIDs[j] == "" {
-							continue
-						}
-						if relErr := activeLedgers[j].ReleaseWithError(resIDs[j]); relErr != nil {
-							if j == 0 && activeLedgers[0] == opts.Ledger {
-								rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback primary ledger reservation %s: %w", resIDs[j], relErr))
-							} else {
-								rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback ledger[%d] reservation %s: %w", j, resIDs[j], relErr))
-							}
-						}
-					}
-					if len(rollbackErrs) > 0 {
-						return nil, true, errors.Join(append([]error{err}, rollbackErrs...)...)
-					}
-					return nil, false, err
-				}
-				resIDs[i] = resID
-			}
-			return resIDs, false, nil
-		}
+		activeLedgers := OrderCostLedgersByScope(DeduplicateCostLedgers(opts.Ledger, opts.SecondaryLedger, opts.AdditionalCostLedgers))
 		releaseLedgers := func(resIDs []string) {
-			for i, l := range activeLedgers {
+			for i := len(activeLedgers) - 1; i >= 0; i-- {
 				if i < len(resIDs) && resIDs[i] != "" {
-					l.Release(resIDs[i])
+					activeLedgers[i].Release(resIDs[i])
 				}
 			}
 		}
@@ -460,7 +436,7 @@ func DoWithRetryAndBreaker(
 			}
 		}
 
-		resIDs, rollbackFailed, rerr := reserveLedgersOnce()
+		resIDs, rollbackFailed, rerr := reserveAllLedgers(activeLedgers, opts)
 		if !rollbackFailed && errors.Is(rerr, ErrBudgetCeilingActivated) {
 			if opts.ReestimateOnCeiling == nil {
 				if opts.Breaker != nil {
@@ -478,7 +454,7 @@ func DoWithRetryAndBreaker(
 			opts.Bound = newBound
 			opts.Pricing = newPricing
 			opts.BudgetEnforced = true
-			resIDs, _, rerr = reserveLedgersOnce()
+			resIDs, _, rerr = reserveAllLedgers(activeLedgers, opts)
 		}
 		if rerr != nil {
 			if opts.Breaker != nil {
@@ -584,6 +560,41 @@ func DoWithRetryAndBreaker(
 		}
 	}
 	return ProviderChatResponse{}, lastErr
+}
+
+func reserveAllLedgers(activeLedgers []*CostLedger, opts RetryOptions) ([]string, bool, error) {
+	if len(activeLedgers) == 0 {
+		return nil, false, nil
+	}
+	if len(activeLedgers) > 1 {
+		sharedLedgerAdmissionMu.Lock()
+		defer sharedLedgerAdmissionMu.Unlock()
+	}
+	resIDs := make([]string, len(activeLedgers))
+	for i, l := range activeLedgers {
+		resID, err := l.Reserve(opts.AuditID, opts.AttemptID, opts.ReviewerAlias, opts.Provider, opts.Model, opts.Phase, opts.Bound)
+		if err != nil {
+			var rollbackErrs []error
+			for j := i - 1; j >= 0; j-- {
+				if resIDs[j] == "" {
+					continue
+				}
+				if relErr := activeLedgers[j].ReleaseWithError(resIDs[j]); relErr != nil {
+					if activeLedgers[j] == opts.Ledger {
+						rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback primary ledger reservation %s: %w", resIDs[j], relErr))
+					} else {
+						rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback ledger[%d] reservation %s: %w", j, resIDs[j], relErr))
+					}
+				}
+			}
+			if len(rollbackErrs) > 0 {
+				return nil, true, errors.Join(append([]error{err}, rollbackErrs...)...)
+			}
+			return nil, false, err
+		}
+		resIDs[i] = resID
+	}
+	return resIDs, false, nil
 }
 
 func joinAllSettlementErrors(errs []error) error {
