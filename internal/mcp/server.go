@@ -27,10 +27,11 @@ type Server struct {
 	mu          sync.RWMutex
 	clientName  string
 	writeMu     sync.Mutex
-	inFlightMu  sync.Mutex
-	inFlight    map[string]context.CancelFunc
-	inFlightSeq map[string]uint64
-	nextCallSeq uint64
+	inFlightMu       sync.Mutex
+	inFlight         map[string]context.CancelFunc
+	inFlightSeq      map[string]uint64
+	nextCallSeq      uint64
+	onBeforeToolCall func(ctx context.Context, idKey string) // package-internal test seam
 }
 
 func NewServer(svc *orchestrator.Service, version string) *Server {
@@ -302,6 +303,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 							s.unregisterInFlight(key, callSeq)
 							callCancel()
 						}()
+						if s.onBeforeToolCall != nil {
+							s.onBeforeToolCall(callCtx, key)
+						}
 						s.handleToolCall(callCtx, w, r)
 					}(reqCtx, cancel, idKey, seq, req)
 				default:

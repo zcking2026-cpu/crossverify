@@ -50,6 +50,10 @@ type StartIntentParams struct {
 	LeaseTTL      time.Duration
 	Alloc         func() (auditID, attemptID string, err error)
 	SessionExists func(auditID string) bool
+	// PreClaimCheck, when non-nil, is invoked both before acquiring idempotency/ledger.lock
+	// (avoiding directory/lock creation on already-canceled callers) and again after acquiring
+	// the lock prior to ClaimOrReplayStart (avoiding PENDING ledger writes on cancel-while-waiting).
+	PreClaimCheck func() error
 	// CreateSession should persist the new session atomically via Store.SaveNew.
 	CreateSession func(auditID, attemptID string) error
 }
@@ -577,8 +581,18 @@ func (s *IdempotencyStore) ExecuteStartIntent(params StartIntentParams) (StartCl
 	if params.CreateSession == nil {
 		return StartClaimOutcome{}, errors.New("CreateSession callback is nil")
 	}
+	if params.PreClaimCheck != nil {
+		if err := params.PreClaimCheck(); err != nil {
+			return StartClaimOutcome{}, err
+		}
+	}
 	var result StartClaimOutcome
 	err := s.WithStartIntentLock(func(tx *StartIntentTx) error {
+		if params.PreClaimCheck != nil {
+			if err := params.PreClaimCheck(); err != nil {
+				return err
+			}
+		}
 		outcome, err := tx.ClaimOrReplayStart(
 			params.ScopeKey,
 			params.Fingerprint,

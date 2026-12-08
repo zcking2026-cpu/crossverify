@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -685,4 +686,124 @@ func TestIdempotencyStoreConcurrentRace(t *testing.T) {
 	if got := store.ActiveLockCount(); got != 0 {
 		t.Fatalf("store.ActiveLockCount = %d, want 0", got)
 	}
+}
+
+func TestIdempotencyStoreExecuteStartIntentPreClaimCheck(t *testing.T) {
+	// 1. Already-canceled caller aborts before acquiring ledger.lock and creates zero dirs/files.
+	t.Run("pre_lock_cancel_creates_no_idempotency_dir", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		is := NewIdempotencyStore(sessionsDir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		allocCalled := false
+		createCalled := false
+		_, err = is.ExecuteStartIntent(StartIntentParams{
+			ScopeKey:      "pre_lock_cancel_scope",
+			Fingerprint:   "fp_pre_lock",
+			LeaseTTL:      30 * time.Second,
+			PreClaimCheck: ctx.Err,
+			Alloc: func() (string, string, error) {
+				allocCalled = true
+				return "aud_never", "att_never", nil
+			},
+			SessionExists: store.SessionExists,
+			CreateSession: func(string, string) error {
+				createCalled = true
+				return nil
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if allocCalled || createCalled {
+			t.Fatalf("expected alloc/create not called, got alloc=%v create=%v", allocCalled, createCalled)
+		}
+		entries, rerr := os.ReadDir(sessionsDir)
+		if rerr != nil {
+			t.Fatalf("ReadDir: %v", rerr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("pre-lock canceled ExecuteStartIntent created entries in sessionsDir: %v", entries)
+		}
+	})
+
+	// 2. Caller canceled while contending on idempotency/ledger.lock aborts inside the lock
+	// before ClaimOrReplayStart, leaving ledger.json untouched/absent.
+	t.Run("contended_lock_cancel_avoids_ledger_claim", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		store, err := NewStore(sessionsDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		is := NewIdempotencyStore(sessionsDir)
+
+		lockHeld := make(chan struct{})
+		releaseLock := make(chan struct{})
+		holderDone := make(chan error, 1)
+		go func() {
+			holderDone <- is.WithStartIntentLock(func(*StartIntentTx) error {
+				close(lockHeld)
+				<-releaseLock
+				return nil
+			})
+		}()
+		<-lockHeld
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var checkCalls atomic.Int32
+		enteredPreCheck := make(chan struct{})
+		var allocCalled, createCalled atomic.Bool
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := is.ExecuteStartIntent(StartIntentParams{
+				ScopeKey:    "contended_cancel_scope",
+				Fingerprint: "fp_contended",
+				LeaseTTL:    30 * time.Second,
+				PreClaimCheck: func() error {
+					err := ctx.Err()
+					if checkCalls.Add(1) == 1 {
+						close(enteredPreCheck)
+					}
+					return err
+				},
+				Alloc: func() (string, string, error) {
+					allocCalled.Store(true)
+					return "aud_never_2", "att_never_2", nil
+				},
+				SessionExists: store.SessionExists,
+				CreateSession: func(string, string) error {
+					createCalled.Store(true)
+					return nil
+				},
+			})
+			errCh <- e
+		}()
+
+		<-enteredPreCheck
+		cancel()
+		close(releaseLock)
+
+		if herr := <-holderDone; herr != nil {
+			t.Fatalf("holder WithStartIntentLock: %v", herr)
+		}
+		if e := <-errCh; !errors.Is(e, context.Canceled) {
+			t.Fatalf("expected context.Canceled after lock contention, got %v", e)
+		}
+		if got := checkCalls.Load(); got != 2 {
+			t.Fatalf("expected PreClaimCheck invoked twice (pre-lock and in-lock), got %d", got)
+		}
+		if allocCalled.Load() || createCalled.Load() {
+			t.Fatalf("expected alloc/create not called after contended cancel, got alloc=%v create=%v",
+				allocCalled.Load(), createCalled.Load())
+		}
+		if _, statErr := os.Stat(is.Path()); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("contended pre-claim cancel must not create ledger.json, stat err=%v", statErr)
+		}
+	})
 }

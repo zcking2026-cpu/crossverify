@@ -598,9 +598,10 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		scopeKey := normWS + "\x00verify_start\x00" + idempKey
 		fp := computeStartRequestFingerprint(normWS, req)
 		outcome, ierr := rc.idemp.ExecuteStartIntent(session.StartIntentParams{
-			ScopeKey:    scopeKey,
-			Fingerprint: fp,
-			LeaseTTL:    session.DefaultStartLeaseTTL,
+			ScopeKey:      scopeKey,
+			Fingerprint:   fp,
+			LeaseTTL:      session.DefaultStartLeaseTTL,
+			PreClaimCheck: ctx.Err,
 			Alloc: func() (string, string, error) {
 				aid, aerr := session.NewAuditID()
 				if aerr != nil {

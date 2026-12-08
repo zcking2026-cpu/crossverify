@@ -205,6 +205,22 @@ func TestMCPNotificationsCancelledPreClaimAndPostClaim(t *testing.T) {
 		svc, _ := makePhase1MCPService(t, sessDir, eng)
 		srv := NewServer(svc, "2.0.0-phase1")
 
+		// Deterministically synchronize pre-claim cancellation instead of racing disk hashing
+		// against the Serve read loop: wait inside the spawned tools/call goroutine until
+		// notifications/cancelled cancels its context, then proceed to verify zero durable
+		// artifacts or store directories are created.
+		var canceledByNotif atomic.Bool
+		srv.onBeforeToolCall = func(callCtx context.Context, idKey string) {
+			if idKey != `"pre-claim-1"` {
+				return
+			}
+			select {
+			case <-callCtx.Done():
+				canceledByNotif.Store(true)
+			case <-time.After(5 * time.Second):
+			}
+		}
+
 		startReq, err := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      "pre-claim-1",
@@ -246,6 +262,9 @@ func TestMCPNotificationsCancelledPreClaimAndPostClaim(t *testing.T) {
 		defer cancel()
 		if err := srv.Serve(ctx, in, &out); err != nil {
 			t.Fatalf("Serve: %v", err)
+		}
+		if !canceledByNotif.Load() {
+			t.Fatalf("notifications/cancelled did not cancel in-flight pre-claim request context")
 		}
 
 		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
