@@ -111,7 +111,8 @@ Usage:
   crossverify eval [flags]                Run deterministic engineering quality & release-gate benchmarks (12 dimensions)
   crossverify doctor [flags]              Verify config, provider connectivity, policy, host capabilities, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
-  crossverify hook <pre-tool|user-prompt|pre-invocation|post-tool|stop|auto-review-worker|install|git-pre-commit|git-pre-push>  Host lifecycle & Git hooks
+  crossverify hook pre-tool [--format auto|antigravity|codex|claude]  PreToolUse policy gate hook
+  crossverify hook <user-prompt|pre-invocation|post-tool|stop|auto-review-worker|install|git-pre-commit|git-pre-push>  Host lifecycle & Git hooks
   crossverify --help | --version
 `, Version)
 }

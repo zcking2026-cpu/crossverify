@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"crossverify/internal/config"
@@ -528,11 +529,14 @@ func buildIsolatedProspectiveIndex(
 	}
 
 	// 2. Stage ONLY targetPaths from the live worktree into tmpIdx.
+	// Remove deleted paths (including POSIX ENOTDIR when an ancestor directory was replaced by a file)
+	// before adding replacement files so directory<->file transitions succeed cleanly on all OSes.
+	var pathsToAdd []string
 	for _, relSlash := range targetPaths {
 		fullPath := filepath.Join(gctx.repoRoot, filepath.FromSlash(relSlash))
 		info, lerr := os.Lstat(fullPath)
 		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
+			if errors.Is(lerr, os.ErrNotExist) || errors.Is(lerr, syscall.ENOTDIR) {
 				_, rmErr, rmCode, err := runPublishGit(ctx, gctx.repoRoot, tmpIdxPath, gctx.realGitDir, gctx.repoRoot, "update-index", "--force-remove", "--", relSlash)
 				if err != nil {
 					return "", fmt.Errorf("remove deleted path %q from isolated index: %w", relSlash, err)
@@ -547,6 +551,9 @@ func buildIsolatedProspectiveIndex(
 		if info.IsDir() {
 			return "", fmt.Errorf("publication path %q is a directory; specify file paths", relSlash)
 		}
+		pathsToAdd = append(pathsToAdd, relSlash)
+	}
+	for _, relSlash := range pathsToAdd {
 		_, addErr, addCode, err := runPublishGit(ctx, gctx.repoRoot, tmpIdxPath, gctx.realGitDir, gctx.repoRoot, "update-index", "--add", "--replace", "--", relSlash)
 		if err != nil {
 			return "", fmt.Errorf("stage path %q into isolated index: %w", relSlash, err)

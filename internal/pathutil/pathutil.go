@@ -1,11 +1,13 @@
 package pathutil
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
 // CanonicalizeRoot resolves workspaceRoot to an absolute, cleaned, symlink-resolved root path.
@@ -184,7 +186,7 @@ func ResolveWorkspacePath(rawPath, workspaceRoot string, stripModelPunct bool) (
 			return "", "", false, fmt.Errorf("path %q escapes workspace root", rawPath)
 		}
 		return resolved, filepath.ToSlash(rel), false, nil
-	} else if !os.IsNotExist(eerr) {
+	} else if !os.IsNotExist(eerr) && !errors.Is(eerr, syscall.ENOTDIR) {
 		return "", "", false, eerr
 	}
 

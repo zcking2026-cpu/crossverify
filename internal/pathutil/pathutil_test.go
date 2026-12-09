@@ -108,3 +108,20 @@ func TestIsDevNullPath(t *testing.T) {
 	}
 }
 
+func TestResolveWorkspacePathAllowsMissingChildUnderRegularFile(t *testing.T) {
+	root := t.TempDir()
+	// Replace what used to be directory "dir" with a regular file "dir".
+	// On POSIX (Linux/macOS), EvalSymlinks("dir/kept.go") returns syscall.ENOTDIR.
+	if err := os.WriteFile(filepath.Join(root, "dir"), []byte("now a file\n"), 0o600); err != nil {
+		t.Fatalf("write replacement file: %v", err)
+	}
+	_, rel, missing, err := ResolveWorkspacePath("dir/kept.go", root, true)
+	if err != nil {
+		t.Fatalf("ResolveWorkspacePath(dir/kept.go) failed when ancestor is regular file: %v", err)
+	}
+	if !missing || rel != "dir/kept.go" {
+		t.Fatalf("expected missing=true rel=dir/kept.go, got missing=%v rel=%q", missing, rel)
+	}
+}
+
+
