@@ -724,18 +724,16 @@ func BuildUnderstanding(
 	}
 
 	// Filter and normalize focusPaths.
-	rawFocusCount := 0
-	for _, fp := range focusPaths {
-		if strings.TrimSpace(fp) != "" {
-			rawFocusCount++
-		}
-	}
+	// Convention: focusPaths == nil => omitted (scan workspace);
+	// focusPaths != nil && len(safeFocusPaths) == 0 (empty slice, blank entries, dot, outside root, or all denied)
+	// => explicit empty/invalid focus (fail closed with zero scanned files and zero false absence gaps).
+	focusProvided := focusPaths != nil
 	safeFocusPaths, hadSensitiveFocus := normalizeQueryTargetPaths(sb, focusPaths)
 	if hadSensitiveFocus {
 		warnings = appendUniqueWarning(warnings, "filtered sensitive focus path from understanding scope")
 	}
 	hasFocus := len(safeFocusPaths) > 0
-	focusEmptyAfterFilter := rawFocusCount > 0 && len(safeFocusPaths) == 0
+	focusEmptyAfterFilter := focusProvided && len(safeFocusPaths) == 0
 	if focusEmptyAfterFilter {
 		warnings = appendUniqueWarning(warnings, "no valid non-sensitive focus paths remained after filtering")
 	}
@@ -893,7 +891,9 @@ func BuildUnderstanding(
 
 	// Run bounded business workflow analysis (read-only on Sandbox + ProjectKnowledgeGraph).
 	var wfMap *types.BusinessWorkflowMap
-	if !focusEmptyAfterFilter {
+	if focusEmptyAfterFilter {
+		wfMap = AnalyzeBusinessWorkflows(sb, g, focusPaths)
+	} else {
 		wfMap = AnalyzeBusinessWorkflows(sb, g, safeFocusPaths)
 	}
 	codeownersRules := loadCodeownersRules(sb)
@@ -2281,6 +2281,9 @@ func redactProjectUnderstandingCopy(u types.ProjectUnderstanding) types.ProjectU
 		if cp.BusinessWorkflows.ScanCoverage != nil {
 			for k, v := range cp.BusinessWorkflows.ScanCoverage.AbstainedByDetector {
 				cp.BusinessWorkflows.ScanCoverage.AbstainedByDetector[k] = redactText(v)
+			}
+			for i := range cp.BusinessWorkflows.ScanCoverage.SchemaOrInfraPaths {
+				cp.BusinessWorkflows.ScanCoverage.SchemaOrInfraPaths[i] = redactText(cp.BusinessWorkflows.ScanCoverage.SchemaOrInfraPaths[i])
 			}
 		}
 		for i := range cp.BusinessWorkflows.Warnings {

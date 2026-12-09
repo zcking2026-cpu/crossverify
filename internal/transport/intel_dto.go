@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,6 +75,16 @@ type ProjectRequest struct {
 	CostBudgetUSD         float64              `json:"cost_budget_usd,omitempty"`
 	Detail                string               `json:"detail,omitempty"`
 
+	// DeepModeSet records whether deep_mode was explicitly provided (true or false)
+	// in JSON or CLI flags so explicit opt-out can override operator deep_improve_default.
+	DeepModeSet bool `json:"-"`
+	// FocusSpecified records whether focus_paths was explicitly provided (not omitted and
+	// not JSON null), distinct from omitted focus_paths.
+	FocusSpecified bool `json:"-"`
+	// ExplicitEmptyFocus records whether an explicitly supplied focus_paths became empty
+	// after trimming/filtering (e.g. [], [""], ["  "]).
+	ExplicitEmptyFocus bool `json:"-"`
+
 	// useModelExplicitFalse tracks whether JSON decoding or CLI parsing explicitly
 	// supplied `use_model: false` (distinguished from omitted while keeping Go
 	// struct JSON round-trips reflect.DeepEqual-compatible).
@@ -81,39 +92,76 @@ type ProjectRequest struct {
 }
 
 // UnmarshalJSON preserves exact compatibility with ProjectRequest JSON fields while
-// recording whether `use_model: false` was explicitly present in the payload.
+// recording explicit presence for use_model=false, deep_mode, and focus_paths.
 func (r *ProjectRequest) UnmarshalJSON(data []byte) error {
 	type projectRequestAlias ProjectRequest
 	var alias projectRequestAlias
 	if err := json.Unmarshal(data, &alias); err != nil {
 		return err
 	}
-	if !alias.UseModel {
-		var useModelProbe struct {
-			UseModel *bool `json:"use_model"`
-		}
-		if err := json.Unmarshal(data, &useModelProbe); err == nil && useModelProbe.UseModel != nil && !*useModelProbe.UseModel {
+	var probe struct {
+		UseModel   *bool           `json:"use_model"`
+		DeepMode   *bool           `json:"deep_mode"`
+		FocusPaths json.RawMessage `json:"focus_paths"`
+	}
+	if err := json.Unmarshal(data, &probe); err == nil {
+		if !alias.UseModel && probe.UseModel != nil && !*probe.UseModel {
 			alias.useModelExplicitFalse = true
+		}
+		if probe.DeepMode != nil {
+			alias.DeepModeSet = true
+		}
+		rawFocus := bytes.TrimSpace(probe.FocusPaths)
+		if len(rawFocus) > 0 && !bytes.Equal(rawFocus, []byte("null")) {
+			alias.FocusSpecified = true
+			if len(cleanStringList(alias.FocusPaths)) == 0 {
+				alias.ExplicitEmptyFocus = true
+				alias.FocusPaths = []string{}
+			}
 		}
 	}
 	*r = ProjectRequest(alias)
 	return nil
 }
 
-// MarshalJSON preserves explicit `use_model: false` opt-outs across JSON
-// serialization while omitting `use_model` when unset and emitting `true` when enabled.
+// MarshalJSON preserves explicit use_model=false, deep_mode=false, and explicit empty
+// focus_paths=[] across JSON serialization while omitting unset optional fields.
 func (r ProjectRequest) MarshalJSON() ([]byte, error) {
 	type projectRequestAlias ProjectRequest
-	if !r.IsUseModelExplicitFalse() {
+	explicitUseModelFalse := r.IsUseModelExplicitFalse()
+	explicitDeepModeFalse := r.IsDeepModeExplicitFalse()
+	explicitEmptyFocus := r.hasFocusSpecified() && len(r.FocusPaths) == 0
+	if !explicitUseModelFalse && !explicitDeepModeFalse && !explicitEmptyFocus {
 		return json.Marshal(projectRequestAlias(r))
 	}
-	explicitFalse := false
+	var useModelPtr *bool
+	if r.UseModel || explicitUseModelFalse {
+		v := r.UseModel
+		useModelPtr = &v
+	}
+	var deepModePtr *bool
+	if r.DeepMode || explicitDeepModeFalse {
+		v := r.DeepMode
+		deepModePtr = &v
+	}
+	var focusPathsPtr *[]string
+	if len(r.FocusPaths) > 0 {
+		s := r.FocusPaths
+		focusPathsPtr = &s
+	} else if explicitEmptyFocus {
+		s := []string{}
+		focusPathsPtr = &s
+	}
 	return json.Marshal(struct {
 		projectRequestAlias
-		UseModel *bool `json:"use_model"`
+		UseModel   *bool     `json:"use_model,omitempty"`
+		DeepMode   *bool     `json:"deep_mode,omitempty"`
+		FocusPaths *[]string `json:"focus_paths,omitempty"`
 	}{
 		projectRequestAlias: projectRequestAlias(r),
-		UseModel:            &explicitFalse,
+		UseModel:            useModelPtr,
+		DeepMode:            deepModePtr,
+		FocusPaths:          focusPathsPtr,
 	})
 }
 
@@ -132,30 +180,55 @@ func (r ProjectRequest) IsUseModelExplicitFalse() bool {
 	return r.useModelExplicitFalse && !r.UseModel
 }
 
+// SetDeepMode explicitly sets DeepMode and marks DeepModeSet=true so callers
+// (such as CLI flag parsing) can distinguish explicit `--deep=false` from omitted.
+func (r *ProjectRequest) SetDeepMode(v bool) {
+	if r == nil {
+		return
+	}
+	r.DeepMode = v
+	r.DeepModeSet = true
+}
+
+// IsDeepModeExplicitFalse reports whether the caller explicitly specified deep_mode=false.
+func (r ProjectRequest) IsDeepModeExplicitFalse() bool {
+	return r.DeepModeSet && !r.DeepMode
+}
+
+// hasFocusSpecified reports whether focus_paths was explicitly supplied via JSON/CLI flags
+// or a non-nil Go slice, using the same presence rule in MarshalJSON and normalization.
+func (r ProjectRequest) hasFocusSpecified() bool {
+	return r.FocusSpecified || r.ExplicitEmptyFocus || r.FocusPaths != nil
+}
+
 // ProjectResponse is returned by both MCP `verify_project` and CLI `crossverify project`.
 type ProjectResponse struct {
-	Action              string                         `json:"action"`
-	WorkspaceHash       string                         `json:"workspace_hash,omitempty"`
-	WorkflowPlan        *types.EffectiveWorkflowPlan   `json:"workflow_plan,omitempty"`
-	GraphSummary        *types.KnowledgeGraphSummary   `json:"graph_summary,omitempty"`
-	QueryResult         *types.GraphQueryResult        `json:"query_result,omitempty"`
-	Understanding       *types.ProjectUnderstanding    `json:"understanding,omitempty"`
-	Opportunities       []types.DiscoveryOpportunity   `json:"opportunities,omitempty"`
-	EvolutionRisks      []types.DiscoveryOpportunity   `json:"evolution_risks,omitempty"`
-	DiscoverySummary          *types.DiscoveryRankingSummary  `json:"discovery_summary,omitempty"`
-	SuppressedRecommendations []types.SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
-	Impact                    *types.SystemImpactReport       `json:"impact,omitempty"`
-	Improvement               *types.ImprovementReport        `json:"improvement,omitempty"`
-	KnowledgeQuality          *types.KnowledgeQualityReport   `json:"knowledge_quality,omitempty"`
-	ModelReasoning            *types.ModelReasoningSummary    `json:"model_reasoning,omitempty"`
-	ReasoningTrace      []types.ReasoningLayerRecord   `json:"reasoning_trace,omitempty"`
-	DeveloperSummary    *types.EngineeringSummary      `json:"developer_summary,omitempty"`
-	InvalidatedScope    string                         `json:"invalidated_scope,omitempty"`
-	CostLedgerPreserved bool                           `json:"cost_ledger_preserved,omitempty"`
-	CostLedger          *types.CostLedgerSnapshot      `json:"cost_ledger,omitempty"`
-	EstimatedCostUSD    *float64                       `json:"estimated_cost_usd,omitempty"`
-	Warnings            []string                       `json:"warnings,omitempty"`
-	NextAction          string                         `json:"next_action,omitempty"`
+	Action                     string                           `json:"action"`
+	WorkspaceHash              string                           `json:"workspace_hash,omitempty"`
+	WorkflowPlan               *types.EffectiveWorkflowPlan     `json:"workflow_plan,omitempty"`
+	GraphSummary               *types.KnowledgeGraphSummary     `json:"graph_summary,omitempty"`
+	QueryResult                *types.GraphQueryResult          `json:"query_result,omitempty"`
+	Understanding              *types.ProjectUnderstanding      `json:"understanding,omitempty"`
+	Opportunities              []types.DiscoveryOpportunity     `json:"opportunities,omitempty"`
+	EvolutionRisks             []types.DiscoveryOpportunity     `json:"evolution_risks,omitempty"`
+	DiscoverySummary           *types.DiscoveryRankingSummary   `json:"discovery_summary,omitempty"`
+	SuppressedRecommendations  []types.SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
+	Impact                     *types.SystemImpactReport        `json:"impact,omitempty"`
+	Improvement                *types.ImprovementReport         `json:"improvement,omitempty"`
+	KnowledgeQuality           *types.KnowledgeQualityReport    `json:"knowledge_quality,omitempty"`
+	ModelReasoning             *types.ModelReasoningSummary     `json:"model_reasoning,omitempty"`
+	ReasoningTrace             []types.ReasoningLayerRecord     `json:"reasoning_trace,omitempty"`
+	DeveloperSummary           *types.EngineeringSummary        `json:"developer_summary,omitempty"`
+	ReasoningStatus            types.ReasoningExecutionStatus   `json:"reasoning_status,omitempty"`
+	ReasoningStatusLabel       string                           `json:"reasoning_status_label,omitempty"`
+	ReasoningStatusExplanation string                           `json:"reasoning_status_explanation,omitempty"`
+	DeeperReasoningHint        string                           `json:"deeper_reasoning_hint,omitempty"`
+	InvalidatedScope           string                           `json:"invalidated_scope,omitempty"`
+	CostLedgerPreserved        bool                             `json:"cost_ledger_preserved,omitempty"`
+	CostLedger                 *types.CostLedgerSnapshot        `json:"cost_ledger,omitempty"`
+	EstimatedCostUSD           *float64                         `json:"estimated_cost_usd,omitempty"`
+	Warnings                   []string                         `json:"warnings,omitempty"`
+	NextAction                 string                           `json:"next_action,omitempty"`
 }
 
 // NormalizeAndValidateProjectRequest is the single shared validator and normalizer
@@ -261,7 +334,24 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 	out.ProposedChange = strings.TrimSpace(req.ProposedChange)
 	out.Paths = cleanStringList(req.Paths)
 	out.TargetPaths = cleanStringList(req.TargetPaths)
-	out.FocusPaths = cleanStringList(req.FocusPaths)
+	cleanedFocus := cleanStringList(req.FocusPaths)
+	if req.hasFocusSpecified() {
+		out.FocusSpecified = true
+		if len(cleanedFocus) == 0 {
+			out.FocusPaths = []string{}
+			out.ExplicitEmptyFocus = true
+		} else {
+			out.FocusPaths = cleanedFocus
+			out.ExplicitEmptyFocus = false
+		}
+	} else {
+		out.FocusPaths = nil
+		out.FocusSpecified = false
+		out.ExplicitEmptyFocus = false
+	}
+	if out.DeepMode {
+		out.DeepModeSet = true
+	}
 	out.Models = cleanStringList(req.Models)
 	out.VerifyContent = cloneBoolPtr(req.VerifyContent)
 	out.IncludeEvolutionRisks = cloneBoolPtr(req.IncludeEvolutionRisks)

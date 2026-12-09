@@ -146,6 +146,7 @@ func CloneAlternativeEvaluation(src *AlternativeEvaluation) *AlternativeEvaluati
 	dst.HiddenDependencies = CloneStringSlice(src.HiddenDependencies)
 	dst.LongTermConsequences = CloneStringSlice(src.LongTermConsequences)
 	dst.UnresolvedUncertainties = CloneStringSlice(src.UnresolvedUncertainties)
+	dst.ExistingAlternativesConsidered = CloneStringSlice(src.ExistingAlternativesConsidered)
 	return &dst
 }
 
@@ -176,12 +177,19 @@ func CloneDecisionBrief(src *DecisionBrief) *DecisionBrief {
 			dst.TradeoffComparison[i] = CloneDimensionComparisonRow(row)
 		}
 	}
+	if src.JudgmentComparison != nil {
+		dst.JudgmentComparison = make([]DimensionComparisonRow, len(src.JudgmentComparison))
+		for i, row := range src.JudgmentComparison {
+			dst.JudgmentComparison[i] = CloneDimensionComparisonRow(row)
+		}
+	}
 	dst.SupportingEvidence = CloneStringSlice(src.SupportingEvidence)
 	dst.Advantages = CloneStringSlice(src.Advantages)
 	dst.Disadvantages = CloneStringSlice(src.Disadvantages)
 	dst.HiddenDependencies = CloneStringSlice(src.HiddenDependencies)
 	dst.LongTermConsequences = CloneStringSlice(src.LongTermConsequences)
 	dst.AcceptedRecommendations = CloneStringSlice(src.AcceptedRecommendations)
+	dst.AcceptedRecommendationReasons = CloneStringMap(src.AcceptedRecommendationReasons)
 	dst.RejectedAlternatives = CloneStringSlice(src.RejectedAlternatives)
 	dst.RejectedAlternativeReasons = CloneStringMap(src.RejectedAlternativeReasons)
 	dst.UnresolvedUncertainties = CloneStringSlice(src.UnresolvedUncertainties)
@@ -382,6 +390,13 @@ func CloneTaskWorkflowCoordination(src *TaskWorkflowCoordination) *TaskWorkflowC
 	return &dst
 }
 
+// CloneTaskApprovalRecord returns a deep copy of src.
+func CloneTaskApprovalRecord(src TaskApprovalRecord) TaskApprovalRecord {
+	dst := src
+	dst.ScopeFiles = CloneStringSlice(src.ScopeFiles)
+	return dst
+}
+
 // CloneImprovementTask returns a deep copy of src.
 func CloneImprovementTask(src ImprovementTask) ImprovementTask {
 	dst := src
@@ -389,6 +404,7 @@ func CloneImprovementTask(src ImprovementTask) ImprovementTask {
 	dst.DependsOnTaskIDs = CloneStringSlice(src.DependsOnTaskIDs)
 	dst.AffectedFiles = CloneStringSlice(src.AffectedFiles)
 	dst.AcceptedSolutionKeys = CloneStringSlice(src.AcceptedSolutionKeys)
+	dst.OriginScopeFiles = CloneStringSlice(src.OriginScopeFiles)
 	dst.VerifyCommandIDs = CloneStringSlice(src.VerifyCommandIDs)
 	dst.BaselineFileHashes = CloneStringMap(src.BaselineFileHashes)
 	dst.BaselineMetadataHashes = CloneStringMap(src.BaselineMetadataHashes)
@@ -716,6 +732,7 @@ func CloneWorkflowScanCoverage(src *WorkflowScanCoverage) *WorkflowScanCoverage 
 	dst.ScannedByLanguage = cloneStringIntMap(src.ScannedByLanguage)
 	dst.ParseFailuresByLanguage = cloneStringIntMap(src.ParseFailuresByLanguage)
 	dst.AbstainedByDetector = CloneStringMap(src.AbstainedByDetector)
+	dst.SchemaOrInfraPaths = CloneStringSlice(src.SchemaOrInfraPaths)
 	return &dst
 }
 
@@ -855,11 +872,33 @@ func CloneProposalAdjudications(src []ProposalAdjudication) []ProposalAdjudicati
 	return dst
 }
 
+// CloneFilteredOpportunityDecision returns a deep copy of src.
+func CloneFilteredOpportunityDecision(src FilteredOpportunityDecision) FilteredOpportunityDecision {
+	dst := src
+	dst.ReasonCodes = CloneStringSlice(src.ReasonCodes)
+	dst.OverlappingRefs = CloneStringSlice(src.OverlappingRefs)
+	return dst
+}
+
+// CloneFilteredOpportunityDecisions returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneFilteredOpportunityDecisions(src []FilteredOpportunityDecision) []FilteredOpportunityDecision {
+	if src == nil {
+		return nil
+	}
+	dst := make([]FilteredOpportunityDecision, len(src))
+	for i, item := range src {
+		dst[i] = CloneFilteredOpportunityDecision(item)
+	}
+	return dst
+}
+
 // CloneImprovementItem returns a deep copy of src.
 func CloneImprovementItem(src ImprovementItem) ImprovementItem {
 	dst := src
 	dst.EvidenceRefs = CloneStringSlice(src.EvidenceRefs)
 	dst.Alternatives = CloneStringSlice(src.Alternatives)
+	dst.OverlappingCapabilityRefs = CloneStringSlice(src.OverlappingCapabilityRefs)
+	dst.JudgmentFlags = CloneStringSlice(src.JudgmentFlags)
 	dst.PotentialSideEffects = CloneStringSlice(src.PotentialSideEffects)
 	dst.RelatedIDs = CloneStringSlice(src.RelatedIDs)
 	return dst
@@ -884,6 +923,7 @@ func CloneImprovementReport(src ImprovementReport) ImprovementReport {
 		}
 	}
 	dst.RankingSummary = CloneDiscoveryRankingSummary(src.RankingSummary)
+	dst.FilteredOpportunities = CloneFilteredOpportunityDecisions(src.FilteredOpportunities)
 	dst.DeepModeStages = CloneDeepImproveStageStatuses(src.DeepModeStages)
 	dst.ModelDisagreements = CloneModelDisagreements(src.ModelDisagreements)
 	dst.PrimaryAdjudications = CloneProposalAdjudications(src.PrimaryAdjudications)
@@ -950,6 +990,8 @@ func CloneDiscoveryOpportunity(src DiscoveryOpportunity) DiscoveryOpportunity {
 	dst.Alternatives = CloneStringSlice(src.Alternatives)
 	dst.PotentialSideEffects = CloneStringSlice(src.PotentialSideEffects)
 	dst.Assumptions = CloneStringSlice(src.Assumptions)
+	dst.OverlappingCapabilityRefs = CloneStringSlice(src.OverlappingCapabilityRefs)
+	dst.JudgmentFlags = CloneStringSlice(src.JudgmentFlags)
 	return dst
 }
 
@@ -959,6 +1001,7 @@ func CloneDiscoveryRankingSummary(src *DiscoveryRankingSummary) *DiscoveryRankin
 		return nil
 	}
 	cp := *src
+	cp.FilteredOpportunities = CloneFilteredOpportunityDecisions(src.FilteredOpportunities)
 	return &cp
 }
 

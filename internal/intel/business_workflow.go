@@ -3,6 +3,7 @@ package intel
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -11,11 +12,12 @@ import (
 )
 
 const (
-	maxWorkflowScanFiles     = 250
-	maxWorkflowFileBytes     = 256 * 1024
-	maxWorkflowTraversalHops = 3
-	maxWorkflowItems         = 30
-	maxWorkflowGaps          = 25
+	maxWorkflowScanFiles        = 250
+	maxWorkflowFileBytes        = 256 * 1024
+	maxWorkflowTraversalHops    = 3
+	maxWorkflowItems            = 30
+	maxWorkflowGaps             = 25
+	maxWorkflowSchemaInfraPaths = 25
 )
 
 type wfBranchFrame struct {
@@ -123,8 +125,25 @@ type wfFuncFact struct {
 	HasAsyncBoundary        bool
 	HasExternalServiceCall  bool
 	HasAmbiguousControlFlow bool
+	HasORMHook              bool
+	HasDIContainer          bool
+	HasEventDrivenBoundary  bool
+	HasFrameworkLifecycle   bool
+	HasDynamicRouting       bool
+	HasCrossLangTransaction bool
+	ExtraBoundaries         map[string]bool
 	FromGoAST               bool
 	Stale                   bool
+}
+
+func (ff *wfFuncFact) addBoundaryTag(tag string) {
+	if ff == nil || strings.TrimSpace(tag) == "" {
+		return
+	}
+	if ff.ExtraBoundaries == nil {
+		ff.ExtraBoundaries = map[string]bool{}
+	}
+	ff.ExtraBoundaries[tag] = true
 }
 
 type wfEnumFact struct {
@@ -188,33 +207,44 @@ type goPackageInfo struct {
 }
 
 type wfWorkspaceState struct {
-	coverageIncomplete      bool
-	scannedFiles            int
-	staleFiles              map[string]bool
-	fileLineCounts          map[string]int
-	funcsByKey              map[string]*wfFuncFact
-	funcsByName             map[string][]*wfFuncFact
-	funcsByModuleName       map[string][]*wfFuncFact
-	entities                []*wfEntityFact
-	enums                   []*wfEnumFact
-	transitions             []wfTransitionFact
-	interfaceTypes          map[string]bool
-	pkgInterfaces           map[string]map[string]bool
-	goPackages              map[string]*goPackageInfo
-	abstained               map[string]bool
-	abstainedReasons        map[string]string
-	warnings                []string
-	nextBranchGroupID       int
-	scannedByLanguage       map[string]int
-	parseFailuresTotal      int
-	parseFailuresByLang     map[string]int
-	unresolvedCallSiteCount int
-	interfaceCallCount      int
-	dynamicCallCount        int
-	asyncBoundaryCount      int
-	externalServiceCount    int
-	truncatedChainCount     int
-	outputTruncated         bool
+	coverageIncomplete             bool
+	otherCoverageIncomplete        bool
+	hasUninspectedSchemaOrInfra    bool
+	schemaOrInfraMayAffectWorkflow bool
+	scannedFiles                   int
+	staleFiles                     map[string]bool
+	fileLineCounts                 map[string]int
+	funcsByKey                     map[string]*wfFuncFact
+	funcsByName                    map[string][]*wfFuncFact
+	funcsByModuleName              map[string][]*wfFuncFact
+	entities                       []*wfEntityFact
+	enums                          []*wfEnumFact
+	transitions                    []wfTransitionFact
+	interfaceTypes                 map[string]bool
+	qualifiedInterfaces            map[string]bool
+	pkgQualifiedInterfaces         map[string]map[string]bool
+	pkgInterfaces                  map[string]map[string]bool
+	goPackages                     map[string]*goPackageInfo
+	moduleHasORMHook               map[string]bool
+	moduleHasEventDriven           map[string]bool
+	moduleHasFrameworkLifecycle    map[string]bool
+	moduleHasDynamicRouting        map[string]bool
+	moduleHasDIContainer           map[string]bool
+	moduleHasCrossLangTx           map[string]bool
+	abstained                      map[string]bool
+	abstainedReasons               map[string]string
+	warnings                       []string
+	nextBranchGroupID              int
+	scannedByLanguage              map[string]int
+	parseFailuresTotal             int
+	parseFailuresByLang            map[string]int
+	unresolvedCallSiteCount        int
+	interfaceCallCount             int
+	dynamicCallCount               int
+	asyncBoundaryCount             int
+	externalServiceCount           int
+	truncatedChainCount            int
+	outputTruncated                bool
 }
 
 func (st *wfWorkspaceState) allocBranchGroupID() int {
@@ -249,15 +279,66 @@ func (st *wfWorkspaceState) abstainReason(detector, reason string) {
 		st.abstained = map[string]bool{}
 	}
 	st.abstained[detector] = true
+	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return
 	}
 	if st.abstainedReasons == nil {
 		st.abstainedReasons = map[string]string{}
 	}
-	if existing, ok := st.abstainedReasons[detector]; !ok || existing == "" {
+	existing := strings.TrimSpace(st.abstainedReasons[detector])
+	if existing == "" {
 		st.abstainedReasons[detector] = reason
+		return
 	}
+	parts := strings.Split(existing, ",")
+	for _, p := range parts {
+		if strings.TrimSpace(p) == reason {
+			return
+		}
+	}
+	parts = append(parts, reason)
+	sort.Strings(parts)
+	st.abstainedReasons[detector] = strings.Join(parts, ",")
+}
+
+func (st *wfWorkspaceState) incompleteCoverageReason() string {
+	if st.schemaOrInfraMayAffectWorkflow {
+		if !st.otherCoverageIncomplete {
+			return "schema_or_infra_may_affect_workflow"
+		}
+		return "incomplete_coverage,schema_or_infra_may_affect_workflow"
+	}
+	return "incomplete_coverage"
+}
+
+func (st *wfWorkspaceState) addQualifiedInterface(pkgOrMod, ifaceName string) {
+	pkgOrMod = strings.TrimSpace(pkgOrMod)
+	ifaceName = strings.TrimSpace(ifaceName)
+	if pkgOrMod == "" || ifaceName == "" {
+		return
+	}
+	if st.qualifiedInterfaces == nil {
+		st.qualifiedInterfaces = map[string]bool{}
+	}
+	st.qualifiedInterfaces[pkgOrMod+"."+ifaceName] = true
+	if st.pkgQualifiedInterfaces == nil {
+		st.pkgQualifiedInterfaces = map[string]map[string]bool{}
+	}
+	if st.pkgQualifiedInterfaces[pkgOrMod] == nil {
+		st.pkgQualifiedInterfaces[pkgOrMod] = map[string]bool{}
+	}
+	st.pkgQualifiedInterfaces[pkgOrMod][ifaceName] = true
+}
+
+func (st *wfWorkspaceState) markModuleFlag(m *map[string]bool, mod string) {
+	if strings.TrimSpace(mod) == "" {
+		return
+	}
+	if *m == nil {
+		*m = map[string]bool{}
+	}
+	(*m)[mod] = true
 }
 
 func (st *wfWorkspaceState) recordParseFailure(lang string) {
@@ -307,21 +388,327 @@ func isWorkflowCodeFile(relPath string) bool {
 	}
 }
 
-func isUnsupportedWorkflowCodeFile(relPath string) bool {
+// unsupportedRuntimeLanguageExts enumerates non-Go/TS/JS/Python runtime source file
+// extensions. Every legacy runtime extension from isUnsupportedWorkflowCodeFile is preserved
+// here and strictly disjoint from schemaOrInfraFileExts.
+var unsupportedRuntimeLanguageExts = map[string]bool{
+	".java": true, ".kt": true, ".kts": true, ".scala": true, ".groovy": true,
+	".rs": true, ".rb": true, ".cs": true, ".fs": true, ".vb": true, ".php": true,
+	".swift": true, ".m": true, ".mm": true, ".c": true, ".cc": true, ".cpp": true, ".cxx": true,
+	".h": true, ".hh": true, ".hpp": true, ".hxx": true,
+	".ex": true, ".exs": true, ".erl": true, ".hrl": true, ".hs": true, ".clj": true, ".cljs": true,
+	".lua": true, ".r": true, ".jl": true, ".dart": true, ".zig": true, ".nim": true,
+	".pl": true, ".pm": true,
+	".vue": true, ".svelte": true, ".astro": true, ".sol": true,
+}
+
+// schemaOrInfraFileExts enumerates schema, IDL, infrastructure-as-code, and shell script
+// extensions separated from runtime languages so declarative schema/IDL files cap epistemic
+// tiers below CONFIRMED without causing a blind global abstention cliff on Go/TS/Python code.
+var schemaOrInfraFileExts = map[string]bool{
+	".sql": true, ".proto": true, ".graphql": true, ".gql": true,
+	".sh": true, ".bash": true, ".zsh": true, ".ps1": true,
+	".tf": true, ".hcl": true, ".prisma": true,
+}
+
+var executableInfraScriptExts = map[string]bool{
+	".sh": true, ".bash": true, ".zsh": true, ".ps1": true,
+}
+
+var (
+	// wfSQLTriggerOrProcRe matches executable SQL routine/trigger headers after comment stripping
+	// and string-interior masking (e.g. CREATE DEFINER='root'@'localhost' TRIGGER,
+	// CREATE [OR REPLACE] [TEMP|TEMPORARY] FUNCTION, CREATE [OR REPLACE] PROCEDURE,
+	// CREATE [CONSTRAINT|EVENT] TRIGGER, CREATE [OR ALTER] PROCEDURE|FUNCTION|TRIGGER).
+	wfSQLTriggerOrProcRe = regexp.MustCompile(
+		`(?i)\bCREATE\s+` +
+			`(?:(?:` +
+			`OR\s+(?:REPLACE|ALTER)` +
+			`|DEFINER\s*=\s*(?:CURRENT_USER(?:\s*\(\s*\))?|(?:(?:'[^']*'|` + "`[^`]*`" + `|"[^"]*"|[A-Za-z0-9_.%$-]+)(?:\s*@\s*(?:'[^']*'|` + "`[^`]*`" + `|"[^"]*"|[A-Za-z0-9_.%$-]+))?))` +
+			`|TEMP(?:ORARY)?` +
+			`|CONSTRAINT` +
+			`|EVENT` +
+			`|AGGREGATE` +
+			`|(?:NON)?EDITIONABLE` +
+			`|SECURE` +
+			`|EXTERNAL` +
+			`)\s+)*` +
+			`(?:TRIGGER|FUNCTION|PROCEDURE)\b`,
+	)
+	// wfSQLDoBlockRe matches PostgreSQL anonymous DO code blocks (DO $$ ... $$, DO $tag$ ... $tag$, DO '...', DO LANGUAGE ...).
+	wfSQLDoBlockRe = regexp.MustCompile(
+		`(?i)(?:^|[^A-Za-z0-9_$.])DO\s+(?:LANGUAGE\s+(?:'[^']*'|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*)\s+)?(?:\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$|[Ee]?')`,
+	)
+)
+
+func isUnsupportedRuntimeLanguageFile(relPath string) bool {
 	ext := strings.ToLower(path.Ext(normalizeSlashPath(relPath)))
-	switch ext {
-	case ".java", ".kt", ".kts", ".scala", ".groovy",
-		".rs", ".rb", ".cs", ".fs", ".vb", ".php",
-		".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
-		".sql", ".proto", ".graphql", ".gql",
-		".ex", ".exs", ".erl", ".hrl", ".hs", ".clj", ".cljs",
-		".lua", ".r", ".jl", ".dart", ".zig", ".nim",
-		".pl", ".pm", ".sh", ".bash", ".zsh", ".ps1",
-		".vue", ".svelte", ".astro", ".sol":
-		return true
-	default:
+	return unsupportedRuntimeLanguageExts[ext]
+}
+
+func isSchemaOrInfraFile(relPath string) bool {
+	ext := strings.ToLower(path.Ext(normalizeSlashPath(relPath)))
+	return schemaOrInfraFileExts[ext]
+}
+
+func isExecutableInfraScriptFile(relPath string) bool {
+	ext := strings.ToLower(path.Ext(normalizeSlashPath(relPath)))
+	return executableInfraScriptExts[ext]
+}
+
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func matchSQLDollarQuoteTag(s []byte, i int) (string, bool) {
+	if i >= len(s) || s[i] != '$' {
+		return "", false
+	}
+	if i > 0 && isSQLIdentByte(s[i-1]) {
+		return "", false
+	}
+	j := i + 1
+	if j < len(s) && s[j] == '$' {
+		return "$$", true
+	}
+	if j >= len(s) || !((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || s[j] == '_') {
+		return "", false
+	}
+	j++
+	for j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9') || s[j] == '_') {
+		j++
+	}
+	if j < len(s) && s[j] == '$' {
+		return string(s[i : j+1]), true
+	}
+	return "", false
+}
+
+// stripSQLComments removes single-line (`-- ...`) and ordinary block (`/* ... */`, including nested)
+// SQL comments while unwrapping MySQL executable comments (`/*! ... */`, `/*!50003 ... */`) and
+// preserving single-quoted string literals (`'...'`, `E'...'`), quoted identifiers
+// (`"..."`, `` `...` ``), and PostgreSQL dollar-quoted strings.
+func stripSQLComments(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(data))
+	n := len(data)
+	execCommentDepth := 0
+	for i := 0; i < n; {
+		b := data[i]
+		if b == '-' && i+1 < n && data[i+1] == '-' {
+			i += 2
+			for i < n && data[i] != '\n' {
+				i++
+			}
+			if i < n && data[i] == '\n' {
+				out.WriteByte('\n')
+				i++
+			} else {
+				out.WriteByte(' ')
+			}
+			continue
+		}
+		if b == '/' && i+1 < n && data[i+1] == '*' {
+			if i+2 < n && data[i+2] == '!' {
+				// MySQL executable/versioned comment (`/*! ... */` or `/*!50003 ... */`):
+				// unwrap the opening marker + optional version digits into a space so SQL
+				// tokens inside (such as mysqldump triggers/functions) remain visible, while
+				// continuing to parse quotes and ordinary comments inside.
+				i += 3
+				for i < n && data[i] >= '0' && data[i] <= '9' {
+					i++
+				}
+				execCommentDepth++
+				out.WriteByte(' ')
+				continue
+			}
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if data[i] == '/' && i+1 < n && data[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if data[i] == '*' && i+1 < n && data[i+1] == '/' {
+					depth--
+					i += 2
+					continue
+				}
+				i++
+			}
+			out.WriteByte(' ')
+			continue
+		}
+		if execCommentDepth > 0 && b == '*' && i+1 < n && data[i+1] == '/' {
+			execCommentDepth--
+			out.WriteByte(' ')
+			i += 2
+			continue
+		}
+		if b == '\'' {
+			escapeBackslash := i > 0 && (data[i-1] == 'E' || data[i-1] == 'e') && (i == 1 || !isSQLIdentByte(data[i-2]))
+			out.WriteByte(b)
+			i++
+			for i < n {
+				c := data[i]
+				out.WriteByte(c)
+				if escapeBackslash && c == '\\' && i+1 < n {
+					i++
+					out.WriteByte(data[i])
+					i++
+					continue
+				}
+				if c == '\'' {
+					if i+1 < n && data[i+1] == '\'' {
+						out.WriteByte(data[i+1])
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if b == '"' || b == '`' {
+			quote := b
+			out.WriteByte(b)
+			i++
+			for i < n {
+				c := data[i]
+				out.WriteByte(c)
+				if c == quote {
+					if i+1 < n && data[i+1] == quote {
+						out.WriteByte(data[i+1])
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if b == '$' {
+			if tag, ok := matchSQLDollarQuoteTag(data, i); ok {
+				out.WriteString(tag)
+				i += len(tag)
+				for i < n {
+					if data[i] == '$' && i+len(tag) <= n && string(data[i:i+len(tag)]) == tag {
+						out.WriteString(tag)
+						i += len(tag)
+						break
+					}
+					out.WriteByte(data[i])
+					i++
+				}
+				continue
+			}
+		}
+		out.WriteByte(b)
+		i++
+	}
+	return out.String()
+}
+
+// blankSQLStringInteriors empties the interior of single-quoted and dollar-quoted literals
+// while preserving their outer delimiters so headers like `DO '...'`, `DO $$ ... $$`, and
+// `CREATE DEFINER='root'@'localhost' TRIGGER` still match while prose inside string literals
+// does not falsely classify declarative DDL as executable routines.
+func blankSQLStringInteriors(sql string) string {
+	if sql == "" {
+		return ""
+	}
+	data := []byte(sql)
+	var out strings.Builder
+	out.Grow(len(data))
+	n := len(data)
+	for i := 0; i < n; {
+		b := data[i]
+		if b == '\'' {
+			escapeBackslash := i > 0 && (data[i-1] == 'E' || data[i-1] == 'e') && (i == 1 || !isSQLIdentByte(data[i-2]))
+			out.WriteByte('\'')
+			i++
+			for i < n {
+				c := data[i]
+				if escapeBackslash && c == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if c == '\'' {
+					if i+1 < n && data[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			out.WriteByte('\'')
+			continue
+		}
+		if b == '"' || b == '`' {
+			quote := b
+			out.WriteByte(b)
+			i++
+			for i < n {
+				c := data[i]
+				out.WriteByte(c)
+				if c == quote {
+					if i+1 < n && data[i+1] == quote {
+						out.WriteByte(data[i+1])
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if b == '$' {
+			if tag, ok := matchSQLDollarQuoteTag(data, i); ok {
+				out.WriteString(tag)
+				i += len(tag)
+				for i < n {
+					if data[i] == '$' && i+len(tag) <= n && string(data[i:i+len(tag)]) == tag {
+						i += len(tag)
+						break
+					}
+					i++
+				}
+				out.WriteString(tag)
+				continue
+			}
+		}
+		out.WriteByte(b)
+		i++
+	}
+	return out.String()
+}
+
+func sqlContainsWorkflowTriggerOrProc(data []byte) bool {
+	if len(data) == 0 {
 		return false
 	}
+	stripped := stripSQLComments(data)
+	if strings.TrimSpace(stripped) == "" {
+		return false
+	}
+	masked := blankSQLStringInteriors(stripped)
+	return wfSQLTriggerOrProcRe.MatchString(masked) || wfSQLDoBlockRe.MatchString(masked)
+}
+
+func isUnsupportedWorkflowCodeFile(relPath string) bool {
+	return isUnsupportedRuntimeLanguageFile(relPath)
 }
 
 func workflowFileLanguage(relPath string) string {
@@ -415,7 +802,11 @@ func AnalyzeBusinessWorkflows(
 		}
 	}
 
-	if len(focusPaths) > 0 && len(safeFocus) == 0 {
+	// Convention: focusPaths == nil => omitted (scan workspace);
+	// focusPaths != nil && len(safeFocus) == 0 (empty slice, blank entries, dot, outside root, or all denied)
+	// => explicit empty/invalid focus: fail closed with FocusInvalidOrEmpty=true, CoverageIncomplete=true, 0 files scanned.
+	if focusPaths != nil && len(safeFocus) == 0 {
+		cov.FocusInvalidOrEmpty = true
 		cov.SkippedByDenyCount = sensitiveFocusCount + g.PurgedDeniedCount + unpurgedSensitiveInGraph
 		res.CoverageIncomplete = true
 		res.Warnings = appendUniqueWarning(res.Warnings, "no valid non-sensitive focus paths remained after filtering")
@@ -423,18 +814,26 @@ func AnalyzeBusinessWorkflows(
 	}
 
 	st := &wfWorkspaceState{
-		staleFiles:          map[string]bool{},
-		fileLineCounts:      map[string]int{},
-		funcsByKey:          map[string]*wfFuncFact{},
-		funcsByName:         map[string][]*wfFuncFact{},
-		funcsByModuleName:   map[string][]*wfFuncFact{},
-		interfaceTypes:      map[string]bool{},
-		pkgInterfaces:       map[string]map[string]bool{},
-		goPackages:          map[string]*goPackageInfo{},
-		abstained:           map[string]bool{},
-		abstainedReasons:    map[string]string{},
-		scannedByLanguage:   map[string]int{},
-		parseFailuresByLang: map[string]int{},
+		staleFiles:                  map[string]bool{},
+		fileLineCounts:              map[string]int{},
+		funcsByKey:                  map[string]*wfFuncFact{},
+		funcsByName:                 map[string][]*wfFuncFact{},
+		funcsByModuleName:           map[string][]*wfFuncFact{},
+		interfaceTypes:              map[string]bool{},
+		qualifiedInterfaces:         map[string]bool{},
+		pkgQualifiedInterfaces:      map[string]map[string]bool{},
+		pkgInterfaces:               map[string]map[string]bool{},
+		goPackages:                  map[string]*goPackageInfo{},
+		moduleHasORMHook:            map[string]bool{},
+		moduleHasEventDriven:        map[string]bool{},
+		moduleHasFrameworkLifecycle: map[string]bool{},
+		moduleHasDynamicRouting:     map[string]bool{},
+		moduleHasDIContainer:        map[string]bool{},
+		moduleHasCrossLangTx:        map[string]bool{},
+		abstained:                   map[string]bool{},
+		abstainedReasons:            map[string]string{},
+		scannedByLanguage:           map[string]int{},
+		parseFailuresByLang:         map[string]int{},
 	}
 
 	if !g.Complete || !g.AuthoritativeEnumeration || g.HintOnly || g.DenyPolicyDigest != sb.DenyPolicyDigest() {
@@ -443,6 +842,14 @@ func AnalyzeBusinessWorkflows(
 	for _, n := range g.Nodes {
 		if n.Kind == types.NodeDataModel && strings.EqualFold(n.Metadata["type_kind"], "interface") && isSafeGraphNode(sb, n) {
 			st.interfaceTypes[n.Name] = true
+			if pkgName := strings.TrimSpace(n.Metadata["package"]); pkgName != "" {
+				st.addQualifiedInterface(pkgName, n.Name)
+			}
+			if modDir := normalizeSlashPath(n.Module); modDir != "" && modDir != "." {
+				if base := path.Base(modDir); base != "" && base != "." {
+					st.addQualifiedInterface(base, n.Name)
+				}
+			}
 		}
 	}
 
@@ -497,14 +904,32 @@ func AnalyzeBusinessWorkflows(
 	}
 
 	eligibleCode := map[string]bool{}
+	var schemaOrInfraPaths []string
 	candKeys := make([]string, 0, len(allCandidates))
 	for p := range allCandidates {
 		candKeys = append(candKeys, p)
 	}
 	sort.Strings(candKeys)
 	for _, norm := range candKeys {
-		if isUnsupportedWorkflowCodeFile(norm) {
+		if isUnsupportedRuntimeLanguageFile(norm) {
 			cov.UnsupportedLanguageFileCount++
+			continue
+		}
+		if isSchemaOrInfraFile(norm) {
+			cov.SchemaOrInfraFileCount++
+			cov.HasUninspectedSchemaOrInfra = true
+			if len(schemaOrInfraPaths) < maxWorkflowSchemaInfraPaths {
+				schemaOrInfraPaths = append(schemaOrInfraPaths, norm)
+			}
+			ext := strings.ToLower(path.Ext(norm))
+			if isExecutableInfraScriptFile(norm) {
+				cov.SchemaOrInfraMayAffectWorkflow = true
+			} else if ext == ".sql" {
+				sqlBytes, _, _, sqlTooLarge, sqlErr := sb.ReadWorkspaceBytesLimited(norm, maxWorkflowFileBytes)
+				if sqlErr != nil || sqlTooLarge || sqlContainsWorkflowTriggerOrProc(sqlBytes) {
+					cov.SchemaOrInfraMayAffectWorkflow = true
+				}
+			}
 			continue
 		}
 		if isWorkflowCodeFile(norm) {
@@ -514,6 +939,9 @@ func AnalyzeBusinessWorkflows(
 			}
 			eligibleCode[norm] = true
 		}
+	}
+	if len(schemaOrInfraPaths) > 0 {
+		cov.SchemaOrInfraPaths = schemaOrInfraPaths
 	}
 
 	// Build focus-first 250-file scan budget.
@@ -669,6 +1097,16 @@ func AnalyzeBusinessWorkflows(
 		cov.SkippedByBudgetCount > 0 || cov.SkippedBySizeCount > 0 || cov.SkippedUnreadableCount > 0 {
 		st.coverageIncomplete = true
 	}
+	st.otherCoverageIncomplete = st.coverageIncomplete
+	if cov.SchemaOrInfraFileCount > 0 {
+		st.hasUninspectedSchemaOrInfra = true
+		st.warnings = appendUniqueWarning(st.warnings, fmt.Sprintf("observed %d schema/IDL/infra file(s); workflow completeness claims remain capped below CONFIRMED", cov.SchemaOrInfraFileCount))
+	}
+	if cov.SchemaOrInfraMayAffectWorkflow {
+		st.schemaOrInfraMayAffectWorkflow = true
+		st.coverageIncomplete = true
+		st.warnings = appendUniqueWarning(st.warnings, "observed executable script or SQL trigger/procedure file(s) that may affect workflow state outside scanned runtime code; absence detectors abstain conservatively")
+	}
 
 	// 4. Assemble Entities, StateTransitions, Workflows, and 7 Gaps.
 	entities := st.buildBusinessEntities(safeFocus)
@@ -685,7 +1123,8 @@ func AnalyzeBusinessWorkflows(
 		cov.SkippedByBudgetCount +
 		cov.SkippedBySizeCount +
 		cov.SkippedUnreadableCount +
-		cov.UnsupportedLanguageFileCount
+		cov.UnsupportedLanguageFileCount +
+		cov.SchemaOrInfraFileCount
 	cov.ParseFailuresTotal = st.parseFailuresTotal
 	if len(st.parseFailuresByLang) > 0 {
 		cov.ParseFailuresByLanguage = st.parseFailuresByLang
@@ -744,7 +1183,9 @@ var wfRecoveryStateTokens = []string{
 }
 
 var wfPersistenceOrExternalCallNames = map[string]bool{
-	"save": true, "create": true, "insert": true, "update": true, "delete": true,
+	"save": true, "create": true, "createmany": true, "insert": true, "update": true,
+	"updates": true, "updatemany": true, "updatecolumn": true, "updatecolumns": true,
+	"delete": true, "deletemany": true,
 	"exec": true, "execute": true, "execcontext": true, "writefile": true,
 	"publish": true, "publish_event": true, "produce": true, "enqueue": true,
 	"sendmessage": true, "send_message": true,
@@ -963,7 +1404,10 @@ func isBusinessWorkflowFuncName(name string) bool {
 func isIdempotencyKeywordText(text string) bool {
 	low := strings.ToLower(text)
 	for _, kw := range []string{
-		"idempoten", "dedup", "request_id", "requestid", "event_id", "eventid",
+		"idempoten", "dedup", "dedup_key", "dedupkey", "request_id", "requestid",
+		"event_id", "eventid", "message_id", "messageid", "msg_id", "msgid",
+		"delivery_tag", "deliverytag", "correlation_id", "correlationid",
+		"processed_events", "processedevents",
 		"nonce", "on conflict", "on_conflict", "upsert", "if_not_exists",
 		"if not exists", "already_exists", "alreadyexists", "unique",
 	} {
@@ -978,7 +1422,8 @@ func isTxKeywordText(text string) bool {
 	low := strings.ToLower(text)
 	for _, kw := range []string{
 		"begintx", "begin_tx", ".begin(", "withtx", "with_tx", "runintx",
-		"run_in_tx", "transaction", "atomic", "db.tx", "session.begin",
+		"run_in_tx", "transaction", "$transaction", "atomic", "db.tx",
+		"session.begin", "begin_nested",
 	} {
 		if strings.Contains(low, kw) {
 			return true
@@ -1019,6 +1464,10 @@ func isRetryRecoveryKeywordText(text string) bool {
 	for _, kw := range []string{
 		"retry", "retries", "backoff", "circuit", "breaker", "dlq",
 		"dead_letter", "deadletter", "fallback", "max_attempts", "maxattempts",
+		"max_retries", "maxretries", "autoretry_for", "retry_backoff",
+		"acks_late", "ackslate", "redrivepolicy", "redrive_policy",
+		"visibilitytimeout", "visibility_timeout",
+		"basic_nack", "basic_reject", ".nack(", ".reject(", "nack(",
 	} {
 		if strings.Contains(low, kw) {
 			return true
@@ -1031,7 +1480,8 @@ func isTimeoutKeywordText(text string) bool {
 	low := strings.ToLower(text)
 	for _, kw := range []string{
 		"withtimeout", "withdeadline", "timeout", "abortcontroller",
-		"abortsignal", "signal:", "deadline",
+		"abortsignal", "signal:", "deadline", "responseheadertimeout",
+		"tlshandshaketimeout", "expectcontinuetimeout",
 	} {
 		if strings.Contains(low, kw) {
 			return true
@@ -1164,24 +1614,131 @@ func isExternalServiceSDKCall(fullCall, leafName, recvType string) bool {
 	return false
 }
 
+func isEventDrivenCallName(fullCall, leafName string) bool {
+	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
+	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
+	switch lowLeaf {
+	case "dispatchevent", "dispatch_event", "publishevent", "publish_event", "emitevent", "emit_event":
+		return true
+	case "emit":
+		return strings.Contains(lowFull, ".")
+	case "publish":
+		if !strings.Contains(lowFull, ".") {
+			return false
+		}
+		for _, tok := range []string{"bus", "event", "broker", "topic", "pubsub", "nats", "sns", "kafka", "amqp", "rabbit", "stream", "dispatch", "channel"} {
+			if strings.Contains(lowFull, tok) {
+				return true
+			}
+		}
+	case "send", "send_robust":
+		if !strings.Contains(lowFull, ".") {
+			return false
+		}
+		for _, tok := range []string{"signal", "event", "bus"} {
+			if strings.Contains(lowFull, tok) {
+				return true
+			}
+		}
+	case "dispatch":
+		if !strings.Contains(lowFull, ".") {
+			return false
+		}
+		for _, tok := range []string{"event", "bus", "signal"} {
+			if strings.Contains(lowFull, tok) {
+				return true
+			}
+		}
+	}
+	return strings.HasPrefix(lowFull, "eventbus.") ||
+		strings.HasPrefix(lowFull, "event_bus.") ||
+		strings.HasPrefix(lowFull, "bus.publish") ||
+		strings.HasPrefix(lowFull, "emitter.emit") ||
+		strings.HasPrefix(lowFull, "signal.send")
+}
+
+func isAsyncConsumerCallName(fullCall, leafName string) bool {
+	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
+	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
+	switch lowFull {
+	case "channel.consume", "ch.consume", "consumer.run", "consumer.subscribe",
+		"asynq.newservemux", "asynq.newtask", "producer.send", "queue.add":
+		return true
+	}
+	if lowLeaf == "basic_consume" || lowLeaf == "consume" {
+		for _, tok := range []string{"ch.", "channel.", "amqp", "consumer", "broker", "queue"} {
+			if strings.Contains(lowFull, tok) {
+				return true
+			}
+		}
+	}
+	if lowLeaf == "add" && strings.Contains(lowFull, "queue.") {
+		return true
+	}
+	if lowLeaf == "send" && strings.Contains(lowFull, "producer.") {
+		return true
+	}
+	if lowLeaf == "run" && strings.Contains(lowFull, "consumer.") {
+		return true
+	}
+	if lowLeaf == "enqueue" && strings.Contains(lowFull, ".") {
+		return true
+	}
+	return false
+}
+
 func isAsyncBoundaryCallName(fullCall, leafName string) bool {
+	if isEventDrivenCallName(fullCall, leafName) || isAsyncConsumerCallName(fullCall, leafName) {
+		return true
+	}
 	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
 	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
 	switch lowFull {
 	case "promise.all", "promise.race", "promise.allsettled", "promise.any",
 		"settimeout", "setinterval", "setimmediate",
 		"asyncio.create_task", "asyncio.gather", "asyncio.ensure_future",
-		"threading.thread":
+		"threading.thread", "asynq.newtask", "asynq.newclient":
 		return true
 	}
-	if lowLeaf == "add_task" || lowLeaf == "apply_async" || lowLeaf == "delay" {
+	if lowLeaf == "add_task" || lowLeaf == "apply_async" || lowLeaf == "delay" || lowLeaf == "enqueue" {
 		return strings.Contains(lowFull, ".")
 	}
-	if lowLeaf == "emit" && strings.Contains(lowFull, ".") {
+	if strings.Contains(lowFull, "celery") || strings.Contains(lowFull, "backgroundtasks") || strings.Contains(lowFull, "eventemitter") || strings.Contains(lowFull, "bullmq") {
 		return true
 	}
-	if strings.Contains(lowFull, "celery") || strings.Contains(lowFull, "backgroundtasks") || strings.Contains(lowFull, "eventemitter") {
+	return false
+}
+
+func isGoDIContainerCallName(fullCall, leafName string) bool {
+	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
+	switch lowFull {
+	case "fx.invoke", "fx.provide", "fx.new", "fx.module", "fx.populate",
+		"wire.build", "wire.bind", "wire.newset", "wire.struct", "wire.value",
+		"dig.provide", "dig.invoke", "dig.new":
 		return true
+	}
+	return false
+}
+
+func isFrameworkLifecycleCallName(fullCall, leafName string) bool {
+	lowFull := strings.ToLower(strings.TrimSpace(fullCall))
+	lowLeaf := strings.ToLower(strings.TrimSpace(leafName))
+	switch lowFull {
+	case "r.use", "router.use", "mux.use", "e.use", "echo.use", "app.use", "server.use",
+		"gin.recovery", "http.timeouthandler", "middleware.timeout", "middleware.recoverer",
+		"fastify.addhook", "app.add_middleware", "router.add_middleware",
+		"grpc.withunaryinterceptor", "grpc.withchainunaryinterceptor":
+		return true
+	}
+	if lowLeaf == "use" && strings.Contains(lowFull, ".") {
+		for _, tok := range []string{"router.", "mux.", "echo.", "gin.", "app.", "server.", "engine.", "chi.", "fiber.", "hono."} {
+			if strings.HasPrefix(lowFull, tok) || strings.Contains(lowFull, "."+tok) {
+				return true
+			}
+		}
+	}
+	if lowLeaf == "timeouthandler" || lowLeaf == "add_middleware" || lowLeaf == "addhook" {
+		return strings.Contains(lowFull, ".")
 	}
 	return false
 }

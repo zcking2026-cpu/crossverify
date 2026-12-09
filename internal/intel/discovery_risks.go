@@ -250,13 +250,19 @@ func PruneLowValueOpportunitiesWithPreCap(items []types.DiscoveryOpportunity, ma
 }
 
 func pruneLowValueOpportunitiesDetailed(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, []types.DiscoveryOpportunity, []string, []string) {
+	kept, preCapKept, prunedKeys, modelPrunedKeys, _ := pruneLowValueOpportunitiesWithDecisions(items, maxItems)
+	return kept, preCapKept, prunedKeys, modelPrunedKeys
+}
+
+func pruneLowValueOpportunitiesWithDecisions(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, []types.DiscoveryOpportunity, []string, []string, []types.FilteredOpportunityDecision) {
 	if len(items) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	limit := discNormalizeMaxItems(maxItems)
 	preCapKept := make([]types.DiscoveryOpportunity, 0, len(items))
 	var prunedKeys []string
 	var modelPrunedKeys []string
+	var filteredDecisions []types.FilteredOpportunityDecision
 
 	mandatoryOrOptionalCount := 0
 	for _, it := range items {
@@ -275,6 +281,19 @@ func pruneLowValueOpportunitiesDetailed(items []types.DiscoveryOpportunity, maxI
 	}
 	specKept := 0
 
+	recordPruned := func(it types.DiscoveryOpportunity, reasonCode, rationale string) {
+		filteredDecisions = append(filteredDecisions, types.FilteredOpportunityDecision{
+			ID:                 it.ID,
+			Title:              it.Title,
+			Bucket:             it.Bucket,
+			Disposition:        DispositionDeferred,
+			ReasonCodes:        []string{reasonCode},
+			Rationale:          rationale,
+			SimplerAlternative: it.SimplerAlternative,
+			OverlappingRefs:    types.CloneStringSlice(it.OverlappingCapabilityRefs),
+		})
+	}
+
 	for _, it := range items {
 		tier := it.ActionTier
 		if !tier.IsValid() {
@@ -290,6 +309,7 @@ func pruneLowValueOpportunitiesDetailed(items []types.DiscoveryOpportunity, maxI
 				if it.SourceKind == "model_inference" {
 					modelPrunedKeys = append(modelPrunedKeys, key)
 				}
+				recordPruned(it, "low_value_noise", fmt.Sprintf("Deferred: low signal-to-cost priority score (%.2f) with low value (%d) and confidence (%.2f).", it.PriorityScore, it.UserValue, it.Confidence))
 				continue
 			}
 			preCapKept = append(preCapKept, it)
@@ -300,6 +320,7 @@ func pruneLowValueOpportunitiesDetailed(items []types.DiscoveryOpportunity, maxI
 				if it.SourceKind == "model_inference" {
 					modelPrunedKeys = append(modelPrunedKeys, key)
 				}
+				recordPruned(it, "low_value_noise", fmt.Sprintf("Deferred: speculative low-value candidate (priority=%.2f, confidence=%.2f) pruned to prevent noise.", it.PriorityScore, it.Confidence))
 				continue
 			}
 			if mandatoryOrOptionalCount > 0 && specKept >= specCap {
@@ -308,6 +329,7 @@ func pruneLowValueOpportunitiesDetailed(items []types.DiscoveryOpportunity, maxI
 				if it.SourceKind == "model_inference" {
 					modelPrunedKeys = append(modelPrunedKeys, key)
 				}
+				recordPruned(it, "speculative_cap", fmt.Sprintf("Deferred: exceeded speculative recommendation budget (%d) while higher-priority mandatory/engineering items exist.", specCap))
 				continue
 			}
 			specKept++
@@ -320,7 +342,7 @@ func pruneLowValueOpportunitiesDetailed(items []types.DiscoveryOpportunity, maxI
 	if len(kept) > limit {
 		kept = kept[:limit:limit]
 	}
-	return kept, preCapKept, prunedKeys, modelPrunedKeys
+	return kept, preCapKept, prunedKeys, modelPrunedKeys, filteredDecisions
 }
 
 // PruneLowValueEvolutionRisks suppresses low-signal speculative evolution-risk filler
@@ -345,13 +367,19 @@ func PruneLowValueEvolutionRisksWithPreCap(items []types.DiscoveryOpportunity, m
 }
 
 func pruneLowValueEvolutionRisksDetailed(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, []types.DiscoveryOpportunity, []string, []string) {
+	kept, preCapKept, prunedKeys, modelPrunedKeys, _ := pruneLowValueEvolutionRisksWithDecisions(items, maxItems)
+	return kept, preCapKept, prunedKeys, modelPrunedKeys
+}
+
+func pruneLowValueEvolutionRisksWithDecisions(items []types.DiscoveryOpportunity, maxItems int) ([]types.DiscoveryOpportunity, []types.DiscoveryOpportunity, []string, []string, []types.FilteredOpportunityDecision) {
 	if len(items) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	limit := discNormalizeMaxItems(maxItems)
 	preCapKept := make([]types.DiscoveryOpportunity, 0, len(items))
 	var prunedKeys []string
 	var modelPrunedKeys []string
+	var filteredDecisions []types.FilteredOpportunityDecision
 	for _, it := range items {
 		if isLowValueDiscoveryNoise(it) {
 			key := "risk:" + discDedupKey(it)
@@ -359,6 +387,16 @@ func pruneLowValueEvolutionRisksDetailed(items []types.DiscoveryOpportunity, max
 			if it.SourceKind == "model_inference" {
 				modelPrunedKeys = append(modelPrunedKeys, key)
 			}
+			filteredDecisions = append(filteredDecisions, types.FilteredOpportunityDecision{
+				ID:                 it.ID,
+				Title:              it.Title,
+				Bucket:             it.Bucket,
+				Disposition:        DispositionDeferred,
+				ReasonCodes:        []string{"low_value_noise", JudgmentFlagShouldDefer},
+				Rationale:          fmt.Sprintf("Deferred: speculative low-value evolution risk (priority=%.2f, confidence=%.2f) pruned to prevent noise.", it.PriorityScore, it.Confidence),
+				SimplerAlternative: it.SimplerAlternative,
+				OverlappingRefs:    types.CloneStringSlice(it.OverlappingCapabilityRefs),
+			})
 			continue
 		}
 		preCapKept = append(preCapKept, it)
@@ -367,14 +405,25 @@ func pruneLowValueEvolutionRisksDetailed(items []types.DiscoveryOpportunity, max
 	if len(kept) > limit {
 		kept = kept[:limit:limit]
 	}
-	return kept, preCapKept, prunedKeys, modelPrunedKeys
+	return kept, preCapKept, prunedKeys, modelPrunedKeys, filteredDecisions
 }
 
 // BuildDiscoveryRankingSummary builds 4-bucket and legacy 3-tier counts (preserving
 // OptionalImprovements == ValuableImprovements + ProductOpportunities) plus pruned noise diagnostics.
 func BuildDiscoveryRankingSummary(opps, risks []types.DiscoveryOpportunity, prunedLowValue int) *types.DiscoveryRankingSummary {
+	return BuildDiscoveryRankingSummaryWithFiltered(opps, risks, prunedLowValue, nil)
+}
+
+// BuildDiscoveryRankingSummaryWithFiltered builds 4-bucket and legacy 3-tier counts plus
+// pruned noise diagnostics and the explicit FilteredOpportunities ledger.
+func BuildDiscoveryRankingSummaryWithFiltered(
+	opps, risks []types.DiscoveryOpportunity,
+	prunedLowValue int,
+	filtered []types.FilteredOpportunityDecision,
+) *types.DiscoveryRankingSummary {
 	sum := &types.DiscoveryRankingSummary{
-		PrunedLowValueCount: prunedLowValue,
+		PrunedLowValueCount:   prunedLowValue,
+		FilteredOpportunities: MergeFilteredOpportunityDecisions(filtered),
 	}
 	countBucket := func(it types.DiscoveryOpportunity, fallbackBucket types.RecommendationBucket) {
 		bucket := types.NormalizeRecommendationBucket(string(it.Bucket))
@@ -868,7 +917,7 @@ func EnsureRecommendationNineFields(o *types.DiscoveryOpportunity) {
 		o.ImpactScope = deriveImpactScopeFromRefsAndWorkflow(o.EvidenceRefs, o.AffectedWorkflow)
 	}
 
-	o.WhyWorthHandling = discRedactTrim(o.WhyWorthHandling)
+	o.WhyWorthHandling = cleanOptionalJudgmentProse(o.WhyWorthHandling)
 	if o.WhyWorthHandling == "" {
 		o.WhyWorthHandling = deriveWhyWorthHandling(o.WhyItMatters, o.ConsequenceIfUnresolved, o.ExpectedBenefit)
 	}
@@ -889,20 +938,42 @@ func EnsureRecommendationNineFields(o *types.DiscoveryOpportunity) {
 	o.Bucket = RecommendationBucketForOpportunity(*o)
 	o.ActionTier = ActionTierForRecommendationBucket(o.Bucket)
 
-	o.Alternatives = cleanRedactedUniqueSlice(o.Alternatives, 220)
+	o.Alternatives = cleanSubstantiveProseSlice(o.Alternatives, 220)
 	if len(o.Alternatives) == 0 {
 		o.Alternatives = deriveDefaultAlternatives(o.Perspective, o.EvolutionCategory, o.Bucket, o.EvidenceRefs)
 	}
 
-	o.PotentialSideEffects = cleanRedactedUniqueSlice(o.PotentialSideEffects, 220)
+	o.PotentialSideEffects = cleanSubstantiveProseSlice(o.PotentialSideEffects, 220)
 	if len(o.PotentialSideEffects) == 0 {
 		o.PotentialSideEffects = deriveDefaultSideEffects(o.Perspective, o.EvolutionCategory, o.Bucket)
 	}
 
-	o.VerificationMethod = discRedactTrim(o.VerificationMethod)
+	o.VerificationMethod = cleanOptionalJudgmentProse(o.VerificationMethod)
 	if o.VerificationMethod == "" {
 		o.VerificationMethod = deriveDefaultVerificationMethod(o.Perspective, o.EvolutionCategory, o.EvidenceRefs)
 	}
+
+	o.UrgencyRationale = cleanOptionalJudgmentProse(o.UrgencyRationale)
+	o.SimplerAlternative = cleanOptionalJudgmentProse(o.SimplerAlternative)
+	o.DispositionReason = cleanOptionalJudgmentProse(o.DispositionReason)
+}
+
+func cleanSubstantiveProseSlice(items []string, maxLen int) []string {
+	cleaned := cleanRedactedUniqueSlice(items, maxLen)
+	if len(cleaned) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(cleaned))
+	for _, s := range cleaned {
+		if discIsExplicitFillerToken(s) || discIsLowEffortProseFiller(s) {
+			continue
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ApplyEvolutionRiskFeedback filters forward-looking evolution risks against verified

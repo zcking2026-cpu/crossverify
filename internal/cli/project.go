@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
+	"crossverify/internal/orchestrator"
 	"crossverify/internal/session"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -87,9 +88,9 @@ Actions:
 Model Reasoning Defaults & Budgets (understand/discover/impact & opt-in improve):
   Operator default: fresh Collaborative/Autonomous 'crossverify init' enables defaults.adaptive_project_reasoning: true
   with a $0.25 per-request budget (defaults.project_reasoning_budget_usd); legacy configs omitting it and read-only mode
-  remain $0 static-first. Action 'improve' always defaults to $0 static read-only (works with zero config file) unless
-  explicitly opted into model execution via --deep, --use-model, or --adaptive=true.
-  Zero-call opt-outs: --disable-model, --use-model=false, or --adaptive=false / --adaptive-reasoning=false (note:
+  remain $0 static-first. Action 'improve' defaults to $0 static read-only (works with zero config file) unless opted
+  into model execution via --deep / --deep-mode, --use-model, --adaptive=true, or operator defaults.deep_improve_default: true.
+  Zero-call opt-outs: --disable-model, --use-model=false, --deep=false / --deep-mode=false, or --adaptive=false / --adaptive-reasoning=false (note:
   explicit --adaptive=false / --adaptive-reasoning=false takes precedence over --use-model=true and returns static_only
   with disabled_by_caller).
   Budgets: defaults.project_reasoning_budget_usd caps each request while --budget (cost_budget_usd) sets the caller's
@@ -117,7 +118,7 @@ Flags:
       --objective <text>                  Short engineering objective used to classify task complexity and focus reasoning
       --reasoning-depth <fast|standard|deep>  Reasoning depth override (when unset, adapts from --task-type/--objective)
       --use-model[=true|false]            Enable or explicitly disable optional tool-free model synthesis (understand/discover/impact/improve; explicit --use-model=false forces $0 static_only/disabled_by_caller; --adaptive=false / --adaptive-reasoning=false takes precedence over --use-model=true; rejected when true on strictly static sync/invalidate/query)
-      --deep                              Opt-in Deep Improvement Mode for 'improve' (default false keeps improve $0 static read-only; when true runs budgeted primary + independent cross-family analysis, bounded discussion, and deterministic pre-merge adjudication without modifying workspace files or KG)
+      --deep[=true|false]                 Opt-in Deep Improvement Mode for 'improve' (alias --deep-mode; default false keeps improve $0 static read-only unless defaults.deep_improve_default=true; explicit false overrides defaults.deep_improve_default=true; when true runs budgeted primary + independent cross-family analysis, bounded discussion, and deterministic pre-merge adjudication without modifying workspace files or KG)
       --disable-model                     Hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller; cannot combine with --use-model=true or --deep)
       --adaptive[=true|false]             Override task-aware adaptive model reasoning (alias --adaptive-reasoning; rejected when true on strictly static sync/invalidate/query; unset inherits operator defaults.adaptive_project_reasoning on understand/discover/impact — true with $0.25 defaults.project_reasoning_budget_usd on fresh Collaborative/Autonomous init or $0 static-first on legacy/read-only configs — and keeps improve $0 static read-only unless opted in; explicit false takes precedence over --use-model=true and returns static_only with disabled_by_caller)
       --max-model-calls <int>             Optional request-wide ceiling on outbound provider send attempts (0 uses depth default, max 16; rejected when >0 on strictly static sync/invalidate/query)
@@ -197,7 +198,9 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	reasoningDepthFlag := fs.String("reasoning-depth", "", "Reasoning depth override (fast|standard|deep)")
 	var useModelFlag optionalBoolFlag
 	fs.Var(&useModelFlag, "use-model", "Enable or explicitly disable tool-free model synthesis (true|false; --adaptive=false/--adaptive-reasoning=false takes precedence)")
-	deepMode := fs.Bool("deep", false, "Opt-in Deep Improvement Mode for improve (runs budgeted primary + independent cross-family analysis, bounded discussion, and deterministic pre-merge adjudication without modifying workspace files or KG)")
+	var deepModeFlag optionalBoolFlag
+	fs.Var(&deepModeFlag, "deep", "Opt-in Deep Improvement Mode for improve (true|false; alias --deep-mode; explicit false overrides defaults.deep_improve_default=true)")
+	fs.Var(&deepModeFlag, "deep-mode", "Alias for --deep (opt-in Deep Improvement Mode for improve: true|false; explicit false overrides defaults.deep_improve_default=true)")
 	disableModel := fs.Bool("disable-model", false, "Hard zero-call opt-out forcing deterministic $0 static-only execution (disabled_by_caller)")
 	var adaptiveFlag optionalBoolFlag
 	fs.Var(&adaptiveFlag, "adaptive", "Override task-aware adaptive model reasoning (true|false; alias: --adaptive-reasoning; explicit false beats --use-model=true)")
@@ -226,7 +229,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return 2
 	}
 
-	var workspaceVisited, cfgVisited, sessionsDirVisited bool
+	var workspaceVisited, cfgVisited, sessionsDirVisited, focusPathsVisited, deepModeVisited bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "workspace", "w":
@@ -235,6 +238,10 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			cfgVisited = true
 		case "sessions-dir":
 			sessionsDirVisited = true
+		case "focus-paths":
+			focusPathsVisited = true
+		case "deep", "deep-mode":
+			deepModeVisited = true
 		}
 	})
 
@@ -256,6 +263,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		}
 	}
 
+	focusExpanded := expandMultiCSV(focusPathsFlag)
 	rawReq := transport.ProjectRequest{
 		Action:                action,
 		WorkspacePath:         ws,
@@ -266,7 +274,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		QueryKind:             types.GraphQueryKind(*queryKind),
 		Target:                *target,
 		TargetPaths:           expandMultiCSV(targetPathsFlag),
-		FocusPaths:            expandMultiCSV(focusPathsFlag),
+		FocusPaths:            focusExpanded,
 		ProposedChange:        *proposedChange,
 		Perspectives:          expandPerspectivesCSV(perspectivesFlag),
 		IncludeEvolutionRisks: includeEvoFlag.val,
@@ -277,13 +285,22 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		Objective:             *objectiveFlag,
 		ReasoningDepth:        types.WorkflowDepth(*reasoningDepthFlag),
 		UseModel:              useModelFlag.val != nil && *useModelFlag.val,
-		DeepMode:              *deepMode,
 		DisableModel:          *disableModel,
 		AdaptiveReasoning:     adaptiveFlag.val,
 		MaxModelCalls:         *maxModelCalls,
 		Models:                expandMultiCSV(modelsFlag),
 		CostBudgetUSD:         *budget,
 		Detail:                *detail,
+	}
+	if focusPathsVisited {
+		rawReq.FocusSpecified = true
+		if len(focusExpanded) == 0 {
+			rawReq.FocusPaths = []string{}
+			rawReq.ExplicitEmptyFocus = true
+		}
+	}
+	if deepModeVisited && deepModeFlag.val != nil {
+		rawReq.SetDeepMode(*deepModeFlag.val)
 	}
 	if useModelFlag.val != nil && !*useModelFlag.val {
 		rawReq.SetUseModelExplicitFalse()
@@ -316,10 +333,16 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 	staticOnly := transport.IsStaticOnlyProjectAction(req.Action)
 	explicitDisabled := req.DisableModel || rawReq.IsUseModelExplicitFalse() || (req.AdaptiveReasoning != nil && !*req.AdaptiveReasoning)
-	improveOptIn := req.Action == transport.ProjectActionImprove &&
-		(req.DeepMode || req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning)) &&
-		!explicitDisabled
-	requireModelConfig := !staticOnly && !explicitDisabled && (req.UseModel || improveOptIn)
+	var preImproveMode orchestrator.ImproveModeResolution
+	if req.Action == transport.ProjectActionImprove {
+		var merr error
+		preImproveMode, merr = orchestrator.ResolveImproveMode(req, nil)
+		if merr != nil {
+			writeRedactedErrf(stderr, "project error: %v\n", merr)
+			return 2
+		}
+	}
+	requireModelConfig := !staticOnly && !explicitDisabled && (req.UseModel || preImproveMode.Enabled)
 	cfg, warnings, err := loadProjectConfig(cfgPath, cfgVisited, requireModelConfig)
 	if err != nil {
 		writeRedactedErrf(stderr, "project config error: %v\n", err)
@@ -329,12 +352,22 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		writeRedactedErrf(stderr, "Warning: %s\n", w)
 	}
 
+	effectiveImproveEnabled := preImproveMode.Enabled
+	if req.Action == transport.ProjectActionImprove {
+		postMode, merr := orchestrator.ResolveImproveMode(req, cfg)
+		if merr != nil {
+			writeRedactedErrf(stderr, "project error: %v\n", merr)
+			return 2
+		}
+		effectiveImproveEnabled = postMode.Enabled
+	}
+
 	// Step 5: Construct lazy store & orchestrator service and invoke Project.
 	store := session.NewStoreLazy(sessDir)
 	svc := buildServiceWithStore(cfg, store)
 
 	var onProgress engine.ProgressCallback
-	wantProgress := !*asJSON && !staticOnly && (req.Action != transport.ProjectActionImprove || improveOptIn)
+	wantProgress := !*asJSON && !staticOnly && !req.ExplicitEmptyFocus && (req.Action != transport.ProjectActionImprove || effectiveImproveEnabled)
 	if wantProgress {
 		var stopProgress func()
 		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)

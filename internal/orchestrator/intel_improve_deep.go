@@ -1,19 +1,12 @@
 package orchestrator
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"math"
-	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +14,6 @@ import (
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
 	"crossverify/internal/intel"
-	"crossverify/internal/pathutil"
 	"crossverify/internal/sandbox"
 	"crossverify/internal/transport"
 	"crossverify/internal/types"
@@ -34,404 +26,9 @@ const (
 	deepImproveMaxSuggestedTasks   = 8
 )
 
-var (
-	deepCiteColonRangeRe = regexp.MustCompile(`:(\d+)(?:-(\d+))?(?::\d+)?$`)
-	deepCiteHashRangeRe  = regexp.MustCompile(`#[lL](\d+)(?:-[lL]?(\d+))?$`)
-)
-
-// mergeAndFinalizeImprovementItems merges base static ImprovementReport items with extra
-// grounded items (such as baseline drift items or F-015 validated Deep Mode proposals),
-// filters against FocusPaths and decision feedback memory, enforces 9 fields and canonical
-// 4-bucket ordering, and recomputes RankingSummary and SuggestedTasks.
-func mergeAndFinalizeImprovementItems(
-	sb *sandbox.Sandbox,
-	rep types.ImprovementReport,
-	extra []types.ImprovementItem,
-	opts intel.ImproveOptions,
-) types.ImprovementReport {
-	out := rep
-	out.ReadOnly = true
-	out.AdvisoryOnly = true
-
-	maxItems := opts.MaxItems
-	if maxItems <= 0 {
-		maxItems = 20
-	}
-	if maxItems > 100 {
-		maxItems = 100
-	}
-
-	safeFocus := normalizeDeepFocusPaths(sb, opts.FocusPaths)
-	filteredExtra := make([]types.ImprovementItem, 0, len(extra))
-	var extraOppsForFeedback []types.DiscoveryOpportunity
-	extraByOppID := make(map[string]types.ImprovementItem, len(extra))
-
-	for _, it := range extra {
-		if len(safeFocus) > 0 && !improvementItemMatchesFocus(it, safeFocus) {
-			continue
-		}
-		opp := discoveryOppFromImprovementItem(it)
-		filteredExtra = append(filteredExtra, it)
-		extraOppsForFeedback = append(extraOppsForFeedback, opp)
-		extraByOppID[opp.ID] = it
-	}
-
-	suppressedAll := append([]types.SuppressedRecommendation(nil), out.SuppressedRecommendations...)
-	if len(extraOppsForFeedback) > 0 && (len(opts.RejectionMemory) > 0 || len(opts.AcceptedMemory) > 0) {
-		keptOpps, newlySuppressed := intel.ApplyDecisionFeedback(extraOppsForFeedback, opts.RejectionMemory, opts.AcceptedMemory)
-		if len(newlySuppressed) > 0 {
-			suppressedAll = mergeDeepSuppressedRecommendations(suppressedAll, newlySuppressed)
-		}
-		keptMap := make(map[string]types.DiscoveryOpportunity, len(keptOpps))
-		for _, k := range keptOpps {
-			keptMap[k.ID] = k
-		}
-		filteredExtra = filteredExtra[:0]
-		for _, it := range extra {
-			ko, ok := keptMap[it.ID]
-			if !ok {
-				continue
-			}
-			it.ReconsiderationJustified = ko.ReconsiderationJustified
-			it.ReconsiderationReason = ko.ReconsiderationReason
-			filteredExtra = append(filteredExtra, it)
-		}
-	}
-	out.SuppressedRecommendations = suppressedAll
-
-	combined := make([]types.ImprovementItem, 0, len(out.Items)+len(filteredExtra))
-	combined = append(combined, out.Items...)
-	combined = append(combined, filteredExtra...)
-
-	// Deterministic deduplication by ID and normalized title + evidence signature.
-	dedup := make([]types.ImprovementItem, 0, len(combined))
-	seenID := make(map[string]bool, len(combined))
-	seenSig := make(map[string]bool, len(combined))
-	for _, it := range combined {
-		if strings.TrimSpace(it.ID) == "" {
-			continue
-		}
-		if seenID[it.ID] {
-			continue
-		}
-		sig := normalizeImprovementDedupSignature(it)
-		if sig != "" && seenSig[sig] {
-			continue
-		}
-		seenID[it.ID] = true
-		if sig != "" {
-			seenSig[sig] = true
-		}
-		intel.EnsureImprovementItemNineFields(&it)
-		dedup = append(dedup, it)
-	}
-
-	sort.Slice(dedup, func(i, j int) bool {
-		bA := improvementBucketRank(dedup[i])
-		bB := improvementBucketRank(dedup[j])
-		if bA != bB {
-			return bA < bB
-		}
-		if dedup[i].PriorityScore != dedup[j].PriorityScore {
-			return dedup[i].PriorityScore > dedup[j].PriorityScore
-		}
-		return dedup[i].ID < dedup[j].ID
-	})
-	if len(dedup) > maxItems {
-		dedup = dedup[:maxItems]
-	}
-
-	out.Items = dedup
-	prunedCount := 0
-	if out.RankingSummary != nil {
-		prunedCount = out.RankingSummary.PrunedLowValueCount
-	}
-	out.RankingSummary = buildDeepImprovementRankingSummary(dedup, prunedCount)
-
-	var suggested []types.SuggestedImprovementTask
-	for _, it := range dedup {
-		if len(suggested) >= deepImproveMaxSuggestedTasks {
-			break
-		}
-		bucket := effectiveImprovementBucket(it)
-		if bucket == types.BucketSpeculativeIdea || it.ActionTier == types.ActionTierSpeculativeIdea {
-			continue
-		}
-		var findingIDs []string
-		decID := ""
-		for _, rid := range it.RelatedIDs {
-			if strings.HasPrefix(rid, "dec_") {
-				decID = rid
-			} else if strings.HasPrefix(rid, "F-") || strings.HasPrefix(rid, "cf_") {
-				findingIDs = append(findingIDs, rid)
-			}
-		}
-		suggested = append(suggested, types.SuggestedImprovementTask{
-			Title:              it.Title,
-			Description:        it.Summary,
-			AffectedFiles:      types.CloneStringSlice(it.EvidenceRefs),
-			FindingIDs:         findingIDs,
-			DecisionID:         decID,
-			PriorityScore:      it.PriorityScore,
-			ActionTier:         intel.ActionTierForRecommendationBucket(bucket),
-			Bucket:             bucket,
-			VerificationMethod: it.VerificationMethod,
-		})
-	}
-	out.SuggestedTasks = suggested
-	return out
-}
-
-func effectiveImprovementBucket(it types.ImprovementItem) types.RecommendationBucket {
-	if norm := types.NormalizeRecommendationBucket(string(it.Bucket)); norm != "" {
-		return norm
-	}
-	switch it.ActionTier {
-	case types.ActionTierMandatoryCorrection:
-		return types.BucketMandatoryCorrection
-	case types.ActionTierSpeculativeIdea:
-		return types.BucketSpeculativeIdea
-	default:
-		if it.Category == "repeated_defect" || it.Category == "regressed_or_rolled_back_task" {
-			return types.BucketMandatoryCorrection
-		}
-		return types.BucketValuableImprovement
-	}
-}
-
-func improvementBucketRank(it types.ImprovementItem) int {
-	switch effectiveImprovementBucket(it) {
-	case types.BucketMandatoryCorrection:
-		return 0
-	case types.BucketValuableImprovement:
-		return 1
-	case types.BucketProductOpportunity:
-		return 2
-	case types.BucketSpeculativeIdea:
-		return 3
-	default:
-		return 4
-	}
-}
-
-func buildDeepImprovementRankingSummary(items []types.ImprovementItem, prunedLowValue int) *types.DiscoveryRankingSummary {
-	sum := &types.DiscoveryRankingSummary{
-		PrunedLowValueCount: prunedLowValue,
-	}
-	for _, it := range items {
-		switch effectiveImprovementBucket(it) {
-		case types.BucketMandatoryCorrection:
-			sum.MandatoryCorrections++
-		case types.BucketValuableImprovement:
-			sum.ValuableImprovements++
-		case types.BucketProductOpportunity:
-			sum.ProductOpportunities++
-		case types.BucketSpeculativeIdea:
-			sum.SpeculativeIdeas++
-		default:
-			sum.ValuableImprovements++
-		}
-	}
-	sum.OptionalImprovements = sum.ValuableImprovements + sum.ProductOpportunities
-	return sum
-}
-
-func mergeDeepSuppressedRecommendations(base, added []types.SuppressedRecommendation) []types.SuppressedRecommendation {
-	if len(added) == 0 {
-		return base
-	}
-	seen := make(map[string]bool, len(base)+len(added))
-	out := make([]types.SuppressedRecommendation, 0, len(base)+len(added))
-	for _, s := range base {
-		key := s.OpportunityID + "|" + s.SuppressedByDecisionID + "|" + s.Reason
-		seen[key] = true
-		out = append(out, s)
-	}
-	for _, s := range added {
-		key := s.OpportunityID + "|" + s.SuppressedByDecisionID + "|" + s.Reason
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, s)
-	}
-	return out
-}
-
-func normalizeImprovementDedupSignature(it types.ImprovementItem) string {
-	titleFields := strings.Fields(strings.ToLower(strings.TrimSpace(it.Title)))
-	if len(titleFields) == 0 {
-		return ""
-	}
-	var refs []string
-	for _, r := range it.EvidenceRefs {
-		if p := intel.ParseCitationPath(r); p != "" {
-			refs = append(refs, strings.ToLower(strings.TrimPrefix(path.Clean(filepath.ToSlash(p)), "./")))
-		}
-	}
-	sort.Strings(refs)
-	return strings.Join(titleFields, " ") + "\x00" + strings.Join(refs, ",")
-}
-
-func normalizeDeepFocusPaths(sb *sandbox.Sandbox, raw []string) []string {
-	var out []string
-	for _, p := range raw {
-		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
-			continue
-		}
-		_, rel, _, err := pathutil.ResolveWorkspacePath(trimmed, sb.Root(), true)
-		if err == nil {
-			norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(rel)), "./")
-			if norm != "" && norm != "." && (sb == nil || !sb.IsSensitivePath(norm)) {
-				out = append(out, norm)
-				continue
-			}
-		}
-		norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(trimmed)), "./")
-		if norm != "" && norm != "." && (sb == nil || !sb.IsSensitivePath(norm)) {
-			out = append(out, norm)
-		}
-	}
-	return out
-}
-
-func improvementItemMatchesFocus(it types.ImprovementItem, focusPaths []string) bool {
-	if len(focusPaths) == 0 {
-		return true
-	}
-	for _, r := range it.EvidenceRefs {
-		p := strings.TrimPrefix(path.Clean(filepath.ToSlash(intel.ParseCitationPath(r))), "./")
-		if p == "" {
-			continue
-		}
-		for _, fp := range focusPaths {
-			if p == fp || strings.HasPrefix(p, fp+"/") || strings.HasPrefix(fp, p+"/") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func discoveryOppFromImprovementItem(it types.ImprovementItem) types.DiscoveryOpportunity {
-	tier := it.EpistemicTier
-	if !tier.IsValid() {
-		tier = types.EpistemicInferred
-	}
-	bucket := effectiveImprovementBucket(it)
-	whatMissing := it.Problem
-	if strings.TrimSpace(whatMissing) == "" {
-		whatMissing = it.Summary
-	}
-	whyMatters := it.WhyWorthHandling
-	if strings.TrimSpace(whyMatters) == "" {
-		whyMatters = it.Summary
-	}
-	sol := it.RecommendedAction
-	if strings.TrimSpace(sol) == "" {
-		sol = it.Summary
-	}
-	return types.DiscoveryOpportunity{
-		ID:                  it.ID,
-		Title:               it.Title,
-		Perspective:         types.PerspectiveReliability,
-		ActionTier:          intel.ActionTierForRecommendationBucket(bucket),
-		Bucket:              bucket,
-		SourceKind:          it.SourceKind,
-		EpistemicTier:       tier,
-		WhatIsMissing:       whatMissing,
-		WhyItMatters:        whyMatters,
-		Problem:             it.Problem,
-		ImpactScope:         it.ImpactScope,
-		WhyWorthHandling:    it.WhyWorthHandling,
-		EvidenceRefs:        types.CloneStringSlice(it.EvidenceRefs),
-		RecommendedSolution: sol,
-		Alternatives:        types.CloneStringSlice(it.Alternatives),
-		EstimatedCost:       it.EstimatedCost,
-		PotentialSideEffects: types.CloneStringSlice(it.PotentialSideEffects),
-		VerificationMethod:  it.VerificationMethod,
-		ImplementationCost:  it.ImplementationCost,
-		PriorityScore:       it.PriorityScore,
-	}
-}
-
 // -----------------------------------------------------------------------------
 // Opt-In Deep Improvement Mode Orchestration (F-011, F-015)
 // -----------------------------------------------------------------------------
-
-type deepModelProposalPayload struct {
-	Proposals     []json.RawMessage `json:"proposals"`
-	Opportunities []json.RawMessage `json:"opportunities"`
-	Risks         []json.RawMessage `json:"evolution_risks"`
-}
-
-type rawDeepProposalItem struct {
-	ID                         string   `json:"id"`
-	Title                      string   `json:"title"`
-	Perspective                string   `json:"perspective"`
-	Classification             string   `json:"classification"`
-	ActionTier                 string   `json:"action_tier"`
-	Bucket                     string   `json:"recommendation_bucket"`
-	EvolutionCategory          string   `json:"evolution_category"`
-	EpistemicTier              string   `json:"epistemic_tier"`
-	WhatIsMissing              string   `json:"what_is_missing"`
-	WhyItMatters               string   `json:"why_it_matters"`
-	Problem                    string   `json:"problem"`
-	ImpactScope                string   `json:"impact_scope"`
-	WhyWorthHandling           string   `json:"why_worth_handling"`
-	AffectedWorkflow           string   `json:"affected_workflow"`
-	EvidenceRefs               []string `json:"evidence_refs"`
-	ConsequenceIfUnresolved    string   `json:"consequence_if_unresolved"`
-	RecommendedSolution        string   `json:"recommended_solution"`
-	RecommendedAction          string   `json:"recommended_action"`
-	Alternatives               []string `json:"alternatives"`
-	EstimatedCost              string   `json:"estimated_cost"`
-	ExpectedBenefit            string   `json:"expected_benefit"`
-	PotentialSideEffects       []string `json:"potential_side_effects"`
-	VerificationMethod         string   `json:"verification_method"`
-	Assumptions                []string `json:"assumptions"`
-	UserValue                  int      `json:"user_value"`
-	EngineeringImpact          int      `json:"engineering_impact"`
-	ImplementationCost         int      `json:"implementation_cost"`
-	TechnicalRisk              int      `json:"technical_risk"`
-	DependencyImpact           int      `json:"dependency_impact"`
-	LongTermMaintenanceBenefit int      `json:"long_term_maintenance_benefit"`
-	Confidence                 float64  `json:"confidence"`
-}
-
-type rawDeepDiscussionResponse struct {
-	Disagreements    []rawDeepDisagreement `json:"disagreements"`
-	RefinedProposals []json.RawMessage     `json:"refined_proposals"`
-	NoNovelty        bool                  `json:"no_novelty"`
-}
-
-type rawDeepDisagreement struct {
-	ID              string   `json:"id"`
-	Topic           string   `json:"topic"`
-	TargetID        string   `json:"target_id"`
-	Stance          string   `json:"stance"`
-	PrimaryPosition string   `json:"primary_position"`
-	PeerPosition    string   `json:"peer_position"`
-	EvidenceRefs    []string `json:"evidence_refs"`
-	Resolution      string   `json:"resolution"`
-}
-
-type rawDeepAdjudicationResponse struct {
-	Adjudications []rawDeepAdjudication `json:"adjudications"`
-}
-
-type rawDeepAdjudication struct {
-	ProposalID             string   `json:"proposal_id"`
-	Title                  string   `json:"title"`
-	ProposedBy             string   `json:"proposed_by"`
-	Disposition            string   `json:"disposition"`
-	Rationale              string   `json:"rationale"`
-	EvidenceRefs           []string `json:"evidence_refs"`
-	ResolvedDisagreementID string   `json:"resolved_disagreement_id"`
-	Bucket                 string   `json:"recommendation_bucket"`
-	ActionTier             string   `json:"action_tier"`
-}
 
 func (ic *intelCoordinator) runDeepImprovementMode(
 	ctx context.Context,
@@ -441,6 +38,7 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 	csi crossSessionIntelligence,
 	staticRep types.ImprovementReport,
 	req transport.ProjectRequest,
+	modeRes ImproveModeResolution,
 	hostClientName string,
 	staticDurMs int64,
 	baseWarnings []string,
@@ -456,15 +54,18 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 
 	effDepth := req.ReasoningDepth
 	if effDepth == "" {
-		if req.DeepMode {
+		if req.DeepMode || modeRes.ExplicitDeep {
 			effDepth = types.WorkflowDepthDeep
 		} else {
 			effDepth = types.WorkflowDepthStandard
 		}
 	}
-	triggerMode := "explicit_model"
-	if !req.DeepMode && !req.UseModel && req.AdaptiveReasoning != nil && *req.AdaptiveReasoning {
-		triggerMode = "adaptive"
+	triggerMode := strings.TrimSpace(modeRes.TriggerMode)
+	if triggerMode == "" {
+		triggerMode = "explicit_model"
+		if !req.DeepMode && !req.UseModel && req.AdaptiveReasoning != nil && *req.AdaptiveReasoning {
+			triggerMode = "adaptive"
+		}
 	}
 	policy := intel.ProjectReasoningPolicy{
 		ShouldUseModel:  true,
@@ -474,7 +75,7 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		AllowRebuttal:   true,
 		MaxModelCalls:   req.MaxModelCalls,
 		MaxTurnsPerCall: 2,
-		AllowDegrade:    req.DeepMode || triggerMode == "adaptive",
+		AllowDegrade:    req.DeepMode || modeRes.ExplicitDeep || triggerMode == "adaptive" || triggerMode == "operator_default",
 	}
 
 	resolvePolicy := policy
@@ -487,7 +88,7 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		rep := staticRep
 		rep.DeepModeExecuted = false
 		rep.DeepModeStages = buildSkippedDeepStages("failed", rerr.Error(), "", "", false)
-		return ic.finalizeDeepDegradedResponse(pol, req, rep, policy, staticDurMs, 0, types.CostLedgerSnapshot{}, warnings, rerr), nil
+		return ic.finalizeDeepDegradedResponse(pol, liveSB, req, rep, policy, staticDurMs, 0, types.CostLedgerSnapshot{}, warnings, rerr), nil
 	}
 	if len(targets) == 0 {
 		noModelErr := errors.New("no eligible models configured for deep improvement mode")
@@ -497,7 +98,7 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		rep := staticRep
 		rep.DeepModeExecuted = false
 		rep.DeepModeStages = buildSkippedDeepStages("failed", noModelErr.Error(), "", "", false)
-		return ic.finalizeDeepDegradedResponse(pol, req, rep, policy, staticDurMs, 0, types.CostLedgerSnapshot{}, warnings, noModelErr), nil
+		return ic.finalizeDeepDegradedResponse(pol, liveSB, req, rep, policy, staticDurMs, 0, types.CostLedgerSnapshot{}, warnings, noModelErr), nil
 	}
 
 	ledgers := ic.newRequestCostLedgers(ctx, livePol, req)
@@ -522,7 +123,7 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 				{Stage: "cross_model_discussion", Status: condPeerSkip(hasPeer, "skipped_budget"), Reason: formatDeepBudgetReason(perr)},
 				{Stage: "primary_adjudication", Status: "skipped_budget", ModelAlias: targets[0].Alias, ModelFamily: normalizeReasoningFamily(targets[0].Family), Reason: formatDeepBudgetReason(perr)},
 			}
-			return ic.finalizeDeepDegradedResponse(pol, req, rep, policy, staticDurMs, 0, preSnap, warnings, perr), nil
+			return ic.finalizeDeepDegradedResponse(pol, liveSB, req, rep, policy, staticDurMs, 0, preSnap, warnings, perr), nil
 		}
 		if !policy.AllowDegrade || ctx.Err() != nil {
 			return nil, perr
@@ -530,7 +131,7 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		rep := staticRep
 		rep.DeepModeExecuted = false
 		rep.DeepModeStages = buildSkippedDeepStages("failed", perr.Error(), targets[0].Alias, normalizeReasoningFamily(targets[0].Family), false)
-		return ic.finalizeDeepDegradedResponse(pol, req, rep, policy, staticDurMs, 0, preSnap, warnings, perr), nil
+		return ic.finalizeDeepDegradedResponse(pol, liveSB, req, rep, policy, staticDurMs, 0, preSnap, warnings, perr), nil
 	}
 
 	primaryTarget := targets[0]
@@ -563,13 +164,20 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		adjudications     []types.ProposalAdjudication
 		executedStages    int
 		modelLayers       []types.ReasoningLayerRecord
+		firstBudgetErr    error
+		firstStageErr     error
 	)
 
-	// Keep track of all valid known proposal/item IDs and metadata for strict F-015 claim-locality & ID validation.
+	// Keep track of all valid known proposal/item IDs and canonical content signatures for
+	// strict F-015 claim-locality & collision-free ProposalID validation across Stages 1-4 & merge.
 	knownProposals := map[string]types.DiscoveryOpportunity{}
+	proposalSigToID := map[string]string{}
 	for _, it := range staticRep.Items {
 		opp := discoveryOppFromImprovementItem(it)
 		knownProposals[it.ID] = opp
+		if sig := canonicalDeepProposalSignature(opp); sig != "" {
+			proposalSigToID[sig] = it.ID
+		}
 	}
 	proposalAuthorByID := map[string]string{}
 
@@ -625,21 +233,23 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		if pRejected > 0 {
 			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("deep improve primary dropped %d ungrounded/invalid proposal(s) in pre-merge validation", pRejected))
 		}
+		registeredPrimary := make([]types.DiscoveryOpportunity, 0, len(pParsedOpps))
 		for _, opp := range pParsedOpps {
-			knownProposals[opp.ID] = opp
-			proposalAuthorByID[opp.ID] = usedPrimary.Alias
+			if canonOpp, added := registerCanonicalProposal(opp, usedPrimary.Alias, "primary", knownProposals, proposalAuthorByID, proposalSigToID); added {
+				registeredPrimary = append(registeredPrimary, canonOpp)
+			}
 		}
-		primaryProposals = pParsedOpps
-		allModelProposals = append(allModelProposals, pParsedOpps...)
+		primaryProposals = registeredPrimary
+		allModelProposals = append(allModelProposals, registeredPrimary...)
 		executedStages++
 		stages = append(stages, types.DeepImproveStageStatus{
 			Stage:         "primary_analysis",
 			Status:        "executed",
 			ModelAlias:    usedPrimary.Alias,
 			ModelFamily:   normalizeReasoningFamily(usedPrimary.Family),
-			ItemsProduced: len(pParsedOpps),
+			ItemsProduced: len(registeredPrimary),
 		})
-		analyses = append(analyses, buildIndependentAnalysisRecord(usedPrimary, pParsedOpps, pRejected))
+		analyses = append(analyses, buildIndependentAnalysisRecord(usedPrimary, registeredPrimary, pRejected))
 		modelLayers = append(modelLayers, types.ReasoningLayerRecord{
 			Layer:      "primary_analysis",
 			Status:     "executed",
@@ -648,6 +258,12 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		})
 	} else {
 		stStatus, stReason := classifyDeepStageError(pErr)
+		if (errors.Is(pErr, engine.ErrCostBudgetExceeded) || errors.Is(pErr, engine.ErrProviderBillingBoundViolated)) && firstBudgetErr == nil {
+			firstBudgetErr = pErr
+		}
+		if firstStageErr == nil {
+			firstStageErr = pErr
+		}
 		stages = append(stages, types.DeepImproveStageStatus{
 			Stage:       "primary_analysis",
 			Status:      stStatus,
@@ -745,14 +361,14 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 			if peerRejected > 0 {
 				warnings = appendUniqueWarnings(warnings, fmt.Sprintf("deep improve peer dropped %d ungrounded/invalid proposal(s) in pre-merge validation", peerRejected))
 			}
+			registeredPeer := make([]types.DiscoveryOpportunity, 0, len(peerParsedOpps))
 			for _, opp := range peerParsedOpps {
-				if _, exists := knownProposals[opp.ID]; !exists {
-					knownProposals[opp.ID] = opp
-					proposalAuthorByID[opp.ID] = usedPeer.Alias
+				if canonOpp, added := registerCanonicalProposal(opp, usedPeer.Alias, "peer", knownProposals, proposalAuthorByID, proposalSigToID); added {
+					registeredPeer = append(registeredPeer, canonOpp)
 				}
 			}
-			peerProposals = peerParsedOpps
-			allModelProposals = append(allModelProposals, peerParsedOpps...)
+			peerProposals = registeredPeer
+			allModelProposals = append(allModelProposals, registeredPeer...)
 			executedStages++
 			peerExecuted = true
 			peerDistinctValid = distinctReasoningFamilies(usedPrimary, usedPeer)
@@ -762,9 +378,9 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 				Status:        "executed",
 				ModelAlias:    usedPeer.Alias,
 				ModelFamily:   normalizeReasoningFamily(usedPeer.Family),
-				ItemsProduced: len(peerParsedOpps),
+				ItemsProduced: len(registeredPeer),
 			})
-			analyses = append(analyses, buildIndependentAnalysisRecord(usedPeer, peerParsedOpps, peerRejected))
+			analyses = append(analyses, buildIndependentAnalysisRecord(usedPeer, registeredPeer, peerRejected))
 			modelLayers = append(modelLayers, types.ReasoningLayerRecord{
 				Layer:      "peer_analysis",
 				Status:     "executed",
@@ -773,6 +389,12 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 			})
 		} else {
 			stStatus, stReason := classifyDeepStageError(peerErr)
+			if (errors.Is(peerErr, engine.ErrCostBudgetExceeded) || errors.Is(peerErr, engine.ErrProviderBillingBoundViolated)) && firstBudgetErr == nil {
+				firstBudgetErr = peerErr
+			}
+			if firstStageErr == nil {
+				firstStageErr = peerErr
+			}
 			peerStageStatus = stStatus
 			stages = append(stages, types.DeepImproveStageStatus{
 				Stage:       "peer_analysis",
@@ -826,14 +448,10 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		discResult := ic.runDeepCrossModelDiscussion(
 			ctx, livePol, liveSB, liveDigest, graph, lineCache, importAdj,
 			req, ledgers, limiter, onProgress,
-			usedPrimary, usedPeer, primaryProposals, peerProposals, knownProposals, proposalAuthorByID,
+			usedPrimary, usedPeer, primaryProposals, peerProposals, knownProposals, proposalAuthorByID, proposalSigToID,
 		)
 		warnings = appendUniqueWarnings(warnings, discResult.warnings...)
-		for _, refOpp := range discResult.refined {
-			knownProposals[refOpp.ID] = refOpp
-			proposalAuthorByID[refOpp.ID] = usedPrimary.Alias
-			allModelProposals = append(allModelProposals, refOpp)
-		}
+		allModelProposals = append(allModelProposals, discResult.refined...)
 		disagreements = append(disagreements, discResult.disagreements...)
 		stages = append(stages, discResult.stage)
 		if discResult.stage.Status == "executed" {
@@ -937,6 +555,12 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 			})
 		} else {
 			stStatus, stReason := classifyDeepStageError(adjErr)
+			if (errors.Is(adjErr, engine.ErrCostBudgetExceeded) || errors.Is(adjErr, engine.ErrProviderBillingBoundViolated)) && firstBudgetErr == nil {
+				firstBudgetErr = adjErr
+			}
+			if firstStageErr == nil {
+				firstStageErr = adjErr
+			}
 			stages = append(stages, types.DeepImproveStageStatus{
 				Stage:       "primary_adjudication",
 				Status:      stStatus,
@@ -951,12 +575,40 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 	// -------------------------------------------------------------------------
 	// Merge Validated Model Proposals + Disagreements + Adjudications into ImprovementReport
 	// -------------------------------------------------------------------------
-	rejectedModelProposalIDs := make(map[string]bool)
+	excludedModelProposalIDs := make(map[string]bool)
 	adjudicationBucketOverride := make(map[string]types.RecommendationBucket)
+	var adjudicatedFiltered []types.FilteredOpportunityDecision
 	for _, adj := range adjudications {
 		switch adj.Disposition {
-		case "rejected":
-			rejectedModelProposalIDs[adj.ProposalID] = true
+		case "rejected", "deferred":
+			excludedModelProposalIDs[adj.ProposalID] = true
+			title := strings.TrimSpace(adj.Title)
+			bucket := types.NormalizeRecommendationBucket(string(adj.Bucket))
+			var simplerAlt string
+			var overlapRefs []string
+			if prop, ok := knownProposals[adj.ProposalID]; ok {
+				if title == "" {
+					title = strings.TrimSpace(prop.Title)
+				}
+				if bucket == "" {
+					bucket = types.NormalizeRecommendationBucket(string(prop.Bucket))
+				}
+				simplerAlt = strings.TrimSpace(prop.SimplerAlternative)
+				overlapRefs = types.CloneStringSlice(prop.OverlappingCapabilityRefs)
+			}
+			if title == "" {
+				title = adj.ProposalID
+			}
+			adjudicatedFiltered = append(adjudicatedFiltered, types.FilteredOpportunityDecision{
+				ID:                 adj.ProposalID,
+				Title:              title,
+				Bucket:             bucket,
+				Disposition:        adj.Disposition,
+				ReasonCodes:        []string{"primary_adjudication_" + adj.Disposition},
+				Rationale:          strings.TrimSpace(adj.Rationale),
+				SimplerAlternative: simplerAlt,
+				OverlappingRefs:    overlapRefs,
+			})
 		case "accepted", "refined":
 			if normB := types.NormalizeRecommendationBucket(string(adj.Bucket)); normB != "" {
 				adjudicationBucketOverride[adj.ProposalID] = normB
@@ -967,7 +619,7 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 	modelItems := make([]types.ImprovementItem, 0, len(allModelProposals))
 	seenModelID := make(map[string]bool, len(allModelProposals))
 	for _, opp := range allModelProposals {
-		if rejectedModelProposalIDs[opp.ID] || seenModelID[opp.ID] {
+		if excludedModelProposalIDs[opp.ID] || seenModelID[opp.ID] {
 			continue
 		}
 		seenModelID[opp.ID] = true
@@ -976,6 +628,12 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 			opp.ActionTier = intel.ActionTierForRecommendationBucket(b)
 		}
 		modelItems = append(modelItems, improvementItemFromDeepModelOpp(opp))
+	}
+
+	var baseFiltered []types.FilteredOpportunityDecision
+	baseFiltered = mergeFilteredOpportunityDecisions(baseFiltered, staticRep.FilteredOpportunities)
+	if staticRep.RankingSummary != nil {
+		baseFiltered = mergeFilteredOpportunityDecisions(baseFiltered, staticRep.RankingSummary.FilteredOpportunities)
 	}
 
 	finalRep := mergeAndFinalizeImprovementItems(liveSB, staticRep, modelItems, intel.ImproveOptions{
@@ -987,6 +645,17 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		AcceptedMemory:      csi.acceptedMemory,
 		HistoricalTradeoffs: csi.historicalTradeoffs,
 	})
+	mergedFiltered := mergeFilteredOpportunityDecisions(baseFiltered, finalRep.FilteredOpportunities)
+	if finalRep.RankingSummary != nil {
+		mergedFiltered = mergeFilteredOpportunityDecisions(mergedFiltered, finalRep.RankingSummary.FilteredOpportunities)
+	}
+	mergedFiltered = mergeFilteredOpportunityDecisions(mergedFiltered, adjudicatedFiltered)
+	finalRep.FilteredOpportunities = mergedFiltered
+	if finalRep.RankingSummary != nil && len(mergedFiltered) > 0 {
+		finalRep.RankingSummary.FilteredOpportunities = mergeFilteredOpportunityDecisions(nil, mergedFiltered)
+	}
+	applyDecisionFeedbackToDirectImproveItems(&finalRep, csi.rejectionMemory, csi.acceptedMemory)
+
 	finalRep.DeepModeExecuted = executedStages >= 1
 	finalRep.DeepModeStages = stages
 	finalRep.ModelDisagreements = disagreements
@@ -1002,8 +671,10 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 		}
 	}
 	if !finalRep.DeepModeExecuted {
-		return ic.finalizeDeepDegradedResponse(pol, req, finalRep, policy, staticDurMs, limiter.Used(), snap, warnings, errors.New("all deep improvement stages failed or skipped")), nil
+		degradeErr := deriveDeepDegradeError(stages, firstBudgetErr, firstStageErr)
+		return ic.finalizeDeepDegradedResponse(pol, liveSB, req, finalRep, policy, staticDurMs, limiter.Used(), snap, warnings, degradeErr), nil
 	}
+	ic.persistImprovementOpportunityIndex(livePol, liveSB, finalRep, knownProposals)
 
 	staticConfCount, staticFactCount, staticInfCount, modelInfCount := countImproveSummaryTiers(finalRep.Items)
 	summary := intel.SummarizeGraph(graph)
@@ -1012,21 +683,21 @@ func (ic *intelCoordinator) runDeepImprovementMode(
 	allLayers := prependStaticReasoningLayer(staticDurMs, modelLayers)
 
 	mr := &types.ModelReasoningSummary{
-		Mode:                  mode,
-		TriggerMode:           policy.TriggerMode,
-		TaskType:              req.TaskType,
-		HostFamily:            hostFamily,
-		ReasoningDepth:        string(policy.EffectiveDepth),
-		CallsUsed:             limiter.Used(),
-		MaxModelCalls:         req.MaxModelCalls,
-		StaticConfirmedCount:  staticConfCount,
-		StaticFactCount:       staticFactCount,
-		StaticInferredCount:   staticInfCount,
-		ModelInferredCount:    modelInfCount,
-		IndependentAnalyses:   analyses,
-		Disagreements:         disagreements,
-		Adjudications:         adjudications,
-		ExecutedLayers:        types.CloneReasoningLayerRecords(allLayers),
+		Mode:                 mode,
+		TriggerMode:          policy.TriggerMode,
+		TaskType:             req.TaskType,
+		HostFamily:           hostFamily,
+		ReasoningDepth:       string(policy.EffectiveDepth),
+		CallsUsed:            limiter.Used(),
+		MaxModelCalls:        req.MaxModelCalls,
+		StaticConfirmedCount: staticConfCount,
+		StaticFactCount:      staticFactCount,
+		StaticInferredCount:  staticInfCount,
+		ModelInferredCount:   modelInfCount,
+		IndependentAnalyses:  analyses,
+		Disagreements:        disagreements,
+		Adjudications:        adjudications,
+		ExecutedLayers:       types.CloneReasoningLayerRecords(allLayers),
 		SynthesisGuidance: fmt.Sprintf(
 			"Combined %d deterministic static fact(s) and %d static inferred signal(s) with %d F-015 evidence-grounded model proposal(s), %d disagreement(s), and %d verified adjudication(s).",
 			staticFactCount, staticInfCount, modelInfCount, len(disagreements), len(adjudications),
@@ -1075,6 +746,7 @@ func (ic *intelCoordinator) runDeepCrossModelDiscussion(
 	peerProps []types.DiscoveryOpportunity,
 	knownProposals map[string]types.DiscoveryOpportunity,
 	proposalAuthorByID map[string]string,
+	proposalSigToID map[string]string,
 ) deepDiscussionResult {
 	start := time.Now()
 	var out deepDiscussionResult
@@ -1128,9 +800,9 @@ func (ic *intelCoordinator) runDeepCrossModelDiscussion(
 	}
 	out.disagreements = append(out.disagreements, t1Dis...)
 	for _, r := range t1Ref {
-		knownProposals[r.ID] = r
-		proposalAuthorByID[r.ID] = peerModel.Alias
-		out.refined = append(out.refined, r)
+		if canonOpp, added := registerCanonicalProposal(r, peerModel.Alias, "refined_r1", knownProposals, proposalAuthorByID, proposalSigToID); added {
+			out.refined = append(out.refined, canonOpp)
+		}
 	}
 
 	// Deterministic novelty stopping: stop immediately if Turn 1 yielded no novel disagreements/refinements.
@@ -1165,9 +837,9 @@ func (ic *intelCoordinator) runDeepCrossModelDiscussion(
 				}
 				out.disagreements = mergeDisagreementsDedup(out.disagreements, t2Dis)
 				for _, r := range t2Ref {
-					knownProposals[r.ID] = r
-					proposalAuthorByID[r.ID] = primaryModel.Alias
-					out.refined = append(out.refined, r)
+					if canonOpp, added := registerCanonicalProposal(r, primaryModel.Alias, "refined_r2", knownProposals, proposalAuthorByID, proposalSigToID); added {
+						out.refined = append(out.refined, canonOpp)
+					}
 				}
 			} else {
 				out.warnings = appendUniqueWarnings(out.warnings, fmt.Sprintf("deep improve discussion round 2 skipped: %v", r2Err))
@@ -1189,1021 +861,6 @@ func (ic *intelCoordinator) runDeepCrossModelDiscussion(
 		ItemsProduced: len(out.disagreements) + len(out.refined),
 	}
 	return out
-}
-
-// -----------------------------------------------------------------------------
-// Deterministic F-015 Citation, Line-Range Anchor & Claim-Locality Validators
-// -----------------------------------------------------------------------------
-
-// validateCitationPathAndLineAnchors verifies that rawRef names an existing regular
-// non-sensitive live file in sb and graph, AND validates any :line / :start-end / #Lstart-Lend
-// line anchor strictly against actual file line bounds [1, lineCount].
-func validateCitationPathAndLineAnchors(
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	rawRef string,
-	lineCache map[string]int,
-) (normCitation string, relPath string, err error) {
-	if sb == nil {
-		return "", "", errors.New("sandbox is nil")
-	}
-	clean := strings.TrimSpace(strings.Trim(strings.TrimSpace(rawRef), "`\"'"))
-	if clean == "" {
-		return "", "", errors.New("empty citation")
-	}
-
-	parsedPath, startLine, endLine, hasLine, anchorSuffix, perr := parseCitationWithLineAnchor(clean)
-	if perr != nil {
-		return "", "", perr
-	}
-	if parsedPath == "" {
-		return "", "", errors.New("citation does not reference a workspace file path")
-	}
-
-	absPath, relSlash, missing, rerr := pathutil.ResolveWorkspacePath(parsedPath, sb.Root(), true)
-	if rerr != nil || missing {
-		return "", "", fmt.Errorf("citation path %q does not exist in workspace", parsedPath)
-	}
-	info, lerr := os.Lstat(absPath)
-	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return "", "", fmt.Errorf("citation path %q is not a regular non-symlink file", parsedPath)
-	}
-	relNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(relSlash)), "./")
-	if relNorm == "" || relNorm == "." {
-		return "", "", errors.New("citation resolved to empty or root path")
-	}
-	if sb.IsSensitivePath(relNorm) {
-		return "", "", fmt.Errorf("citation path %q matches deny policy", relNorm)
-	}
-	if graph != nil && len(graph.Files) > 0 {
-		fs, ok := graph.Files[relNorm]
-		if !ok {
-			return "", "", fmt.Errorf("citation path %q is not in indexed knowledge graph", relNorm)
-		}
-		if fs.Path != "" && sb.IsSensitivePath(fs.Path) {
-			return "", "", fmt.Errorf("indexed citation path %q matches deny policy", relNorm)
-		}
-	}
-
-	if hasLine {
-		lineCount, ok := lineCache[relNorm]
-		if !ok {
-			data, _, _, _, readErr := sb.ReadWorkspaceBytes(relNorm)
-			if readErr != nil {
-				return "", "", fmt.Errorf("read cited file %q for line bounds check: %w", relNorm, readErr)
-			}
-			lineCount = countFileLines(data)
-			lineCache[relNorm] = lineCount
-		}
-		if lineCount <= 0 || startLine < 1 || startLine > lineCount || endLine < startLine || endLine > lineCount {
-			return "", "", fmt.Errorf("citation line range %d-%d out of bounds for %q (1..%d)", startLine, endLine, relNorm, lineCount)
-		}
-	}
-
-	redactedCite, _ := sandbox.RedactSecrets(relNorm + anchorSuffix)
-	return strings.TrimSpace(redactedCite), relNorm, nil
-}
-
-func countFileLines(data []byte) int {
-	if len(data) == 0 {
-		return 0
-	}
-	trimmed := bytes.TrimSuffix(data, []byte("\n"))
-	trimmed = bytes.TrimSuffix(trimmed, []byte("\r"))
-	if len(trimmed) == 0 {
-		return 1
-	}
-	return bytes.Count(trimmed, []byte("\n")) + 1
-}
-
-func parseCitationWithLineAnchor(clean string) (rawPath string, startLine, endLine int, hasLine bool, suffix string, err error) {
-	if m := deepCiteHashRangeRe.FindStringSubmatchIndex(clean); m != nil {
-		suffix = clean[m[0]:m[1]]
-		pathPart := strings.TrimSpace(clean[:m[0]])
-		s, err1 := strconv.Atoi(clean[m[2]:m[3]])
-		e := s
-		if m[4] >= 0 && m[5] > m[4] {
-			e, err1 = strconv.Atoi(clean[m[4]:m[5]])
-		}
-		if err1 != nil || s < 1 || e < s {
-			return "", 0, 0, true, "", fmt.Errorf("invalid line anchor %q", suffix)
-		}
-		return pathPart, s, e, true, suffix, nil
-	}
-	if m := deepCiteColonRangeRe.FindStringSubmatchIndex(clean); m != nil && m[0] > 1 {
-		suffix = clean[m[0]:m[1]]
-		pathPart := strings.TrimSpace(clean[:m[0]])
-		s, err1 := strconv.Atoi(clean[m[2]:m[3]])
-		e := s
-		if m[4] >= 0 && m[5] > m[4] {
-			e, err1 = strconv.Atoi(clean[m[4]:m[5]])
-		}
-		if err1 != nil || s < 1 || e < s {
-			return "", 0, 0, true, "", fmt.Errorf("invalid line anchor %q", suffix)
-		}
-		return pathPart, s, e, true, suffix, nil
-	}
-	// Reject malformed trailing anchors like "file.go:abc", "file.go:-5", "file.go:10-2".
-	if idx := strings.LastIndex(clean, ":"); idx > 1 {
-		// Ignore Windows drive letters like C:\... (idx==1 handled above).
-		tail := strings.TrimSpace(clean[idx+1:])
-		if tail != "" && !strings.ContainsAny(tail, "/\\") {
-			return "", 0, 0, false, "", fmt.Errorf("malformed citation suffix %q", ":"+tail)
-		}
-	}
-	if idx := strings.LastIndex(clean, "#"); idx > 0 {
-		return "", 0, 0, false, "", fmt.Errorf("malformed hash anchor %q", clean[idx:])
-	}
-	return intel.ParseCitationPath(clean), 0, 0, false, "", nil
-}
-
-func isCitationClaimLocalToFiles(
-	candRelPath string,
-	targetRelFiles []string,
-	importAdj map[string]map[string]bool,
-) bool {
-	if candRelPath == "" || len(targetRelFiles) == 0 {
-		return false
-	}
-	candMod := reasoningModuleDir(candRelPath)
-	for _, tf := range targetRelFiles {
-		tfNorm := strings.TrimPrefix(path.Clean(filepath.ToSlash(tf)), "./")
-		if tfNorm == "" {
-			continue
-		}
-		if tfNorm == candRelPath {
-			return true
-		}
-		tMod := reasoningModuleDir(tfNorm)
-		if candMod != "" && tMod == candMod {
-			return true
-		}
-		if tMod != "" && candMod != "" && importAdj[tMod][candMod] {
-			return true
-		}
-	}
-	return false
-}
-
-func resolveProposalFileAnchors(
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	lineCache map[string]int,
-	opp types.DiscoveryOpportunity,
-) []string {
-	var paths []string
-	seen := map[string]bool{}
-	for _, r := range opp.EvidenceRefs {
-		if sb != nil {
-			_, relNorm, err := validateCitationPathAndLineAnchors(sb, graph, r, lineCache)
-			if err != nil || relNorm == "" {
-				continue
-			}
-			if !seen[relNorm] {
-				seen[relNorm] = true
-				paths = append(paths, relNorm)
-			}
-			continue
-		}
-		p := intel.ParseCitationPath(r)
-		if p == "" {
-			continue
-		}
-		norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(p)), "./")
-		if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
-			continue
-		}
-		if graph != nil && len(graph.Files) > 0 {
-			if _, ok := graph.Files[norm]; !ok {
-				continue
-			}
-		}
-		if !seen[norm] {
-			seen[norm] = true
-			paths = append(paths, norm)
-		}
-	}
-	return paths
-}
-
-func extractDiscoveryTargetPathsFromProposal(opp types.DiscoveryOpportunity) []string {
-	var paths []string
-	seen := map[string]bool{}
-	for _, r := range opp.EvidenceRefs {
-		p := intel.ParseCitationPath(r)
-		if p == "" {
-			continue
-		}
-		norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(p)), "./")
-		if norm != "" && !seen[norm] {
-			seen[norm] = true
-			paths = append(paths, norm)
-		}
-	}
-	return paths
-}
-
-func parseAndValidateDeepProposals(
-	raw string,
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	lineCache map[string]int,
-	importAdj map[string]map[string]bool,
-	sourceKind string,
-	authorAlias string,
-) ([]types.DiscoveryOpportunity, int, error) {
-	cleaned := stripDeepJSONFence(raw)
-	dec := json.NewDecoder(strings.NewReader(cleaned))
-	var top map[string]json.RawMessage
-	if err := dec.Decode(&top); err != nil {
-		return nil, 0, fmt.Errorf("decode JSON object: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, 0, errors.New("trailing data after proposals JSON")
-	}
-
-	var payload deepModelProposalPayload
-	if err := json.Unmarshal([]byte(cleaned), &payload); err != nil {
-		return nil, 0, err
-	}
-	rawList := append([]json.RawMessage(nil), payload.Proposals...)
-	rawList = append(rawList, payload.Opportunities...)
-	rawList = append(rawList, payload.Risks...)
-	if len(rawList) == 0 {
-		// Require at least one recognized array key when JSON was empty of keys.
-		hasKnownKey := false
-		for k := range top {
-			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "proposals", "opportunities", "evolution_risks":
-				hasKnownKey = true
-			}
-		}
-		if !hasKnownKey {
-			return nil, 0, errors.New("missing proposals/opportunities array in JSON response")
-		}
-		return nil, 0, nil
-	}
-
-	var valid []types.DiscoveryOpportunity
-	rejected := 0
-	for _, itemRaw := range rawList {
-		if len(valid) >= deepImproveMaxModelSuggestions {
-			break
-		}
-		var item rawDeepProposalItem
-		if err := json.Unmarshal(itemRaw, &item); err != nil {
-			rejected++
-			continue
-		}
-		opp, ok := validateAndNormalizeDeepProposal(item, sb, graph, lineCache, importAdj, sourceKind, authorAlias)
-		if !ok {
-			rejected++
-			continue
-		}
-		valid = append(valid, opp)
-	}
-	return valid, rejected, nil
-}
-
-func validateAndNormalizeDeepProposal(
-	item rawDeepProposalItem,
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	lineCache map[string]int,
-	importAdj map[string]map[string]bool,
-	sourceKind string,
-	authorAlias string,
-) (types.DiscoveryOpportunity, bool) {
-	persp := types.DiscoveryPerspective(strings.ToLower(strings.TrimSpace(item.Perspective)))
-	if persp == "" {
-		persp = types.PerspectiveReliability
-	}
-	if !persp.IsValid() {
-		return types.DiscoveryOpportunity{}, false
-	}
-
-	tier := types.EpistemicTier(strings.ToUpper(strings.TrimSpace(item.EpistemicTier)))
-	evoCat := types.EvolutionRiskCategory(strings.ToLower(strings.TrimSpace(item.EvolutionCategory)))
-	// Never permit model proposals to assert CONFIRMED or STRONGLY_SUPPORTED; clamp strictly to INFERRED / SPECULATIVE.
-	if evoCat != "" || tier == types.EpistemicSpeculative {
-		tier = types.EpistemicSpeculative
-	} else {
-		tier = types.EpistemicInferred
-	}
-
-	if len(item.EvidenceRefs) == 0 {
-		return types.DiscoveryOpportunity{}, false
-	}
-	var validRefs []string
-	var citedRelFiles []string
-	seenRef := map[string]bool{}
-	for _, rawRef := range item.EvidenceRefs {
-		normCite, relNorm, err := validateCitationPathAndLineAnchors(sb, graph, rawRef, lineCache)
-		if err != nil {
-			return types.DiscoveryOpportunity{}, false
-		}
-		if !seenRef[normCite] {
-			seenRef[normCite] = true
-			validRefs = append(validRefs, normCite)
-			citedRelFiles = append(citedRelFiles, relNorm)
-		}
-	}
-	if len(validRefs) == 0 {
-		return types.DiscoveryOpportunity{}, false
-	}
-
-	// Verify claim-locality: if ImpactScope/AffectedWorkflow names specific indexed paths/modules,
-	// ensure at least one cited file overlaps or lies within 1-hop EdgeImports adjacency.
-	if !proposalScopeClaimLocal(item, citedRelFiles, graph, importAdj) {
-		return types.DiscoveryOpportunity{}, false
-	}
-
-	sol := strings.TrimSpace(item.RecommendedSolution)
-	if sol == "" {
-		sol = strings.TrimSpace(item.RecommendedAction)
-	}
-	cand := types.DiscoveryOpportunity{
-		ID:                         strings.TrimSpace(item.ID),
-		Title:                      strings.TrimSpace(item.Title),
-		Perspective:                persp,
-		ActionTier:                 types.DiscoveryActionTier(strings.ToLower(strings.TrimSpace(item.ActionTier))),
-		Bucket:                     types.NormalizeRecommendationBucket(item.Bucket),
-		SourceKind:                 "model_inference",
-		EvolutionCategory:          evoCat,
-		EpistemicTier:              tier,
-		WhatIsMissing:              strings.TrimSpace(item.WhatIsMissing),
-		WhyItMatters:               strings.TrimSpace(item.WhyItMatters),
-		Problem:                    strings.TrimSpace(item.Problem),
-		ImpactScope:                strings.TrimSpace(item.ImpactScope),
-		WhyWorthHandling:           strings.TrimSpace(item.WhyWorthHandling),
-		AffectedWorkflow:           strings.TrimSpace(item.AffectedWorkflow),
-		EvidenceRefs:               validRefs,
-		ConsequenceIfUnresolved:    strings.TrimSpace(item.ConsequenceIfUnresolved),
-		RecommendedSolution:        sol,
-		Alternatives:               types.CloneStringSlice(item.Alternatives),
-		EstimatedCost:              strings.TrimSpace(item.EstimatedCost),
-		ExpectedBenefit:            strings.TrimSpace(item.ExpectedBenefit),
-		PotentialSideEffects:       types.CloneStringSlice(item.PotentialSideEffects),
-		VerificationMethod:         strings.TrimSpace(item.VerificationMethod),
-		Assumptions:                types.CloneStringSlice(item.Assumptions),
-		UserValue:                  item.UserValue,
-		EngineeringImpact:          item.EngineeringImpact,
-		ImplementationCost:         item.ImplementationCost,
-		TechnicalRisk:              item.TechnicalRisk,
-		DependencyImpact:           item.DependencyImpact,
-		LongTermMaintenanceBenefit: item.LongTermMaintenanceBenefit,
-		Confidence:                 item.Confidence,
-	}
-
-	validated, err := intel.ValidateDiscoveryOpportunity(sb, graph, cand)
-	if err != nil {
-		return types.DiscoveryOpportunity{}, false
-	}
-	// Preserve line-range anchors checked above (intel.ValidateDiscoveryOpportunity preserves :line and #L..).
-	if validated.ID == "" {
-		validated.ID = fmt.Sprintf("deep:%s:%s", authorAlias, types.SHA256Hex([]byte(validated.Title+"\x00"+strings.Join(validRefs, ",")))[:10])
-	}
-	validated.SourceKind = sourceKind
-	validated.EpistemicTier = tier
-	return validated, true
-}
-
-var explicitRepoPathTokenRe = regexp.MustCompile(`[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+(?:\.[A-Za-z0-9]+)?`)
-
-func proposalScopeClaimLocal(
-	item rawDeepProposalItem,
-	citedRelFiles []string,
-	graph *types.ProjectKnowledgeGraph,
-	importAdj map[string]map[string]bool,
-) bool {
-	if graph == nil || len(graph.Files) == 0 {
-		return true
-	}
-	scopeText := item.ImpactScope + "\n" + item.AffectedWorkflow
-	matches := explicitRepoPathTokenRe.FindAllString(scopeText, -1)
-	if len(matches) == 0 {
-		return true
-	}
-	var indexedMentioned []string
-	for _, m := range matches {
-		norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(m)), "./")
-		if _, isFile := graph.Files[norm]; isFile {
-			indexedMentioned = append(indexedMentioned, norm)
-			continue
-		}
-		if _, isMod := graph.Nodes["module:"+norm]; isMod {
-			indexedMentioned = append(indexedMentioned, norm+"/dummy")
-		}
-	}
-	if len(indexedMentioned) == 0 {
-		return true
-	}
-	for _, cited := range citedRelFiles {
-		if isCitationClaimLocalToFiles(cited, indexedMentioned, importAdj) {
-			return true
-		}
-	}
-	return false
-}
-
-func decodeStrictDeepDiscussionJSON(raw string) (rawDeepDiscussionResponse, error) {
-	cleaned := stripDeepJSONFence(raw)
-	dec := json.NewDecoder(strings.NewReader(cleaned))
-	var top map[string]json.RawMessage
-	if err := dec.Decode(&top); err != nil {
-		return rawDeepDiscussionResponse{}, fmt.Errorf("decode discussion JSON: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return rawDeepDiscussionResponse{}, errors.New("trailing data after discussion JSON")
-	}
-	var parsed rawDeepDiscussionResponse
-	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
-		return rawDeepDiscussionResponse{}, err
-	}
-	return parsed, nil
-}
-
-func validateDiscussionOutputs(
-	parsed rawDeepDiscussionResponse,
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	lineCache map[string]int,
-	importAdj map[string]map[string]bool,
-	primaryAlias string,
-	peerAlias string,
-	knownProposals map[string]types.DiscoveryOpportunity,
-) ([]types.ModelDisagreement, []types.DiscoveryOpportunity, int) {
-	var (
-		validDis []types.ModelDisagreement
-		validRef []types.DiscoveryOpportunity
-		dropped  int
-	)
-	seenDis := map[string]bool{}
-	for _, d := range parsed.Disagreements {
-		if len(validDis) >= deepImproveMaxDisagreements {
-			break
-		}
-		stance := strings.ToUpper(strings.TrimSpace(d.Stance))
-		if stance != "CORROBORATE" && stance != "CHALLENGE" && stance != "REFINE" {
-			dropped++
-			continue
-		}
-		topic, _ := sandbox.RedactSecrets(strings.TrimSpace(d.Topic))
-		pPos, _ := sandbox.RedactSecrets(strings.TrimSpace(d.PrimaryPosition))
-		peerPos, _ := sandbox.RedactSecrets(strings.TrimSpace(d.PeerPosition))
-		resText, _ := sandbox.RedactSecrets(strings.TrimSpace(d.Resolution))
-		if topic == "" || pPos == "" || peerPos == "" || len(d.EvidenceRefs) == 0 {
-			dropped++
-			continue
-		}
-		if sb != nil && (textMentionsDeniedPath(sb, topic, nil) || textMentionsDeniedPath(sb, pPos, nil) || textMentionsDeniedPath(sb, peerPos, nil)) {
-			dropped++
-			continue
-		}
-
-		targetID := strings.TrimSpace(d.TargetID)
-		if targetID == "" {
-			dropped++
-			continue
-		}
-		tProp, ok := knownProposals[targetID]
-		if !ok {
-			dropped++
-			continue
-		}
-		targetFiles := resolveProposalFileAnchors(sb, graph, lineCache, tProp)
-		if len(targetFiles) == 0 {
-			dropped++
-			continue
-		}
-
-		var safeRefs []string
-		invalidCite := false
-		for _, rawRef := range d.EvidenceRefs {
-			normCite, relNorm, err := validateCitationPathAndLineAnchors(sb, graph, rawRef, lineCache)
-			if err != nil {
-				invalidCite = true
-				break
-			}
-			if !isCitationClaimLocalToFiles(relNorm, targetFiles, importAdj) {
-				invalidCite = true
-				break
-			}
-			safeRefs = append(safeRefs, normCite)
-		}
-		if invalidCite || len(safeRefs) == 0 {
-			dropped++
-			continue
-		}
-
-		id := strings.TrimSpace(d.ID)
-		if id == "" {
-			id = "dis_" + types.SHA256Hex([]byte(topic+"\x00"+targetID+"\x00"+strings.Join(safeRefs, ",")))[:8]
-		}
-		if seenDis[id] {
-			continue
-		}
-		seenDis[id] = true
-		validDis = append(validDis, types.ModelDisagreement{
-			ID:              id,
-			Topic:           topic,
-			TargetID:        targetID,
-			Stance:          stance,
-			PrimaryModel:    primaryAlias,
-			PeerModel:       peerAlias,
-			PrimaryPosition: pPos,
-			PeerPosition:    peerPos,
-			EvidenceRefs:    safeRefs,
-			Resolution:      resText,
-		})
-	}
-
-	for _, rawProp := range parsed.RefinedProposals {
-		var item rawDeepProposalItem
-		if err := json.Unmarshal(rawProp, &item); err != nil {
-			dropped++
-			continue
-		}
-		opp, ok := validateAndNormalizeDeepProposal(item, sb, graph, lineCache, importAdj, "cross_model_synthesized", peerAlias)
-		if !ok {
-			dropped++
-			continue
-		}
-		validRef = append(validRef, opp)
-	}
-	return validDis, validRef, dropped
-}
-
-func mergeDisagreementsDedup(base, extra []types.ModelDisagreement) []types.ModelDisagreement {
-	seen := make(map[string]bool, len(base)+len(extra))
-	out := make([]types.ModelDisagreement, 0, len(base)+len(extra))
-	for _, d := range base {
-		seen[d.ID] = true
-		out = append(out, d)
-	}
-	for _, d := range extra {
-		if seen[d.ID] || len(out) >= deepImproveMaxDisagreements {
-			continue
-		}
-		seen[d.ID] = true
-		out = append(out, d)
-	}
-	return out
-}
-
-func parseAndValidateAdjudications(
-	raw string,
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	lineCache map[string]int,
-	importAdj map[string]map[string]bool,
-	knownProposals map[string]types.DiscoveryOpportunity,
-	proposalAuthorByID map[string]string,
-	validDisagreements []types.ModelDisagreement,
-) ([]types.ProposalAdjudication, int, error) {
-	cleaned := stripDeepJSONFence(raw)
-	dec := json.NewDecoder(strings.NewReader(cleaned))
-	var top map[string]json.RawMessage
-	if err := dec.Decode(&top); err != nil {
-		return nil, 0, fmt.Errorf("decode adjudication JSON: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, 0, errors.New("trailing data after adjudication JSON")
-	}
-	var parsed rawDeepAdjudicationResponse
-	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
-		return nil, 0, err
-	}
-	if _, hasKey := top["adjudications"]; !hasKey {
-		return nil, 0, errors.New("missing adjudications array in JSON response")
-	}
-
-	knownDisSet := make(map[string]bool, len(validDisagreements))
-	for _, d := range validDisagreements {
-		knownDisSet[d.ID] = true
-	}
-
-	var valid []types.ProposalAdjudication
-	dropped := 0
-	seenProp := map[string]bool{}
-	for _, adj := range parsed.Adjudications {
-		if len(valid) >= deepImproveMaxAdjudications {
-			break
-		}
-		propID := strings.TrimSpace(adj.ProposalID)
-		targetProp, knownProp := knownProposals[propID]
-		if propID == "" || !knownProp || seenProp[propID] {
-			dropped++
-			continue
-		}
-		disp := strings.ToLower(strings.TrimSpace(adj.Disposition))
-		switch disp {
-		case "accepted", "refined", "rejected", "deferred":
-		default:
-			dropped++
-			continue
-		}
-		rationale, _ := sandbox.RedactSecrets(strings.TrimSpace(adj.Rationale))
-		if rationale == "" || (sb != nil && textMentionsDeniedPath(sb, rationale, nil)) {
-			dropped++
-			continue
-		}
-		if len(adj.EvidenceRefs) == 0 {
-			dropped++
-			continue
-		}
-
-		targetFiles := extractDiscoveryTargetPathsFromProposal(targetProp)
-		if len(targetFiles) == 0 {
-			// Fallback to explicit repo file tokens inside target proposal's Problem/Summary/ImpactScope.
-			scopeText := targetProp.ImpactScope + "\n" + targetProp.Problem + "\n" + targetProp.WhatIsMissing
-			for _, m := range explicitRepoPathTokenRe.FindAllString(scopeText, -1) {
-				norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(m)), "./")
-				if graph != nil {
-					if _, exists := graph.Files[norm]; exists {
-						targetFiles = append(targetFiles, norm)
-					} else if _, existsMod := graph.Nodes["module:"+norm]; existsMod {
-						targetFiles = append(targetFiles, norm+"/dummy")
-					}
-				}
-			}
-		}
-
-		var safeRefs []string
-		failedValidation := false
-		for _, rawRef := range adj.EvidenceRefs {
-			normCite, relNorm, err := validateCitationPathAndLineAnchors(sb, graph, rawRef, lineCache)
-			if err != nil {
-				failedValidation = true
-				break
-			}
-			// F-015 Strict Target-Proposal Evidence Binding:
-			// Every citation on an adjudication MUST overlap target proposal's cited files,
-			// module, or 1-hop EdgeImports adjacency.
-			if len(targetFiles) > 0 && !isCitationClaimLocalToFiles(relNorm, targetFiles, importAdj) {
-				failedValidation = true
-				break
-			}
-			safeRefs = append(safeRefs, normCite)
-		}
-		if failedValidation || len(safeRefs) == 0 {
-			dropped++
-			continue
-		}
-
-		resolvedDisID := strings.TrimSpace(adj.ResolvedDisagreementID)
-		if resolvedDisID != "" && !knownDisSet[resolvedDisID] {
-			resolvedDisID = ""
-		}
-		title := strings.TrimSpace(adj.Title)
-		if title == "" {
-			title = targetProp.Title
-		}
-		title, _ = sandbox.RedactSecrets(title)
-
-		proposedBy := strings.TrimSpace(adj.ProposedBy)
-		if proposedBy == "" {
-			proposedBy = proposalAuthorByID[propID]
-		}
-		bucket := types.NormalizeRecommendationBucket(adj.Bucket)
-		if bucket == "" {
-			bucket = targetProp.Bucket
-		}
-		if bucket == "" {
-			bucket = types.BucketValuableImprovement
-		}
-		actionTier := intel.ActionTierForRecommendationBucket(bucket)
-
-		seenProp[propID] = true
-		valid = append(valid, types.ProposalAdjudication{
-			ProposalID:             propID,
-			Title:                  title,
-			ProposedBy:             proposedBy,
-			Disposition:            disp,
-			Rationale:              rationale,
-			EvidenceVerified:       true,
-			EvidenceRefs:           safeRefs,
-			ResolvedDisagreementID: resolvedDisID,
-			Bucket:                 bucket,
-			ActionTier:             actionTier,
-		})
-	}
-	return valid, dropped, nil
-}
-
-// -----------------------------------------------------------------------------
-// Prompts, Helpers & Degraded Summary Construction
-// -----------------------------------------------------------------------------
-
-func buildDeepImproveContext(
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	staticRep types.ImprovementReport,
-	csi crossSessionIntelligence,
-	req transport.ProjectRequest,
-) string {
-	var b strings.Builder
-	b.WriteString("# Workspace Continuous Improvement Context (Read-Only, Policy-Filtered)\n")
-	if graph != nil {
-		b.WriteString(fmt.Sprintf("Indexed files: %d, modules: %d\n", len(graph.Files), countModuleNodes(graph)))
-		files := make([]string, 0, len(graph.Files))
-		for fp := range graph.Files {
-			if sb == nil || !sb.IsSensitivePath(fp) {
-				files = append(files, fp)
-			}
-		}
-		sort.Strings(files)
-		if len(files) > 50 {
-			files = files[:50]
-		}
-		b.WriteString("## Allowed Live Workspace Files\n")
-		for _, fp := range files {
-			b.WriteString("- " + fp + "\n")
-		}
-		// Include compact excerpts of up to 8 key code files (focus_paths prioritized).
-		excerpts := selectKeyFileExcerptsForDeepImprove(sb, graph, files, req.FocusPaths, 8, 2400)
-		if len(excerpts) > 0 {
-			b.WriteString("\n## Live Source File Excerpts (With Line Numbers)\n")
-			for _, ex := range excerpts {
-				b.WriteString(ex)
-			}
-		}
-	}
-
-	if len(staticRep.Items) > 0 {
-		b.WriteString("\n## Static Continuous Improvement Candidates\n")
-		limit := len(staticRep.Items)
-		if limit > 15 {
-			limit = 15
-		}
-		for i := 0; i < limit; i++ {
-			it := staticRep.Items[i]
-			b.WriteString(fmt.Sprintf("- %s [%s|%s]: %s (refs=%s)\n", it.ID, it.Category, it.Bucket, it.Title, strings.Join(it.EvidenceRefs, ", ")))
-		}
-	}
-
-	if staticRep.KnowledgeQuality.BaselineDriftCount > 0 {
-		b.WriteString(fmt.Sprintf("\n## Unimplemented Baseline Requirements (%d)\n", staticRep.KnowledgeQuality.BaselineDriftCount))
-		for _, u := range staticRep.KnowledgeQuality.UnimplementedBaselineRequirements {
-			b.WriteString("- " + u + "\n")
-		}
-	}
-
-	if len(csi.historicalTradeoffs) > 0 {
-		b.WriteString("\n## Historical Decision Tradeoffs\n")
-		limit := len(csi.historicalTradeoffs)
-		if limit > 8 {
-			limit = 8
-		}
-		for i := 0; i < limit; i++ {
-			tr := csi.historicalTradeoffs[i]
-			b.WriteString(fmt.Sprintf("- %s (%s): rationale=%s accepted=%v rejected=%v stale=%v\n",
-				tr.DecisionID, tr.Outcome, tr.Rationale, tr.AcceptedRecommendations, tr.RejectedAlternatives, tr.Stale))
-		}
-	}
-	return b.String()
-}
-
-func countModuleNodes(g *types.ProjectKnowledgeGraph) int {
-	if g == nil {
-		return 0
-	}
-	n := 0
-	for _, node := range g.Nodes {
-		if node.Kind == types.NodeModule {
-			n++
-		}
-	}
-	return n
-}
-
-func selectKeyFileExcerptsForDeepImprove(
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	sortedFiles []string,
-	focusPaths []string,
-	maxFiles int,
-	maxBytesPerFile int,
-) []string {
-	if sb == nil || len(sortedFiles) == 0 || maxFiles <= 0 {
-		return nil
-	}
-	normFocus := normalizeDeepFocusPaths(sb, focusPaths)
-	var prioritized []string
-	var rest []string
-	for _, fp := range sortedFiles {
-		if isBaselineNonLiveDocPath(fp) {
-			continue
-		}
-		matchedFocus := false
-		for _, foc := range normFocus {
-			if fp == foc || strings.HasPrefix(fp, foc+"/") {
-				matchedFocus = true
-				break
-			}
-		}
-		if matchedFocus {
-			prioritized = append(prioritized, fp)
-		} else {
-			rest = append(rest, fp)
-		}
-	}
-	ordered := append(prioritized, rest...)
-	if len(ordered) > maxFiles {
-		ordered = ordered[:maxFiles]
-	}
-
-	var excerpts []string
-	for _, fp := range ordered {
-		raw, _, normRel, tooLarge, err := sb.ReadWorkspaceBytesLimited(fp, int64(maxBytesPerFile))
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		_ = tooLarge
-		text, _ := sandbox.RedactSecrets(string(raw))
-		lines := strings.Split(strings.TrimRight(text, "\r\n"), "\n")
-		var eb strings.Builder
-		eb.WriteString(fmt.Sprintf("### %s (%d lines shown)\n", normRel, len(lines)))
-		for i, line := range lines {
-			if i >= 80 {
-				break
-			}
-			eb.WriteString(fmt.Sprintf("%d: %s\n", i+1, line))
-		}
-		excerpts = append(excerpts, eb.String())
-	}
-	return excerpts
-}
-
-func buildDeepImproveAnalysisPrompt(roleLabel, alias, contextText string, req transport.ProjectRequest) (string, string) {
-	sys := "You are an independent senior software engineering reviewer running a read-only, tool-free Deep Improvement Mode analysis.\n" +
-		"Emit ONLY valid JSON: {\"proposals\":[{\"id\":\"...\",\"title\":\"...\",\"perspective\":\"reliability|architecture|functional_completeness|code_quality|maintainability|extensibility|performance|compatibility|product_opportunities|user_experience\"," +
-		"\"recommendation_bucket\":\"mandatory_correction|valuable_improvement|product_opportunity|speculative_idea\"," +
-		"\"epistemic_tier\":\"INFERRED|SPECULATIVE\",\"what_is_missing\":\"...\",\"why_it_matters\":\"...\",\"problem\":\"...\",\"impact_scope\":\"...\",\"why_worth_handling\":\"...\",\"affected_workflow\":\"...\"," +
-		"\"evidence_refs\":[\"path/file.go:1-10\"],\"consequence_if_unresolved\":\"...\",\"recommended_solution\":\"...\"," +
-		"\"alternatives\":[\"...\",\"...\"],\"estimated_cost\":\"...\",\"expected_benefit\":\"...\",\"potential_side_effects\":[\"...\"],\"verification_method\":\"...\"," +
-		"\"user_value\":4,\"engineering_impact\":4,\"implementation_cost\":2,\"technical_risk\":2,\"confidence\":0.85}]}.\n" +
-		"STRICT GROUNDING RULES:\n" +
-		"1. Every evidence_refs path MUST exist in Allowed Live Workspace Files and line anchors MUST lie strictly within actual file lines.\n" +
-		"2. Supply ALL 9 concrete explanation fields with substantive engineering detail (never filler like TBD/TODO/none).\n" +
-		"3. Never claim CONFIRMED for model inferences; keep epistemic_tier strictly INFERRED or SPECULATIVE.\n"
-	usr := appendTaskReasoningContext(fmt.Sprintf("Role: %s (%s)\n\n%s", roleLabel, alias, contextText), req)
-	return sys, usr
-}
-
-func buildDeepDiscussionPrompt(
-	speakerAlias string,
-	otherAlias string,
-	otherProps []types.DiscoveryOpportunity,
-	speakerProps []types.DiscoveryOpportunity,
-	priorDisagreements []types.ModelDisagreement,
-	round int,
-) (string, string) {
-	sys := "You are participating in a bounded cross-model architectural discussion on continuous improvement proposals.\n" +
-		"Emit ONLY valid JSON: {\"disagreements\":[{\"id\":\"dis_1\",\"topic\":\"...\",\"target_id\":\"<existing proposal id>\",\"stance\":\"CORROBORATE|CHALLENGE|REFINE\",\"primary_position\":\"...\",\"peer_position\":\"...\",\"evidence_refs\":[\"path/file.go:1-10\"],\"resolution\":\"...\"}],\"refined_proposals\":[],\"no_novelty\":false}.\n" +
-		"RULES:\n" +
-		"1. Every disagreement MUST include a non-empty target_id matching an existing proposal ID below and cite ONLY exact non-sensitive file paths with valid line anchors related to that target proposal's module or direct imports.\n" +
-		"2. If no novel challenge/refinement exists, set \"no_novelty\":true and emit empty arrays.\n"
-	var usr strings.Builder
-	usr.WriteString(fmt.Sprintf("# Cross-Model Discussion Round %d (Speaker=%s, Counterpart=%s)\n", round, speakerAlias, otherAlias))
-	usr.WriteString("\n## Proposals Under Review\n")
-	for _, p := range otherProps {
-		usr.WriteString(fmt.Sprintf("- %s [%s]: %s | %s (refs=%s)\n", p.ID, p.Bucket, p.Title, p.RecommendedSolution, strings.Join(p.EvidenceRefs, ", ")))
-	}
-	if len(speakerProps) > 0 {
-		usr.WriteString("\n## Your Own Prior Proposals\n")
-		for _, p := range speakerProps {
-			usr.WriteString(fmt.Sprintf("- %s [%s]: %s (refs=%s)\n", p.ID, p.Bucket, p.Title, strings.Join(p.EvidenceRefs, ", ")))
-		}
-	}
-	if len(priorDisagreements) > 0 {
-		usr.WriteString("\n## Prior Round Disagreements\n")
-		for _, d := range priorDisagreements {
-			usr.WriteString(fmt.Sprintf("- %s [%s target=%s]: %s (%s)\n", d.ID, d.Stance, d.TargetID, d.Topic, strings.Join(d.EvidenceRefs, ", ")))
-		}
-	}
-	return sys, usr.String()
-}
-
-func buildDeepImproveAdjudicationPrompt(
-	sb *sandbox.Sandbox,
-	graph *types.ProjectKnowledgeGraph,
-	primaryAlias string,
-	knownProposals map[string]types.DiscoveryOpportunity,
-	disagreements []types.ModelDisagreement,
-) (string, string) {
-	sys := "You are the primary adjudicator verifying candidate improvement proposals and cross-model disagreements strictly against live code evidence.\n" +
-		"Emit ONLY valid JSON: {\"adjudications\":[{\"proposal_id\":\"<exact ID below>\",\"disposition\":\"accepted|refined|rejected|deferred\",\"rationale\":\"...\",\"evidence_refs\":[\"path/file.go:1-10\"],\"resolved_disagreement_id\":\"\",\"recommendation_bucket\":\"mandatory_correction|valuable_improvement|product_opportunity|speculative_idea\"}]}.\n" +
-		"STRICT ADJUDICATION RULES:\n" +
-		"1. proposal_id MUST match an exact listed proposal ID.\n" +
-		"2. evidence_refs MUST cite exact live file paths/line ranges directly bound to that proposal's target files, module, or 1-hop imports.\n"
-	var usr strings.Builder
-	usr.WriteString(fmt.Sprintf("# Primary Adjudication (Model=%s)\n\n## Known Candidate Proposals\n", primaryAlias))
-	ids := make([]string, 0, len(knownProposals))
-	for id := range knownProposals {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		p := knownProposals[id]
-		usr.WriteString(fmt.Sprintf("- %s [%s]: %s (refs=%s)\n", p.ID, p.Bucket, p.Title, strings.Join(p.EvidenceRefs, ", ")))
-	}
-	if len(disagreements) > 0 {
-		usr.WriteString("\n## Validated Disagreements\n")
-		for _, d := range disagreements {
-			usr.WriteString(fmt.Sprintf("- %s [%s target=%s]: %s | primary=%s | peer=%s (refs=%s)\n",
-				d.ID, d.Stance, d.TargetID, d.Topic, d.PrimaryPosition, d.PeerPosition, strings.Join(d.EvidenceRefs, ", ")))
-		}
-	}
-	return sys, usr.String()
-}
-
-func improvementItemFromDeepModelOpp(opp types.DiscoveryOpportunity) types.ImprovementItem {
-	cp := types.CloneDiscoveryOpportunity(opp)
-	intel.EnsureRecommendationNineFields(&cp)
-	bucket := types.NormalizeRecommendationBucket(string(cp.Bucket))
-	if bucket == "" {
-		bucket = types.BucketValuableImprovement
-	}
-	cat := "simplification"
-	switch cp.Perspective {
-	case types.PerspectiveArchitecture, types.PerspectiveMaintainability, types.PerspectiveExtensibility:
-		cat = "architectural_degradation"
-	case types.PerspectiveReliability, types.PerspectiveCodeQuality:
-		if strings.Contains(strings.ToLower(cp.Title), "test") {
-			cat = "missing_tests"
-		}
-	case types.PerspectiveFunctionalCompleteness, types.PerspectiveCompatibility:
-		cat = "recent_change_gap"
-	}
-	src := strings.TrimSpace(cp.SourceKind)
-	if src == "" {
-		src = "model_inference"
-	}
-	tier := cp.EpistemicTier
-	if tier != types.EpistemicSpeculative {
-		tier = types.EpistemicInferred
-	}
-	prio := normalizeDeepOppScoreTo100(cp.PriorityScore)
-	if bucket == types.BucketMandatoryCorrection && prio < 85.0 {
-		prio = 85.0
-	}
-	item := types.ImprovementItem{
-		ID:                   cp.ID,
-		Category:             cat,
-		Title:                cp.Title,
-		ActionTier:           intel.ActionTierForRecommendationBucket(bucket),
-		Bucket:               bucket,
-		SourceKind:           src,
-		EpistemicTier:        tier,
-		Summary:              cp.WhyItMatters,
-		Problem:              cp.Problem,
-		ImpactScope:          cp.ImpactScope,
-		WhyWorthHandling:     cp.WhyWorthHandling,
-		EvidenceRefs:         types.CloneStringSlice(cp.EvidenceRefs),
-		RecommendedAction:    cp.RecommendedSolution,
-		Alternatives:         types.CloneStringSlice(cp.Alternatives),
-		ImplementationCost:   cp.ImplementationCost,
-		EstimatedCost:        cp.EstimatedCost,
-		PotentialSideEffects: types.CloneStringSlice(cp.PotentialSideEffects),
-		VerificationMethod:   cp.VerificationMethod,
-		PriorityScore:        prio,
-	}
-	intel.EnsureImprovementItemNineFields(&item)
-	return item
-}
-
-func normalizeDeepOppScoreTo100(score float64) float64 {
-	if score <= 0 {
-		return 0
-	}
-	norm := (score / 3.85) * 100.0
-	if norm > 100.0 {
-		norm = 100.0
-	}
-	return math.Round(norm*10) / 10
-}
-
-func countImproveSummaryTiers(items []types.ImprovementItem) (staticConfirmed, staticFacts, staticInferred, modelInferred int) {
-	for _, it := range items {
-		isModel := it.SourceKind == "model_inference" || it.SourceKind == "cross_model_synthesized"
-		if isModel {
-			modelInferred++
-			continue
-		}
-		if it.EpistemicTier == types.EpistemicConfirmed {
-			staticConfirmed++
-			staticFacts++
-		} else if it.EpistemicTier == types.EpistemicStronglySupported {
-			staticFacts++
-		} else {
-			staticInferred++
-		}
-	}
-	return staticConfirmed, staticFacts, staticInferred, modelInferred
 }
 
 func buildIndependentAnalysisRecord(used types.ModelConfig, opps []types.DiscoveryOpportunity, rejected int) types.ModelIndependentAnalysis {
@@ -2316,6 +973,7 @@ func buildSkippedDeepStages(status, reason, primaryAlias, primaryFam string, has
 
 func (ic *intelCoordinator) finalizeDeepDegradedResponse(
 	pol *config.ResolvedWorkspacePolicy,
+	sb *sandbox.Sandbox,
 	req transport.ProjectRequest,
 	rep types.ImprovementReport,
 	policy intel.ProjectReasoningPolicy,
@@ -2325,6 +983,7 @@ func (ic *intelCoordinator) finalizeDeepDegradedResponse(
 	warnings []string,
 	degradeErr error,
 ) *transport.ProjectResponse {
+	_ = sb
 	staticConf, staticFacts, staticInf, _ := countImproveSummaryTiers(rep.Items)
 	degSummary, degLayers, degWarn := buildAdaptiveDegradedSummary(req, policy, staticDurMs, staticConf, callsUsed, degradeErr)
 	degSummary.StaticFactCount = staticFacts
@@ -2349,17 +1008,234 @@ func (ic *intelCoordinator) finalizeDeepDegradedResponse(
 	return resp
 }
 
-func stripDeepJSONFence(raw string) string {
-	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(s, "```") {
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-			s = strings.TrimSpace(s[nl+1:])
-			s = strings.TrimSpace(strings.TrimSuffix(s, "```"))
+func canonicalDeepProposalSignature(opp types.DiscoveryOpportunity) string {
+	title := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(opp.Title))), " ")
+	sol := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(opp.RecommendedSolution))), " ")
+	refs := make([]string, 0, len(opp.EvidenceRefs))
+	for _, r := range opp.EvidenceRefs {
+		if p := intel.ParseCitationPath(r); p != "" {
+			refs = append(refs, strings.ToLower(strings.TrimPrefix(path.Clean(filepath.ToSlash(p)), "./")))
 		}
 	}
-	return s
+	sort.Strings(refs)
+	if title == "" && sol == "" && len(refs) == 0 {
+		return ""
+	}
+	return title + "\x00" + strings.Join(refs, ",") + "\x00" + sol
 }
 
-func emptyImproveSummaryStats(items []types.ImprovementItem) *types.DiscoveryRankingSummary {
-	return buildDeepImprovementRankingSummary(items, 0)
+// registerCanonicalProposal enforces collision-free canonical ProposalIDs across Stages 1-4 & merge:
+//   - Collapses exact content-signature duplicates cleanly (returns false).
+//   - Preserves opp.ID verbatim when unused.
+//   - Assigns a deterministic suffixed ID (<id>:<stageTag> or <id>:<stageTag>_N) when a distinct
+//     proposal reuses an already registered ID so neither proposal is silently overwritten or dropped.
+func registerCanonicalProposal(
+	opp types.DiscoveryOpportunity,
+	authorAlias string,
+	stageTag string,
+	knownProposals map[string]types.DiscoveryOpportunity,
+	proposalAuthorByID map[string]string,
+	sigToID map[string]string,
+) (types.DiscoveryOpportunity, bool) {
+	opp.ID = strings.TrimSpace(opp.ID)
+	if opp.ID == "" {
+		return opp, false
+	}
+	sig := canonicalDeepProposalSignature(opp)
+	if sig != "" && sigToID != nil {
+		if _, dup := sigToID[sig]; dup {
+			return opp, false
+		}
+	}
+	if _, exists := knownProposals[opp.ID]; exists {
+		tag := strings.TrimSpace(stageTag)
+		if tag == "" {
+			tag = "alt"
+		}
+		base := opp.ID + ":" + tag
+		cand := base
+		for n := 2; ; n++ {
+			if _, taken := knownProposals[cand]; !taken {
+				break
+			}
+			cand = fmt.Sprintf("%s_%d", base, n)
+		}
+		opp.ID = cand
+	}
+	knownProposals[opp.ID] = opp
+	if authorAlias != "" && proposalAuthorByID != nil {
+		proposalAuthorByID[opp.ID] = authorAlias
+	}
+	if sig != "" && sigToID != nil {
+		sigToID[sig] = opp.ID
+	}
+	return opp, true
+}
+
+func mergeFilteredOpportunityDecisions(base, added []types.FilteredOpportunityDecision) []types.FilteredOpportunityDecision {
+	if len(base) == 0 && len(added) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(base)+len(added))
+	out := make([]types.FilteredOpportunityDecision, 0, len(base)+len(added))
+	appendOne := func(f types.FilteredOpportunityDecision) {
+		f.ID = strings.TrimSpace(f.ID)
+		f.Disposition = strings.ToLower(strings.TrimSpace(f.Disposition))
+		if f.ID == "" && strings.TrimSpace(f.Title) == "" {
+			return
+		}
+		key := f.ID + "|" + f.Disposition + "|" + strings.ToLower(strings.TrimSpace(f.Title))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, types.CloneFilteredOpportunityDecision(f))
+	}
+	for _, f := range base {
+		appendOne(f)
+	}
+	for _, f := range added {
+		appendOne(f)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// applyDecisionFeedbackToDirectImproveItems applies verified historical rejection and acceptance
+// memory across all ImprovementReport items (including direct cross-session items such as
+// repeated_defect, regressed_or_rolled_back_task, unfinished_task, stale_decision, and trend
+// items) so unchanged rejected recommendations remain suppressed until live code, contracts,
+// or requirements actually change.
+func applyDecisionFeedbackToDirectImproveItems(
+	rep *types.ImprovementReport,
+	rejections []types.RejectionMemoryEntry,
+	acceptances []types.AcceptedMemoryEntry,
+) {
+	if rep == nil || len(rep.Items) == 0 || (len(rejections) == 0 && len(acceptances) == 0) {
+		return
+	}
+	opps := make([]types.DiscoveryOpportunity, len(rep.Items))
+	for i, it := range rep.Items {
+		opps[i] = discoveryOppFromImprovementItem(it)
+	}
+	keptOpps, newlySuppressed := intel.ApplyDecisionFeedback(opps, rejections, acceptances)
+	if len(newlySuppressed) > 0 {
+		rep.SuppressedRecommendations = mergeDeepSuppressedRecommendations(rep.SuppressedRecommendations, newlySuppressed)
+	}
+	keptByID := make(map[string]types.DiscoveryOpportunity, len(keptOpps))
+	for _, ko := range keptOpps {
+		keptByID[ko.ID] = ko
+	}
+	filteredItems := make([]types.ImprovementItem, 0, len(keptOpps))
+	for _, it := range rep.Items {
+		ko, ok := keptByID[it.ID]
+		if !ok {
+			continue
+		}
+		if ko.ReconsiderationJustified && !it.ReconsiderationJustified {
+			it.ReconsiderationJustified = true
+			it.ReconsiderationReason = ko.ReconsiderationReason
+		}
+		filteredItems = append(filteredItems, it)
+	}
+	removed := len(filteredItems) != len(rep.Items)
+	rep.Items = filteredItems
+	if !removed {
+		return
+	}
+	pruned := 0
+	var existingFiltered []types.FilteredOpportunityDecision
+	if rep.RankingSummary != nil {
+		pruned = rep.RankingSummary.PrunedLowValueCount
+		existingFiltered = rep.RankingSummary.FilteredOpportunities
+	}
+	mergedFiltered := mergeFilteredOpportunityDecisions(rep.FilteredOpportunities, existingFiltered)
+	rep.RankingSummary = buildDirectImproveRankingSummary(filteredItems, pruned, mergedFiltered)
+	rep.SuggestedTasks = rebuildSuggestedTasksFromImproveItems(filteredItems)
+}
+
+func buildDirectImproveRankingSummary(items []types.ImprovementItem, prunedLowValue int, filtered []types.FilteredOpportunityDecision) *types.DiscoveryRankingSummary {
+	sum := &types.DiscoveryRankingSummary{
+		PrunedLowValueCount:   prunedLowValue,
+		FilteredOpportunities: types.CloneFilteredOpportunityDecisions(filtered),
+	}
+	for _, it := range items {
+		switch effectiveImprovementBucket(it) {
+		case types.BucketMandatoryCorrection:
+			sum.MandatoryCorrections++
+		case types.BucketValuableImprovement:
+			sum.ValuableImprovements++
+		case types.BucketProductOpportunity:
+			sum.ProductOpportunities++
+		case types.BucketSpeculativeIdea:
+			sum.SpeculativeIdeas++
+		default:
+			sum.ValuableImprovements++
+		}
+	}
+	sum.OptionalImprovements = sum.ValuableImprovements + sum.ProductOpportunities
+	return sum
+}
+
+func rebuildSuggestedTasksFromImproveItems(items []types.ImprovementItem) []types.SuggestedImprovementTask {
+	var suggested []types.SuggestedImprovementTask
+	for _, it := range items {
+		if len(suggested) >= deepImproveMaxSuggestedTasks {
+			break
+		}
+		bucket := effectiveImprovementBucket(it)
+		if bucket == types.BucketSpeculativeIdea ||
+			bucket == types.BucketProductOpportunity ||
+			it.ActionTier == types.ActionTierSpeculativeIdea ||
+			strings.EqualFold(it.Disposition, "rejected") ||
+			strings.EqualFold(it.Disposition, "deferred") {
+			continue
+		}
+		var findingIDs []string
+		decID := ""
+		for _, rid := range it.RelatedIDs {
+			if strings.HasPrefix(rid, "dec_") {
+				decID = rid
+			} else if strings.HasPrefix(rid, "F-") || strings.HasPrefix(rid, "cf_") {
+				findingIDs = append(findingIDs, rid)
+			}
+		}
+		suggested = append(suggested, types.SuggestedImprovementTask{
+			Title:              it.Title,
+			Description:        it.Summary,
+			AffectedFiles:      types.CloneStringSlice(it.EvidenceRefs),
+			FindingIDs:         findingIDs,
+			DecisionID:         decID,
+			PriorityScore:      it.PriorityScore,
+			ActionTier:         intel.ActionTierForRecommendationBucket(bucket),
+			Bucket:             bucket,
+			VerificationMethod: it.VerificationMethod,
+		})
+	}
+	return suggested
+}
+
+func deriveDeepDegradeError(stages []types.DeepImproveStageStatus, firstBudgetErr, firstStageErr error) error {
+	if firstBudgetErr != nil {
+		return firstBudgetErr
+	}
+	if firstStageErr != nil {
+		return firstStageErr
+	}
+	for _, st := range stages {
+		if st.Status == "skipped_budget" {
+			if strings.TrimSpace(st.Reason) != "" {
+				return fmt.Errorf("%w: %s", engine.ErrCostBudgetExceeded, st.Reason)
+			}
+			return engine.ErrCostBudgetExceeded
+		}
+	}
+	for _, st := range stages {
+		if st.Status == "failed" && strings.TrimSpace(st.Reason) != "" {
+			return errors.New(st.Reason)
+		}
+	}
+	return errors.New("all deep improvement stages failed or skipped")
 }

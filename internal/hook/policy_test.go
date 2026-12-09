@@ -2039,3 +2039,577 @@ func TestProtectedModeShouldGateMergeConsistentWithCommitOnDetachedHEAD(t *testi
 		t.Fatalf("protected mode merge on main expected deny, got %s", raw)
 	}
 }
+
+func TestEvalHumanAttestBlockedUnconditionally(t *testing.T) {
+	clearPolicyEnv(t)
+	repo := initTestRepo(t)
+
+	// 1. Parser classification across direct, Windows .exe, quoted, global-flag, go run,
+	//    wrapped shell, chained/subshell, dynamic, and allowed read-only invocations.
+	for _, tc := range []struct {
+		cmd          string
+		wantForb     string
+		wantCode     DenialCode
+		wantStatus   ParseStatus
+		onlyDialects []ShellDialect
+	}{
+		{
+			cmd:        `crossverify eval human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify.exe eval human ATTEST --dir C:\tmp\he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `./bin/crossverify.exe eval human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify "eval" "human" "attest" --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml eval human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --unknown val eval human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval --config /tmp/cfg.yaml human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval human --dir /tmp/he attest --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval human -- attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify eval human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `go.exe run -race ./cmd/crossverify/main.go eval human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:          `sh -c "crossverify eval human attest --dir /tmp/he --by ops"`,
+			wantForb:     "crossverify eval human attest",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `bash -c "go run ./cmd/crossverify eval human attest --dir /tmp/he --by ops"`,
+			wantForb:     "crossverify eval human attest",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `pwsh -Command "crossverify eval human attest --dir /tmp/he --by ops"`,
+			wantForb:     "crossverify eval human attest",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `cmd /c "crossverify eval human attest --dir /tmp/he --by ops"`,
+			wantForb:     "crossverify eval human attest",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectCmd},
+		},
+		{
+			cmd:          `env FOO=1 /usr/local/bin/crossverify eval human attest --dir /tmp/he --by ops`,
+			wantForb:     "crossverify eval human attest",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX},
+		},
+		{
+			cmd:          `echo prep && crossverify eval human attest --dir /tmp/he --by ops`,
+			wantForb:     "crossverify eval human attest",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectCmd},
+		},
+		{
+			cmd:          `(crossverify eval human attest --dir /tmp/he --by ops)`,
+			wantForb:     "crossverify eval human attest",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX},
+		},
+		{
+			cmd:          `crossverify eval human $SUB --dir /tmp/he`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `crossverify eval $SUB --dir /tmp/he`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		// Read-only / non-attest eval invocations MUST stay allowed.
+		{
+			cmd:        `crossverify eval --phase5 --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify eval human export --out /tmp/he --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify eval human import --dir /tmp/he --min-raters 2 --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify eval human import --dir /tmp/attest --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify eval --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify eval human import --dir /tmp/he --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `go test ./internal/eval`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+	} {
+		dialects := tc.onlyDialects
+		if len(dialects) == 0 {
+			dialects = []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd}
+		}
+		for _, d := range dialects {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: repo, HostDialect: d})
+			if res.Status != tc.wantStatus || res.ForbiddenCmd != tc.wantForb || res.UnsupportedCode != tc.wantCode {
+				t.Fatalf("ParseCommandWithContext(%q, %q) = (status=%s, forb=%q, code=%s, err=%q), want (status=%s, forb=%q, code=%s)",
+					tc.cmd, d, res.Status, res.ForbiddenCmd, res.UnsupportedCode, res.UnsupportedErr,
+					tc.wantStatus, tc.wantForb, tc.wantCode)
+			}
+		}
+	}
+
+	// 2. End-to-end PreToolUse enforcement across ALL 4 hook modes: strict, legacy, protected, advisory.
+	for _, mode := range []string{
+		config.GitPolicyModeStrict,
+		config.GitPolicyModeLegacy,
+		config.GitPolicyModeProtected,
+		config.GitPolicyModeAdvisory,
+	} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			cfgPath := writeTestOperatorConfig(t, t.TempDir(), fmt.Sprintf("git_policy:\n  mode: %s\n", mode))
+			opts := HookOptions{
+				SessionsDir:      t.TempDir(),
+				PolicyConfigPath: cfgPath,
+			}
+
+			for _, blocked := range []string{
+				`crossverify eval human attest --dir /tmp/he --by ops`,
+				`./bin/crossverify.exe eval human attest --dir /tmp/he --by ops`,
+				`crossverify --config /tmp/cfg.yaml eval human attest --dir /tmp/he --by ops`,
+				`go run ./cmd/crossverify eval human attest --dir /tmp/he --by ops`,
+				`sh -c "crossverify eval human attest --dir /tmp/he --by ops"`,
+				`pwsh -Command "crossverify eval human attest --dir /tmp/he --by ops"`,
+				`cmd /c "crossverify eval human attest --dir /tmp/he --by ops"`,
+				`echo ok && crossverify eval human attest --dir /tmp/he --by ops`,
+			} {
+				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked)
+				if dec != "deny" || !strings.Contains(strings.ToLower(reason), "crossverify eval human attest") {
+					t.Fatalf("mode=%s MUST unconditionally deny %q, got %s", mode, blocked, raw)
+				}
+			}
+
+			for _, allowed := range []string{
+				`crossverify eval --phase5 --json`,
+				`crossverify eval human export --out /tmp/he --json`,
+				`crossverify eval human import --dir /tmp/he --json`,
+				`go run ./cmd/crossverify eval human import --dir /tmp/he --json`,
+			} {
+				dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, allowed)
+				if dec != "allow" {
+					t.Fatalf("mode=%s MUST allow %q, got %s", mode, allowed, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestEvalLiveCodingAllowedAndAttestStillBlocked(t *testing.T) {
+	clearPolicyEnv(t)
+	repo := initTestRepo(t)
+
+	for _, tc := range []struct {
+		cmd          string
+		wantForb     string
+		wantCode     DenialCode
+		wantStatus   ParseStatus
+		onlyDialects []ShellDialect
+	}{
+		// Documented --live-coding and coding-live forms MUST be allowed.
+		{
+			cmd:        `crossverify eval --live-coding --authorize-live-coding --enable-live-runner --budget-usd 1.0 --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify eval --live-coding=true --authorize-live-coding --enable-live-runner --budget-usd=1.0 --host-model host-openai --reviewer-model rev-anthropic --max-repair-iterations 2 --allow-unconfined-eval-subprocesses --config /tmp/cfg.yaml --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify eval --live-coding --authorize-live-coding --enable-live-runner --budget-usd 1.0 --external-host-command-mode --allow-unmetered-host-command --external-host-command "my-agent --flag" --external-host-family custom --external-host-timeout 60s --allow-unconfined-eval-subprocesses --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify eval coding-live --authorize-live-coding --enable-live-runner --budget-usd 1.0 --host-model host-openai --reviewer-model rev-anthropic --max-repair-iterations 2 --allow-unconfined-eval-subprocesses --config /tmp/cfg.yaml --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify eval coding-live --authorize-live-coding --enable-live-runner --budget-usd 1.0 --external-host-command-mode --allow-unmetered-host-command --external-host-command mybin --external-host-command --arg1 --external-host-family custom --external-host-timeout 30s --allow-unconfined-eval-subprocesses --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify eval --live-coding --authorize-live-coding --enable-live-runner --budget-usd 1.0 --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify eval coding-live --authorize-live-coding --enable-live-runner --budget-usd 1.0 --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		// Hidden/combined human attest bypass attempts MUST remain unconditionally blocked.
+		{
+			cmd:        `crossverify eval --live-coding human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval --live-coding --authorize-live-coding --budget-usd 1.0 human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval --live-coding --host-model human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml eval --live-coding human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval coding-live human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval coding-live --budget-usd 1.0 human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval coding-live -- human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml eval coding-live human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify eval --live-coding human attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		// Unknown flags and dynamic tokens under coding-live still fail closed.
+		{
+			cmd:        `crossverify eval coding-live --unknown-flag --json`,
+			wantForb:   "",
+			wantCode:   DenialUnsupportedSyntax,
+			wantStatus: ParseUnsupported,
+		},
+		{
+			cmd:          `crossverify eval coding-live $SUB`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+	} {
+		dialects := tc.onlyDialects
+		if len(dialects) == 0 {
+			dialects = []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd}
+		}
+		for _, d := range dialects {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: repo, HostDialect: d})
+			if res.Status != tc.wantStatus || res.ForbiddenCmd != tc.wantForb || res.UnsupportedCode != tc.wantCode {
+				t.Fatalf("ParseCommandWithContext(%q, %q) = (status=%s, forb=%q, code=%s, err=%q), want (status=%s, forb=%q, code=%s)",
+					tc.cmd, d, res.Status, res.ForbiddenCmd, res.UnsupportedCode, res.UnsupportedErr,
+					tc.wantStatus, tc.wantForb, tc.wantCode)
+			}
+		}
+	}
+
+	for _, mode := range []string{
+		config.GitPolicyModeStrict,
+		config.GitPolicyModeLegacy,
+		config.GitPolicyModeProtected,
+		config.GitPolicyModeAdvisory,
+	} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			cfgPath := writeTestOperatorConfig(t, t.TempDir(), fmt.Sprintf("git_policy:\n  mode: %s\n", mode))
+			opts := HookOptions{
+				SessionsDir:      t.TempDir(),
+				PolicyConfigPath: cfgPath,
+			}
+
+			for _, allowed := range []string{
+				`crossverify eval --live-coding --authorize-live-coding --enable-live-runner --budget-usd 1.0 --json`,
+				`crossverify eval --live-coding --authorize-live-coding --enable-live-runner --budget-usd 1.0 --host-model host --reviewer-model rev --max-repair-iterations 2 --allow-unconfined-eval-subprocesses --json`,
+				`crossverify eval coding-live --authorize-live-coding --enable-live-runner --budget-usd 1.0 --external-host-command-mode --allow-unmetered-host-command --external-host-command "my-agent --run" --external-host-family ext --external-host-timeout 60s --allow-unconfined-eval-subprocesses --json`,
+				`go run ./cmd/crossverify eval coding-live --authorize-live-coding --enable-live-runner --budget-usd 1.0 --json`,
+			} {
+				dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, allowed)
+				if dec != "allow" {
+					t.Fatalf("mode=%s MUST allow %q, got %s", mode, allowed, raw)
+				}
+			}
+
+			for _, blocked := range []string{
+				`crossverify eval human attest --dir /tmp/he --by ops`,
+				`crossverify eval --live-coding human attest --dir /tmp/he --by ops`,
+				`crossverify eval coding-live human attest --dir /tmp/he --by ops`,
+				`crossverify --config /tmp/cfg.yaml eval --live-coding human attest --dir /tmp/he --by ops`,
+			} {
+				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked)
+				if dec != "deny" || !strings.Contains(strings.ToLower(reason), "crossverify eval human attest") {
+					t.Fatalf("mode=%s MUST unconditionally deny %q, got %s", mode, blocked, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestEvalHumanAttestWhitespacePaddedSubcommandsF006(t *testing.T) {
+	clearPolicyEnv(t)
+	repo := initTestRepo(t)
+
+	for _, tc := range []struct {
+		cmd          string
+		wantForb     string
+		wantCode     DenialCode
+		wantStatus   ParseStatus
+		onlyDialects []ShellDialect
+	}{
+		{
+			cmd:        `crossverify eval " human " attest --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval human " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval " human " " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " eval " " human " " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval --live-coding " human " " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval " coding-live " " human " " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval --host-model " human " " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval human --dir " attest " --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml " eval " " human " " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify eval -- " human " " attest " --dir /tmp/he --by ops`,
+			wantForb:   "crossverify eval human attest",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " approve " --id aud_1 --reason ok`,
+			wantForb:   "crossverify approve",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " override " --reason ok`,
+			wantForb:   "crossverify override",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " tasks " " approve " --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks approve",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks " confirm " --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
+			wantForb:   "crossverify tasks confirm",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify tasks --config /tmp/cfg.yaml " rollback " --audit aud_1 --task tsk_1 --reason ok`,
+			wantForb:   "crossverify tasks rollback",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+	} {
+		dialects := tc.onlyDialects
+		if len(dialects) == 0 {
+			dialects = []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd}
+		}
+		for _, d := range dialects {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: repo, HostDialect: d})
+			if res.Status != tc.wantStatus || res.ForbiddenCmd != tc.wantForb || res.UnsupportedCode != tc.wantCode {
+				t.Fatalf("ParseCommandWithContext(%q, %q) = (status=%s, forb=%q, code=%s, err=%q), want (status=%s, forb=%q, code=%s)",
+					tc.cmd, d, res.Status, res.ForbiddenCmd, res.UnsupportedCode, res.UnsupportedErr,
+					tc.wantStatus, tc.wantForb, tc.wantCode)
+			}
+		}
+	}
+
+	for _, mode := range []string{
+		config.GitPolicyModeStrict,
+		config.GitPolicyModeLegacy,
+		config.GitPolicyModeProtected,
+		config.GitPolicyModeAdvisory,
+	} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			cfgPath := writeTestOperatorConfig(t, t.TempDir(), fmt.Sprintf("git_policy:\n  mode: %s\n", mode))
+			opts := HookOptions{
+				SessionsDir:      t.TempDir(),
+				PolicyConfigPath: cfgPath,
+			}
+
+			for _, blocked := range []struct {
+				cmd          string
+				expectSubstr string
+			}{
+				{cmd: `crossverify eval " human " attest`, expectSubstr: "crossverify eval human attest"},
+				{cmd: `crossverify eval human " attest "`, expectSubstr: "crossverify eval human attest"},
+				{cmd: `crossverify eval " human " " attest "`, expectSubstr: "crossverify eval human attest"},
+				{cmd: `crossverify " eval " " human " " attest "`, expectSubstr: "crossverify eval human attest"},
+				{cmd: `crossverify eval --live-coding " human " " attest "`, expectSubstr: "crossverify eval human attest"},
+				{cmd: `crossverify eval " coding-live " " human " " attest "`, expectSubstr: "crossverify eval human attest"},
+				{cmd: `crossverify " approve " --id aud_1 --reason ok`, expectSubstr: "crossverify approve"},
+				{cmd: `crossverify " tasks " " approve " --audit aud_1 --task tsk_1 --reason ok`, expectSubstr: "crossverify tasks approve"},
+			} {
+				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked.cmd)
+				if dec != "deny" || !strings.Contains(strings.ToLower(reason), blocked.expectSubstr) {
+					t.Fatalf("mode=%s MUST unconditionally deny %q with %q, got %s", mode, blocked.cmd, blocked.expectSubstr, raw)
+				}
+			}
+		})
+	}
+}

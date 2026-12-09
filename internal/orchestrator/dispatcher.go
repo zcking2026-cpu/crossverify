@@ -24,6 +24,26 @@ import (
 	"crossverify/internal/types"
 )
 
+type suiteDisableReviewerCommandsCtxKey struct{}
+
+// WithSuiteDisableReviewerCommands attaches a suite-level flag to ctx that prevents
+// reviewer and baseline rounds from executing shell commands (run_verify_command),
+// while preserving read-only inspection and Gate v2.0 host_command_outputs verification.
+func WithSuiteDisableReviewerCommands(ctx context.Context, disable bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, suiteDisableReviewerCommandsCtxKey{}, disable)
+}
+
+func suiteDisableReviewerCommandsFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := ctx.Value(suiteDisableReviewerCommandsCtxKey{}).(bool)
+	return ok && v
+}
+
 type authoritativeEvalKey struct {
 	auditID        string
 	attemptID      string
@@ -264,6 +284,24 @@ func (d *roundDispatcher) LaunchRound(
 	collabExists.Store(collabState != nil || sanitizePositiveBudget(opts.operationBudgetUSD) > 0 || sanitizePositiveBudget(meta.costBudgetUSD) > 0)
 	var costTouched atomic.Bool
 	costLedger := newAuditCostLedgerWithTouched(d.collabStore, meta.auditID, opts.operationBudgetUSD, meta.costBudgetUSD, collabState != nil, &costTouched)
+	suiteLedger := opts.suiteCostLedger
+	if suiteLedger != nil && suiteLedger.Scope() == "" {
+		suiteLedger.SetScope(engine.BudgetScopeSuite)
+	}
+	roundSB := sb
+	roundTrustedCmds := opts.trustedCmds
+	var roundSBErr error
+	if opts.disableReviewerCommands {
+		roundTrustedCmds = nil
+		if sb != nil && len(sb.TrustedCommandIDs()) > 0 {
+			confinedSB, sbErr := sandbox.New(sb.Root(), nil, sb.EffectiveDenyGlobs())
+			if sbErr != nil {
+				roundSBErr = fmt.Errorf("confine reviewer sandbox commands: %w", sbErr)
+			} else {
+				roundSB = confinedSB
+			}
+		}
+	}
 	egressPolicy := opts.egressPolicyOverride
 	if egressPolicy == nil {
 		egressPolicy = config.ResolveProjectEgressPolicy(d.cfg, sb.Root())
@@ -390,6 +428,10 @@ func (d *roundDispatcher) LaunchRound(
 				results[i] = modelExecResult{alias: in.alias, origBaseline: in.origEffort, priorFindings: in.priorFindings, priorFailed: in.priorFailed, err: collabLoadErr}
 				continue
 			}
+			if roundSBErr != nil {
+				results[i] = modelExecResult{alias: in.alias, origBaseline: in.origEffort, priorFindings: in.priorFindings, priorFailed: in.priorFailed, err: roundSBErr}
+				continue
+			}
 			wg.Add(1)
 			go func(idx int, item reviewerLaunchInput) {
 				defer wg.Done()
@@ -436,7 +478,7 @@ func (d *roundDispatcher) LaunchRound(
 					Target:                item.targetModel,
 					FallbackTargets:       fallbacks,
 					AllowFailover:         allowFailover,
-					Sandbox:               sb,
+					Sandbox:               roundSB,
 					SystemPrompt:          item.sysPrompt,
 					UserPrompt:            item.prompt,
 					PriorTranscript:       item.transcript,
@@ -451,6 +493,7 @@ func (d *roundDispatcher) LaunchRound(
 					HardContextBytes:      d.cfg.Defaults.HardContextBytes,
 					EgressPolicy:          egressPolicy,
 					CostLedger:            costLedger,
+					SecondaryCostLedger:   suiteLedger,
 					Validator: func(in engine.TurnValidationInput) engine.TurnValidationResult {
 						parsed, parseErr := prompts.ParseRoundResultForAuditType(in.RawAssistantText, meta.auditType)
 						if parseErr != nil {
@@ -492,7 +535,7 @@ func (d *roundDispatcher) LaunchRound(
 							PriorUnchangedKnown:       item.unchangedKnown,
 							PriorVerifiedStage1:       item.verifiedS1,
 							PriorVerifiedStage1Known:  item.verifiedS1Know,
-							TrustedCommands:           opts.trustedCmds,
+							TrustedCommands:           roundTrustedCmds,
 							HostCommandOutputs:        hostOutputs,
 							InspectedEvidence:         in.Evidence,
 							RequiredInspectPaths:      item.reqPaths,

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/eval"
@@ -21,33 +23,94 @@ import (
 func printEvalUsage(w io.Writer) {
 	writeRedacted(w, `Usage:
   crossverify eval [flags]
+  crossverify eval coding-live [flags]
   crossverify eval human export --out <dir> [flags]
-  crossverify eval human attest --dir <dir> --by <operator> [--evaluators <csv>] [--notes <text>] [--json]
-  crossverify eval human import --dir <dir> [--min-raters <n>] [--json]
+  crossverify eval human attest --dir <dir> --by <operator> [--evaluators <csv>] [--notes <text>] [--config <path>] [--operator-state-dir <path>] [--json]
+  crossverify eval human import --dir <dir> [--min-raters <n>] [--config <path>] [--operator-state-dir <path>] [--json]
 
-Run CrossVerify deterministic engineering quality & release-gate benchmarks.
+Run CrossVerify deterministic engineering quality & release-gate benchmarks, or live coding agent E2E evaluation.
 
 Flags:
-      --benchmarks-dir <path>   Path to curated benchmark archetypes directory (default testdata/benchmarks)
-      --phase5[=true|false]     Run full Phase 5 12-dimension engineering quality suite (default true; false runs 7-archetype replay)
-      --live[=false|true]       Require live provider execution (fail-closed if live credentials/runner unavailable; default false)
-      --enable-live-runner      Explicitly authorize outbound live provider calls for --live with --budget-usd
-      --budget-usd <usd>        Positive finite USD budget cap for evaluation (default 1.0)
-      --config <path>           Optional operator config.yaml path for --live credential inspection
-      --human-eval-dir <path>   Optional operator-attested human-eval directory to validate and merge unblinded scores (Phase 5 / --live)
-      --json                    Output indented JSON benchmark report
-  -h, --help                    Show this help message
+      --benchmarks-dir <path>              Path to curated benchmark archetypes directory (default testdata/benchmarks)
+      --phase5[=true|false]                Run full Phase 5 12-dimension engineering quality suite (default true; false runs 7-archetype replay)
+      --live[=false|true]                  Require live provider execution (fail-closed if live credentials/runner unavailable; default false)
+      --live-coding[=false|true]           Run live coding agent 10-stage E2E evaluation (equivalent to 'crossverify eval coding-live')
+      --authorize-live-coding              Explicitly authorize live coding agent E2E evaluation (required with --live-coding / coding-live)
+      --enable-live-runner                 Explicitly authorize outbound live provider calls for --live or --live-coding with --budget-usd
+      --budget-usd <usd>                   Positive finite USD budget cap (default 1.0 for eval; required explicit positive USD for coding-live / --live-coding)
+      --host-model <alias>                 Host coding agent model alias from operator config (coding-live / --live-coding)
+      --reviewer-model <alias>             Distinct-family reviewer model alias from operator config (coding-live / --live-coding)
+      --external-host-command-mode         Use an operator-supplied external host CLI command outside the budgeted suite contract
+      --allow-unmetered-host-command       Acknowledge external host command spend is unmetered by the suite ledger
+      --external-host-command <cmd>        Operator-supplied external host CLI command (space/CSV or repeated argv; never loaded from repo .crossverify.yaml)
+      --external-host-family <family>      Model family label for external host command cross-family enforcement
+      --external-host-timeout <duration>   Wall-clock timeout for external host command phases (e.g. 60s)
+      --allow-unconfined-eval-subprocesses Explicitly allow unconfined eval subprocess execution when no sandbox wrapper is configured
+      --max-repair-iterations <n>          Maximum failure-diagnosis/repair iterations per scenario (default 2)
+      --config <path>                      Optional operator config.yaml path for --live, coding-live, and trusted human-eval operator state root
+      --human-eval-dir <path>              Optional operator-attested human-eval directory to validate and merge unblinded scores (Phase 5 / --live)
+      --operator-state-dir <path>          Optional assertion path that must canonically match the trusted operator state root from config
+      --json                               Output indented JSON benchmark report
+  -h, --help                               Show this help message
+`)
+}
+
+func printEvalCodingLiveUsage(w io.Writer) {
+	writeRedacted(w, `Usage:
+  crossverify eval coding-live [flags]
+
+Run CrossVerify's 10-stage live coding agent end-to-end evaluation with fail-closed admission,
+shared suite CostLedger enforcement, cross-family Gate v2.0 verification, and subprocess confinement.
+
+Flags:
+      --authorize-live-coding              Explicitly authorize live coding agent E2E evaluation (default false)
+      --enable-live-runner                 Explicitly authorize outbound live provider calls (default false)
+      --budget-usd <usd>                   Explicit positive finite USD suite budget cap (default 0; required > 0)
+      --host-model <alias>                 Host coding agent model alias from operator config
+      --reviewer-model <alias>             Distinct-family reviewer model alias from operator config
+      --external-host-command-mode         Use an operator-supplied external host CLI command outside the budgeted suite contract (default false)
+      --allow-unmetered-host-command       Explicitly acknowledge external host command spend is unmetered by the suite ledger (default false)
+      --external-host-command <cmd>        Operator-supplied external host CLI command (space-separated, CSV, or repeated argv; never loaded from repo .crossverify.yaml)
+      --external-host-family <family>      Model family label for external host command cross-family enforcement
+      --external-host-timeout <duration>   Wall-clock timeout for external host command phases (e.g. 60s; default 0)
+      --allow-unconfined-eval-subprocesses Explicitly allow unconfined eval subprocess execution when no sandbox wrapper is configured (default false)
+      --max-repair-iterations <n>          Maximum failure-diagnosis/repair iterations per scenario (default 2)
+      --config <path>                      Operator config.yaml path (never loads repo .crossverify.yaml overrides)
+      --json                               Output indented JSON LiveCodingEvalReport
+  -h, --help                               Show this help message
 `)
 }
 
 func printEvalHumanUsage(w io.Writer) {
 	writeRedacted(w, `Usage:
-  crossverify eval human export --out <dir> [--benchmarks-dir <path>] [--live] [--enable-live-runner] [--budget-usd <usd>] [--config <path>] [--json]
-  crossverify eval human attest --dir <dir> --by <operator> [--evaluators <csv>] [--notes <text>] [--json]
-  crossverify eval human import --dir <dir> [--min-raters <n>] [--json]
+  crossverify eval human export --out <dir> [--benchmarks-dir <path>] [--live] [--enable-live-runner] [--budget-usd <usd>] [--config <path>] [--operator-state-dir <path>] [--json]
+  crossverify eval human attest --dir <dir> --by <operator> [--evaluators <csv>] [--notes <text>] [--config <path>] [--operator-state-dir <path>] [--json]
+  crossverify eval human import --dir <dir> [--min-raters <n>] [--config <path>] [--operator-state-dir <path>] [--json]
 
-Manage blind human engineer evaluation packets, operator intake attestation, and fail-closed unblinded scoring.
+Manage blind human engineer evaluation packets, interactive TTY operator intake attestation, and fail-closed unblinded scoring.
 `)
+}
+
+func loadHumanEvalTrustOptions(cfgPathFlag string, cfgVisited bool, candidateStateDir string) (eval.HumanEvalTrustOptions, error) {
+	cfgPath := strings.TrimSpace(cfgPathFlag)
+	if cfgVisited && cfgPath == "" {
+		return eval.HumanEvalTrustOptions{}, errors.New("--config must not be empty")
+	}
+	if !cfgVisited {
+		cfgPath = config.DefaultConfigPath()
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !cfgVisited {
+			cfg = config.DefaultConfig()
+		} else {
+			return eval.HumanEvalTrustOptions{}, fmt.Errorf("load operator config %s: %w", cfgPath, err)
+		}
+	}
+	return eval.HumanEvalTrustOptions{
+		Config:                    cfg,
+		CandidateOperatorStateDir: strings.TrimSpace(candidateStateDir),
+	}, nil
 }
 
 func countConfiguredLiveModels(cfg *config.Config) int {
@@ -135,10 +198,24 @@ func validateLiveEvalConfigAndBudget(cfgPath string, budgetUSD float64, budgetVi
 	return cfg, liveModels, true
 }
 
-func runEvalLive(ctx context.Context, cfgPath, benchmarksDir, humanEvalDir string, budgetUSD float64, budgetVisited, enableLiveRunner, asJSON bool, stdout, stderr io.Writer) int {
+func runEvalLive(ctx context.Context, cfgPath, benchmarksDir, humanEvalDir, operatorStateDir string, budgetUSD float64, budgetVisited, enableLiveRunner, asJSON bool, stdout, stderr io.Writer) int {
 	cfg, _, ok := validateLiveEvalConfigAndBudget(cfgPath, budgetUSD, budgetVisited, enableLiveRunner, stderr)
 	if !ok {
 		return 1
+	}
+
+	var preverifiedHE *eval.HumanEvaluationReport
+	if strings.TrimSpace(humanEvalDir) != "" || strings.TrimSpace(operatorStateDir) != "" {
+		trustOpts := eval.HumanEvalTrustOptions{
+			Config:                    cfg,
+			CandidateOperatorStateDir: strings.TrimSpace(operatorStateDir),
+		}
+		he, herr := eval.ImportAndScoreHumanEvalWithOptions(humanEvalDir, 1, trustOpts)
+		if herr != nil {
+			writeRedactedErrf(stderr, "eval --live error: %v\n", herr)
+			return 1
+		}
+		preverifiedHE = he
 	}
 
 	indDir, liveRepoDir := resolveEvalIndependentDirs(benchmarksDir)
@@ -147,14 +224,10 @@ func runEvalLive(ctx context.Context, cfgPath, benchmarksDir, humanEvalDir strin
 		writeRedactedErrf(stderr, "eval --live error: %v\n", err)
 		return 1
 	}
-	if strings.TrimSpace(humanEvalDir) != "" {
-		he, herr := eval.ImportAndScoreHumanEval(humanEvalDir, 1)
-		if herr != nil {
-			writeRedactedErrf(stderr, "eval --live error: %v\n", herr)
-			return 1
-		}
-		report.HumanEvaluation = he
+	if preverifiedHE != nil {
+		report.HumanEvaluation = preverifiedHE
 	}
+	eval.RefreshIndependentReportProvenance(report)
 	if asJSON {
 		b, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
@@ -227,7 +300,7 @@ func runEvalLive(ctx context.Context, cfgPath, benchmarksDir, humanEvalDir strin
 	return 0
 }
 
-func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runEvalHuman(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		printEvalHumanUsage(stdout)
 		return 0
@@ -245,7 +318,8 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		liveFlag := fs.Bool("live", false, "Include live model arms (SingleModel/MultiModel) alongside StaticOnly")
 		enableLiveRunnerFlag := fs.Bool("enable-live-runner", false, "Explicitly authorize outbound live provider calls for --live")
 		budgetUSDFlag := fs.Float64("budget-usd", 1.0, "Positive finite USD budget cap when --live is enabled")
-		cfgPathFlag := fs.String("config", "", "Path to config.yaml for --live")
+		cfgPathFlag := fs.String("config", "", "Path to operator config.yaml")
+		operatorStateDirFlag := fs.String("operator-state-dir", "", "Optional operator state dir assertion (must match trusted operator config root)")
 		asJSON := fs.Bool("json", false, "Output JSON export summary")
 
 		if err := fs.Parse(args[1:]); err != nil {
@@ -275,20 +349,27 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			writeRedactedErr(stderr, "eval human export error: --benchmarks-dir must not be empty\n")
 			return 2
 		}
-		var budgetVisited, cfgVisited bool
+		var budgetVisited, cfgVisited, opDirVisited bool
 		fs.Visit(func(f *flag.Flag) {
 			switch f.Name {
 			case "budget-usd":
 				budgetVisited = true
 			case "config":
 				cfgVisited = true
+			case "operator-state-dir":
+				opDirVisited = true
 			}
 		})
+		if opDirVisited && strings.TrimSpace(*operatorStateDirFlag) == "" {
+			writeRedactedErr(stderr, "eval human export error: --operator-state-dir must not be empty\n")
+			return 2
+		}
 
 		indDir, liveRepoDir := resolveEvalIndependentDirs(benchmarksDir)
 		var (
-			report *eval.IndependentIntelligenceReport
-			err    error
+			report    *eval.IndependentIntelligenceReport
+			trustOpts eval.HumanEvalTrustOptions
+			err       error
 		)
 		if *liveFlag {
 			budgetUSD := *budgetUSDFlag
@@ -304,8 +385,17 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			if !ok {
 				return 1
 			}
+			trustOpts = eval.HumanEvalTrustOptions{
+				Config:                    cfg,
+				CandidateOperatorStateDir: strings.TrimSpace(*operatorStateDirFlag),
+			}
 			report, err = eval.RunLiveIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir, cfg, budgetUSD)
 		} else {
+			trustOpts, err = loadHumanEvalTrustOptions(*cfgPathFlag, cfgVisited, *operatorStateDirFlag)
+			if err != nil {
+				writeRedactedErrf(stderr, "eval human export error: %v\n", err)
+				return 1
+			}
 			report, err = eval.RunIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir)
 		}
 		if err != nil {
@@ -313,7 +403,7 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			return 1
 		}
 
-		summary, err := eval.ExportHumanEvalBlindPackets(report, outDir)
+		summary, err := eval.ExportHumanEvalBlindPacketsWithOptions(report, outDir, trustOpts)
 		if err != nil {
 			writeRedactedErrf(stderr, "eval human export error: %v\n", err)
 			return 1
@@ -328,88 +418,16 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			return 0
 		}
 		writeRedactedf(stdout, "Human Eval Blind Packets Exported (%d packet(s))\n", summary.PacketsExported)
+		writeRedactedf(stdout, "  BundleID: %s\n", summary.BundleID)
 		writeRedactedf(stdout, "  OutDir:   %s\n", summary.OutDir)
 		writeRedactedf(stdout, "  Arms:     %s\n", strings.Join(summary.ArmsIncluded, ", "))
 		writeRedactedf(stdout, "  KeyMap:   %s\n", summary.KeyMapPath)
+		writeRedactedf(stdout, "  Manifest: %s\n", summary.ExportManifestPath)
 		writeRedactedf(stdout, "  Template: %s\n", summary.SubmissionTemplatePath)
 		return 0
 
 	case "attest":
-		fs := flag.NewFlagSet("eval human attest", flag.ContinueOnError)
-		var flagBuf bytes.Buffer
-		fs.SetOutput(&flagBuf)
-		fs.Usage = func() {}
-
-		dirFlag := fs.String("dir", "", "Human evaluation directory containing submissions/")
-		byFlag := fs.String("by", "", "Operator identifier attesting submission provenance")
-		evaluatorsFlag := fs.String("evaluators", "", "Optional comma-separated roster of enrolled human evaluator IDs")
-		notesFlag := fs.String("notes", "", "Optional attestation notes")
-		asJSON := fs.Bool("json", false, "Output JSON HumanEvalOperatorAttestation")
-
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				printEvalHumanUsage(stdout)
-				return 0
-			}
-			if flagBuf.Len() > 0 {
-				writeRedactedErr(stderr, flagBuf.String())
-			} else {
-				writeRedactedErrf(stderr, "eval human attest error: %v\n", err)
-			}
-			return 2
-		}
-		if fs.NArg() > 0 {
-			writeRedactedErrf(stderr, "eval human attest error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
-			return 2
-		}
-		evalDir := strings.TrimSpace(*dirFlag)
-		if evalDir == "" {
-			writeRedactedErr(stderr, "eval human attest error: --dir is required\n")
-			return 2
-		}
-		if info, statErr := os.Stat(evalDir); statErr != nil || !info.IsDir() {
-			writeRedactedErrf(stderr, "eval human attest error: --dir %q does not exist or is not a directory\n", evalDir)
-			return 2
-		}
-		attestedBy := strings.TrimSpace(*byFlag)
-		if attestedBy == "" {
-			writeRedactedErr(stderr, "eval human attest error: --by operator identifier is required\n")
-			return 2
-		}
-		var enrolled []string
-		if rawRoster := strings.TrimSpace(*evaluatorsFlag); rawRoster != "" {
-			for _, part := range strings.Split(rawRoster, ",") {
-				trimmed := strings.TrimSpace(part)
-				if trimmed == "" {
-					writeRedactedErr(stderr, "eval human attest error: --evaluators must not contain empty entries\n")
-					return 2
-				}
-				enrolled = append(enrolled, trimmed)
-			}
-		}
-
-		att, attPath, err := eval.WriteHumanEvalOperatorAttestation(evalDir, attestedBy, enrolled, *notesFlag)
-		if err != nil {
-			writeRedactedErrf(stderr, "eval human attest error: %v\n", err)
-			return 1
-		}
-		if *asJSON {
-			b, err := json.MarshalIndent(att, "", "  ")
-			if err != nil {
-				writeRedactedErrf(stderr, "eval human attest error: encode JSON: %v\n", err)
-				return 1
-			}
-			_, _ = fmt.Fprintln(stdout, string(b))
-			return 0
-		}
-		writeRedactedf(stdout, "Human Eval Operator Attestation Written (%d submission file(s))\n", len(att.SubmissionFilesSHA256))
-		writeRedactedf(stdout, "  Path:       %s\n", attPath)
-		writeRedactedf(stdout, "  AttestedBy: %s\n", att.AttestedBy)
-		writeRedactedf(stdout, "  AttestedAt: %s\n", att.AttestedAt)
-		if len(att.EnrolledEvaluators) > 0 {
-			writeRedactedf(stdout, "  Roster:     %s\n", strings.Join(att.EnrolledEvaluators, ", "))
-		}
-		return 0
+		return runEvalHumanAttest(ctx, args[1:], stdin, stdout, stderr)
 
 	case "import":
 		fs := flag.NewFlagSet("eval human import", flag.ContinueOnError)
@@ -419,6 +437,8 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 
 		dirFlag := fs.String("dir", "", "Human evaluation directory containing packets/, sealed/, and submissions/")
 		minRatersFlag := fs.Int("min-raters", 1, "Minimum distinct human evaluators expected for status=completed")
+		cfgPathFlag := fs.String("config", "", "Path to operator config.yaml")
+		operatorStateDirFlag := fs.String("operator-state-dir", "", "Optional operator state dir assertion (must match trusted operator config root)")
 		asJSON := fs.Bool("json", false, "Output JSON HumanEvaluationReport")
 
 		if err := fs.Parse(args[1:]); err != nil {
@@ -437,6 +457,19 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			writeRedactedErrf(stderr, "eval human import error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
 			return 2
 		}
+		var cfgVisited, opDirVisited bool
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "config":
+				cfgVisited = true
+			case "operator-state-dir":
+				opDirVisited = true
+			}
+		})
+		if opDirVisited && strings.TrimSpace(*operatorStateDirFlag) == "" {
+			writeRedactedErr(stderr, "eval human import error: --operator-state-dir must not be empty\n")
+			return 2
+		}
 		evalDir := strings.TrimSpace(*dirFlag)
 		if evalDir == "" {
 			writeRedactedErr(stderr, "eval human import error: --dir is required\n")
@@ -451,7 +484,13 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			return 2
 		}
 
-		he, err := eval.ImportAndScoreHumanEval(evalDir, *minRatersFlag)
+		trustOpts, err := loadHumanEvalTrustOptions(*cfgPathFlag, cfgVisited, *operatorStateDirFlag)
+		if err != nil {
+			writeRedactedErrf(stderr, "eval human import error: %v\n", err)
+			return 1
+		}
+
+		he, err := eval.ImportAndScoreHumanEvalWithOptions(evalDir, *minRatersFlag, trustOpts)
 		if err != nil {
 			writeRedactedErrf(stderr, "eval human import error: %v\n", err)
 			return 1
@@ -475,12 +514,456 @@ func runEvalHuman(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 }
 
-func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runEvalHumanAttest(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fs := flag.NewFlagSet("eval human attest", flag.ContinueOnError)
+	var flagBuf bytes.Buffer
+	fs.SetOutput(&flagBuf)
+	fs.Usage = func() {}
+
+	dirFlag := fs.String("dir", "", "Human evaluation directory containing submissions/")
+	byFlag := fs.String("by", "", "Operator identifier attesting submission provenance")
+	evaluatorsFlag := fs.String("evaluators", "", "Optional comma-separated roster of enrolled human evaluator IDs")
+	notesFlag := fs.String("notes", "", "Optional attestation notes")
+	cfgPathFlag := fs.String("config", "", "Path to operator config.yaml")
+	operatorStateDirFlag := fs.String("operator-state-dir", "", "Optional operator state dir assertion (must match trusted operator config root)")
+	asJSON := fs.Bool("json", false, "Output JSON HumanEvalOperatorAttestation")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printEvalHumanUsage(stdout)
+			return 0
+		}
+		if flagBuf.Len() > 0 {
+			writeRedactedErr(stderr, flagBuf.String())
+		} else {
+			writeRedactedErrf(stderr, "eval human attest error: %v\n", err)
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "eval human attest error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+	var cfgVisited, opDirVisited bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "config":
+			cfgVisited = true
+		case "operator-state-dir":
+			opDirVisited = true
+		}
+	})
+	if opDirVisited && strings.TrimSpace(*operatorStateDirFlag) == "" {
+		writeRedactedErr(stderr, "eval human attest error: --operator-state-dir must not be empty\n")
+		return 2
+	}
+	evalDir := strings.TrimSpace(*dirFlag)
+	if evalDir == "" {
+		writeRedactedErr(stderr, "eval human attest error: --dir is required\n")
+		return 2
+	}
+	if info, statErr := os.Stat(evalDir); statErr != nil || !info.IsDir() {
+		writeRedactedErrf(stderr, "eval human attest error: --dir %q does not exist or is not a directory\n", evalDir)
+		return 2
+	}
+	attestedBy := strings.TrimSpace(*byFlag)
+	if attestedBy == "" {
+		writeRedactedErr(stderr, "eval human attest error: --by operator identifier is required\n")
+		return 2
+	}
+	var enrolled []string
+	if rawRoster := strings.TrimSpace(*evaluatorsFlag); rawRoster != "" {
+		for _, part := range strings.Split(rawRoster, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				writeRedactedErr(stderr, "eval human attest error: --evaluators must not contain empty entries\n")
+				return 2
+			}
+			enrolled = append(enrolled, trimmed)
+		}
+	}
+
+	// Strictly human-only interactive terminal guard: fail closed immediately on non-TTY stdin
+	// before touching operator state or writing attestation/receipt files.
+	if !isInteractiveTerminal(stdin) {
+		writeRedactedErr(stderr, "eval human attest error: crossverify eval human attest must be run interactively by a human operator in a terminal (TTY required)\n")
+		return 1
+	}
+	if err := ctx.Err(); err != nil {
+		return writePromptReadError(stderr, "eval human attest error", "cancelled", err)
+	}
+
+	trustOpts, err := loadHumanEvalTrustOptions(*cfgPathFlag, cfgVisited, *operatorStateDirFlag)
+	if err != nil {
+		writeRedactedErrf(stderr, "eval human attest error: %v\n", err)
+		return 1
+	}
+	trustedRoot, err := eval.ResolveTrustedHumanEvalOperatorStateDir(trustOpts.Config)
+	if err != nil {
+		writeRedactedErrf(stderr, "eval human attest error: %v\n", err)
+		return 1
+	}
+	if _, err := eval.ValidateOperatorStateDir(trustedRoot, trustOpts.CandidateOperatorStateDir, evalDir); err != nil {
+		writeRedactedErrf(stderr, "eval human attest error: %v\n", err)
+		return 1
+	}
+
+	// Prompt on stderr when --json is set so stdout stays pure machine-parseable JSON.
+	promptOut := stdout
+	if *asJSON {
+		promptOut = stderr
+	}
+	writeRedacted(promptOut, "CrossVerify Human Evaluation Operator Attestation\n")
+	writeRedactedf(promptOut, "  Directory:      %s\n", evalDir)
+	writeRedactedf(promptOut, "  Operator:       %s\n", attestedBy)
+	writeRedactedf(promptOut, "  OperatorState:  %s\n", trustedRoot)
+	if len(enrolled) > 0 {
+		writeRedactedf(promptOut, "  EnrolledRoster: %s\n", strings.Join(enrolled, ", "))
+	}
+
+	br := bufio.NewReader(stdin)
+	line, readErr := readPromptLineCtx(ctx, `Confirm human evaluation intake attestation [type "ATTEST" or "yes"]: `, br, stdin, promptOut)
+	if readErr != nil {
+		return writePromptReadError(stderr, "eval human attest error", "failed to read confirmation", readErr)
+	}
+	reply := strings.TrimSpace(line)
+	if !strings.EqualFold(reply, "yes") && !strings.EqualFold(reply, "y") && reply != "ATTEST" {
+		writeRedactedErr(stderr, "eval human attest cancelled (confirmation did not match \"ATTEST\" or \"yes\").\n")
+		return 1
+	}
+
+	att, attPath, receipt, receiptPath, err := eval.AttestHumanEvalSubmissions(evalDir, attestedBy, enrolled, *notesFlag, trustOpts)
+	if err != nil {
+		writeRedactedErrf(stderr, "eval human attest error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, err := json.MarshalIndent(att, "", "  ")
+		if err != nil {
+			writeRedactedErrf(stderr, "eval human attest error: encode JSON: %v\n", err)
+			return 1
+		}
+		_, _ = fmt.Fprintln(stdout, string(b))
+		return 0
+	}
+	writeRedactedf(stdout, "Human Eval Operator Attestation Written (%d submission file(s))\n", len(att.SubmissionFilesSHA256))
+	writeRedactedf(stdout, "  BundleID:   %s\n", receipt.BundleID)
+	writeRedactedf(stdout, "  Path:       %s\n", attPath)
+	writeRedactedf(stdout, "  Receipt:    %s\n", receiptPath)
+	writeRedactedf(stdout, "  AttestedBy: %s\n", att.AttestedBy)
+	writeRedactedf(stdout, "  AttestedAt: %s\n", att.AttestedAt)
+	if len(att.EnrolledEvaluators) > 0 {
+		writeRedactedf(stdout, "  Roster:     %s\n", strings.Join(att.EnrolledEvaluators, ", "))
+	}
+	return 0
+}
+
+type liveCodingEvalFlagBindings struct {
+	authorizeLiveCoding       *bool
+	hostModel                 *string
+	reviewerModel             *string
+	externalHostCommandMode   *bool
+	allowUnmeteredHostCommand *bool
+	externalHostCommand       multiStringFlag
+	externalHostFamily        *string
+	externalHostTimeout       *time.Duration
+	allowUnconfined           *bool
+	maxRepairIterations       *int
+}
+
+func registerLiveCodingOnlyFlags(fs *flag.FlagSet) *liveCodingEvalFlagBindings {
+	b := &liveCodingEvalFlagBindings{}
+	b.authorizeLiveCoding = fs.Bool("authorize-live-coding", false, "Explicitly authorize live coding agent E2E evaluation")
+	b.hostModel = fs.String("host-model", "", "Host coding agent model alias from operator config")
+	b.reviewerModel = fs.String("reviewer-model", "", "Distinct-family reviewer model alias from operator config")
+	b.externalHostCommandMode = fs.Bool("external-host-command-mode", false, "Use an operator-supplied external host CLI command outside the budgeted suite contract")
+	b.allowUnmeteredHostCommand = fs.Bool("allow-unmetered-host-command", false, "Acknowledge external host command spend is unmetered by the suite ledger")
+	fs.Var(&b.externalHostCommand, "external-host-command", "Operator-supplied external host CLI command (space-separated, CSV, or repeatable argv flag)")
+	b.externalHostFamily = fs.String("external-host-family", "", "Model family label for external host command cross-family enforcement")
+	b.externalHostTimeout = fs.Duration("external-host-timeout", 0, "Wall-clock timeout for external host command phases")
+	b.allowUnconfined = fs.Bool("allow-unconfined-eval-subprocesses", false, "Explicitly allow unconfined eval subprocess execution when no sandbox wrapper is configured")
+	b.maxRepairIterations = fs.Int("max-repair-iterations", 2, "Maximum iterative failure-diagnosis/repair iterations per scenario")
+	return b
+}
+
+func isLiveCodingOnlyFlagName(name string) bool {
+	switch name {
+	case "authorize-live-coding",
+		"host-model",
+		"reviewer-model",
+		"external-host-command-mode",
+		"allow-unmetered-host-command",
+		"external-host-command",
+		"external-host-family",
+		"external-host-timeout",
+		"allow-unconfined-eval-subprocesses",
+		"max-repair-iterations":
+		return true
+	default:
+		return false
+	}
+}
+
+type liveCodingEvalParams struct {
+	authorizeLiveCoding       bool
+	enableLiveRunner          bool
+	budgetUSD                 float64
+	hostModel                 string
+	reviewerModel             string
+	externalHostCommandMode   bool
+	allowUnmeteredHostCommand bool
+	rawExternalHostCommand    []string
+	externalHostFamily        string
+	externalHostTimeout       time.Duration
+	allowUnconfined           bool
+	maxRepairIterations       int
+	cfgPath                   string
+	cfgVisited                bool
+	asJSON                    bool
+}
+
+// parseExternalHostCommandFlags parses operator-supplied --external-host-command values.
+// Supports repeated argv flags (each flag is one verbatim argv element), single CSV strings
+// ("cmd,--arg,val"), and single space/quote-delimited command lines (preserving Windows
+// backslashes outside \" escapes). Never reads commands from repo .crossverify.yaml.
+func parseExternalHostCommandFlags(rawValues []string) ([]string, error) {
+	if len(rawValues) == 0 {
+		return nil, nil
+	}
+	if len(rawValues) > 1 {
+		out := make([]string, len(rawValues))
+		copy(out, rawValues)
+		return out, nil
+	}
+	single := strings.TrimSpace(rawValues[0])
+	if single == "" {
+		return nil, nil
+	}
+	if strings.Contains(single, ",") && !strings.ContainsAny(single, `"'`) {
+		fields := strings.Fields(single)
+		if !strings.ContainsAny(single, " \t\r\n") || (len(fields) > 0 && strings.HasSuffix(fields[0], ",")) {
+			parts := strings.Split(single, ",")
+			out := make([]string, 0, len(parts))
+			for _, part := range parts {
+				trimmed := strings.TrimSpace(part)
+				if trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+			return out, nil
+		}
+	}
+	return splitExternalCommandLine(single)
+}
+
+func splitExternalCommandLine(raw string) ([]string, error) {
+	var (
+		args    []string
+		cur     strings.Builder
+		quote   byte
+		inToken bool
+	)
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		switch {
+		case quote == '\'':
+			if ch == '\'' {
+				quote = 0
+			} else {
+				cur.WriteByte(ch)
+			}
+		case quote == '"':
+			if ch == '"' {
+				quote = 0
+			} else if ch == '\\' && i+1 < len(raw) && raw[i+1] == '"' {
+				cur.WriteByte('"')
+				i++
+			} else {
+				cur.WriteByte(ch)
+			}
+		default:
+			switch ch {
+			case ' ', '\t', '\r', '\n':
+				if inToken {
+					args = append(args, cur.String())
+					cur.Reset()
+					inToken = false
+				}
+			case '"', '\'':
+				quote = ch
+				inToken = true
+			default:
+				cur.WriteByte(ch)
+				inToken = true
+			}
+		}
+	}
+	if quote != 0 {
+		return nil, errors.New("unterminated quote in --external-host-command")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+func executeLiveCodingEval(ctx context.Context, cmdLabel string, params liveCodingEvalParams, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if params.maxRepairIterations < 0 {
+		writeRedactedErrf(stderr, "%s error: --max-repair-iterations must be >= 0 (got %d)\n", cmdLabel, params.maxRepairIterations)
+		return 2
+	}
+	externalHostCmd, parseErr := parseExternalHostCommandFlags(params.rawExternalHostCommand)
+	if parseErr != nil {
+		writeRedactedErrf(stderr, "%s error: %v\n", cmdLabel, parseErr)
+		return 2
+	}
+
+	cfgPath := strings.TrimSpace(params.cfgPath)
+	if !params.cfgVisited {
+		cfgPath = config.DefaultConfigPath()
+	}
+	// Load strictly from resolved operator config (NO repo .crossverify.yaml workspace override).
+	cfg, cfgErr := config.Load(cfgPath)
+	if cfgErr != nil {
+		cfg = nil
+	}
+
+	var sandboxWrapper []string
+	allowUnconfined := params.allowUnconfined
+	if cfg != nil {
+		sandboxWrapper = cfg.Autonomy.ExecSandboxWrapper
+		allowUnconfined = allowUnconfined || cfg.Autonomy.AllowUnconfinedTestSubprocesses
+	}
+
+	opts := eval.LiveCodingEvalOptions{
+		AuthorizeLiveCoding:         params.authorizeLiveCoding,
+		EnableLiveRunner:            params.enableLiveRunner,
+		BudgetUSD:                   params.budgetUSD,
+		HostModelAlias:              strings.TrimSpace(params.hostModel),
+		ReviewerModelAlias:          strings.TrimSpace(params.reviewerModel),
+		Config:                      cfg,
+		ExternalHostCommandMode:     params.externalHostCommandMode,
+		AllowUnmeteredHostCommand:   params.allowUnmeteredHostCommand,
+		ExternalHostCommand:         externalHostCmd,
+		ExternalHostFamily:          strings.TrimSpace(params.externalHostFamily),
+		ExternalHostTimeout:         params.externalHostTimeout,
+		AllowUnconfinedSubprocesses: allowUnconfined,
+		SandboxWrapper:              sandboxWrapper,
+		ExecutionMode:               eval.LiveCodingExecutionModeLiveProvider,
+		MaxRepairIterations:         params.maxRepairIterations,
+	}
+
+	rep, err := eval.RunLiveCodingEval(ctx, opts)
+	if err != nil {
+		writeRedactedErrf(stderr, "%s error: %v\n", cmdLabel, err)
+		return 1
+	}
+	if rep == nil {
+		writeRedactedErrf(stderr, "%s error: live coding evaluator returned empty report\n", cmdLabel)
+		return 1
+	}
+	if cfgErr != nil && cfg == nil && rep.Status == eval.LiveCodingStatusDenied && !rep.Executed &&
+		strings.Contains(rep.DenialReason, "operator config") && (params.cfgVisited || !errors.Is(cfgErr, os.ErrNotExist)) {
+		rep.DenialReason = fmt.Sprintf("load operator config %s: %v", cfgPath, cfgErr)
+	}
+
+	if params.asJSON {
+		b, jerr := json.MarshalIndent(rep, "", "  ")
+		if jerr != nil {
+			writeRedactedErrf(stderr, "%s error: encode report: %v\n", cmdLabel, jerr)
+			return 1
+		}
+		_, _ = fmt.Fprintln(stdout, string(b))
+	} else {
+		writeRedacted(stdout, eval.FormatLiveCodingEvalText(rep))
+	}
+
+	if rep.Status == eval.LiveCodingStatusDenied ||
+		rep.Status == eval.LiveCodingStatusFailed ||
+		rep.Status == eval.LiveCodingStatusCancelled ||
+		!rep.Passed {
+		return 1
+	}
+	return 0
+}
+
+func runEvalCodingLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fs := flag.NewFlagSet("eval coding-live", flag.ContinueOnError)
+	var flagBuf bytes.Buffer
+	fs.SetOutput(&flagBuf)
+	fs.Usage = func() {}
+
+	liveCodingFlags := registerLiveCodingOnlyFlags(fs)
+	enableLiveRunnerFlag := fs.Bool("enable-live-runner", false, "Explicitly authorize outbound live provider calls")
+	budgetUSDFlag := fs.Float64("budget-usd", 0, "Explicit positive finite USD suite budget cap")
+	cfgPathFlag := fs.String("config", "", "Path to operator config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	asJSON := fs.Bool("json", false, "Output indented JSON LiveCodingEvalReport")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printEvalCodingLiveUsage(stdout)
+			return 0
+		}
+		if flagBuf.Len() > 0 {
+			writeRedactedErr(stderr, flagBuf.String())
+		} else {
+			writeRedactedErrf(stderr, "eval coding-live error: %v\n", err)
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "eval coding-live error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
+	}
+
+	var cfgVisited bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			cfgVisited = true
+		}
+	})
+	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
+		writeRedactedErr(stderr, "eval coding-live error: --config must not be empty\n")
+		return 2
+	}
+
+	return executeLiveCodingEval(ctx, "eval coding-live", liveCodingEvalParams{
+		authorizeLiveCoding:       *liveCodingFlags.authorizeLiveCoding,
+		enableLiveRunner:          *enableLiveRunnerFlag,
+		budgetUSD:                 *budgetUSDFlag,
+		hostModel:                 *liveCodingFlags.hostModel,
+		reviewerModel:             *liveCodingFlags.reviewerModel,
+		externalHostCommandMode:   *liveCodingFlags.externalHostCommandMode,
+		allowUnmeteredHostCommand: *liveCodingFlags.allowUnmeteredHostCommand,
+		rawExternalHostCommand:    liveCodingFlags.externalHostCommand,
+		externalHostFamily:        *liveCodingFlags.externalHostFamily,
+		externalHostTimeout:       *liveCodingFlags.externalHostTimeout,
+		allowUnconfined:           *liveCodingFlags.allowUnconfined,
+		maxRepairIterations:       *liveCodingFlags.maxRepairIterations,
+		cfgPath:                   *cfgPathFlag,
+		cfgVisited:                cfgVisited,
+		asJSON:                    *asJSON,
+	}, stdout, stderr)
+}
+
+func runEval(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "human") {
-		return runEvalHuman(ctx, args[1:], stdout, stderr)
+		return runEvalHuman(ctx, args[1:], stdin, stdout, stderr)
+	}
+	if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "coding-live") {
+		return runEvalCodingLive(ctx, args[1:], stdout, stderr)
 	}
 
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
@@ -491,10 +974,13 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	benchmarksDirFlag := fs.String("benchmarks-dir", "testdata/benchmarks", "Path to curated benchmark archetypes directory")
 	phase5Flag := fs.Bool("phase5", true, "Run full Phase 5 12-dimension engineering quality suite")
 	liveFlag := fs.Bool("live", false, "Run live provider benchmark (fail-closed if unavailable)")
-	enableLiveRunnerFlag := fs.Bool("enable-live-runner", false, "Explicitly authorize live provider calls for --live")
+	liveCodingFlag := fs.Bool("live-coding", false, "Run live coding agent 10-stage E2E evaluation (same as 'crossverify eval coding-live')")
+	liveCodingFlags := registerLiveCodingOnlyFlags(fs)
+	enableLiveRunnerFlag := fs.Bool("enable-live-runner", false, "Explicitly authorize live provider calls for --live or --live-coding")
 	budgetUSDFlag := fs.Float64("budget-usd", 1.0, "Positive finite USD budget cap")
 	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
 	humanEvalDirFlag := fs.String("human-eval-dir", "", "Optional directory with blind human evaluation submissions")
+	operatorStateDirFlag := fs.String("operator-state-dir", "", "Optional operator state dir assertion (must match trusted operator config root)")
 	asJSON := fs.Bool("json", false, "Output indented JSON benchmark report")
 
 	if err := fs.Parse(args); err != nil {
@@ -514,7 +1000,8 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	var benchmarksDirVisited, budgetVisited, cfgVisited, humanEvalVisited bool
+	var benchmarksDirVisited, budgetVisited, cfgVisited, humanEvalVisited, opDirVisited bool
+	var firstLiveCodingOnlyFlag string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "benchmarks-dir":
@@ -525,8 +1012,55 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			cfgVisited = true
 		case "human-eval-dir":
 			humanEvalVisited = true
+		case "operator-state-dir":
+			opDirVisited = true
+		default:
+			if isLiveCodingOnlyFlagName(f.Name) && firstLiveCodingOnlyFlag == "" {
+				firstLiveCodingOnlyFlag = f.Name
+			}
 		}
 	})
+
+	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
+		writeRedactedErr(stderr, "eval error: --config must not be empty\n")
+		return 2
+	}
+
+	if *liveCodingFlag {
+		if *liveFlag {
+			writeRedactedErr(stderr, "eval error: --live-coding cannot be combined with --live\n")
+			return 2
+		}
+		if humanEvalVisited || opDirVisited {
+			writeRedactedErr(stderr, "eval error: --live-coding cannot be combined with --human-eval-dir or --operator-state-dir\n")
+			return 2
+		}
+		codingBudget := 0.0
+		if budgetVisited {
+			codingBudget = *budgetUSDFlag
+		}
+		return executeLiveCodingEval(ctx, "eval --live-coding", liveCodingEvalParams{
+			authorizeLiveCoding:       *liveCodingFlags.authorizeLiveCoding,
+			enableLiveRunner:          *enableLiveRunnerFlag,
+			budgetUSD:                 codingBudget,
+			hostModel:                 *liveCodingFlags.hostModel,
+			reviewerModel:             *liveCodingFlags.reviewerModel,
+			externalHostCommandMode:   *liveCodingFlags.externalHostCommandMode,
+			allowUnmeteredHostCommand: *liveCodingFlags.allowUnmeteredHostCommand,
+			rawExternalHostCommand:    liveCodingFlags.externalHostCommand,
+			externalHostFamily:        *liveCodingFlags.externalHostFamily,
+			externalHostTimeout:       *liveCodingFlags.externalHostTimeout,
+			allowUnconfined:           *liveCodingFlags.allowUnconfined,
+			maxRepairIterations:       *liveCodingFlags.maxRepairIterations,
+			cfgPath:                   *cfgPathFlag,
+			cfgVisited:                cfgVisited,
+			asJSON:                    *asJSON,
+		}, stdout, stderr)
+	}
+	if firstLiveCodingOnlyFlag != "" {
+		writeRedactedErrf(stderr, "eval error: --%s requires --live-coding (or use 'crossverify eval coding-live')\n", firstLiveCodingOnlyFlag)
+		return 2
+	}
 
 	// Validate numeric budget strictly before touching config, filesystem, or network.
 	budgetUSD := *budgetUSDFlag
@@ -535,8 +1069,9 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
-		writeRedactedErr(stderr, "eval error: --config must not be empty\n")
+	operatorStateDir := strings.TrimSpace(*operatorStateDirFlag)
+	if opDirVisited && operatorStateDir == "" {
+		writeRedactedErr(stderr, "eval error: --operator-state-dir must not be empty\n")
 		return 2
 	}
 
@@ -574,7 +1109,7 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !cfgVisited {
 			cfgPath = config.DefaultConfigPath()
 		}
-		return runEvalLive(ctx, cfgPath, benchmarksDir, humanEvalDir, budgetUSD, budgetVisited, *enableLiveRunnerFlag, *asJSON, stdout, stderr)
+		return runEvalLive(ctx, cfgPath, benchmarksDir, humanEvalDir, operatorStateDir, budgetUSD, budgetVisited, *enableLiveRunnerFlag, *asJSON, stdout, stderr)
 	}
 
 	info, statErr := os.Stat(benchmarksDir)
@@ -584,20 +1119,28 @@ func runEval(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *phase5Flag {
+		var preverifiedHE *eval.HumanEvaluationReport
+		if humanEvalDir != "" || operatorStateDir != "" {
+			trustOpts, terr := loadHumanEvalTrustOptions(*cfgPathFlag, cfgVisited, operatorStateDir)
+			if terr != nil {
+				writeRedactedErrf(stderr, "eval error: %v\n", terr)
+				return 1
+			}
+			he, herr := eval.ImportAndScoreHumanEvalWithOptions(humanEvalDir, 1, trustOpts)
+			if herr != nil {
+				writeRedactedErrf(stderr, "eval error: %v\n", herr)
+				return 1
+			}
+			preverifiedHE = he
+		}
 		report, err := eval.RunPhase5EngineeringQualityBenchmark(ctx, benchmarksDir)
 		if err != nil {
 			writeRedactedErrf(stderr, "eval error: %v\n", err)
 			return 1
 		}
-		if humanEvalDir != "" {
-			he, herr := eval.ImportAndScoreHumanEval(humanEvalDir, 1)
-			if herr != nil {
-				writeRedactedErrf(stderr, "eval error: %v\n", herr)
-				return 1
-			}
-			if report.Independent != nil {
-				report.Independent.HumanEvaluation = he
-			}
+		if preverifiedHE != nil && report.Independent != nil {
+			report.Independent.HumanEvaluation = preverifiedHE
+			eval.RefreshIndependentReportProvenance(report.Independent)
 		}
 		if err := printPhase5EvalReport(stdout, report, benchmarksDir, *asJSON); err != nil {
 			writeRedactedErrf(stderr, "eval error: encode report: %v\n", err)
@@ -830,11 +1373,17 @@ func printHumanEvalSummary(w io.Writer, indent, sep string, he *eval.HumanEvalua
 		writeRedactedf(w, "%sHumanEvaluation:%sexecuted=%t status=%s\n", indent, sep, he.Executed, he.Status)
 		return
 	}
-	writeRedactedf(w, "%sHumanEvaluation:%sexecuted=%t status=%s provenance=%s attested_by=%s attested_at=%s roster=%t evaluators=%d submissions=%d rated_items=%d logged_fn=%d inter_rater=%s digest=%s\n",
+	writeRedactedf(w, "%sHumanEvaluation:%sexecuted=%t status=%s provenance=%s attested_by=%s attested_at=%s roster=%t evaluators=%d submissions=%d rated_items=%d logged_fn=%d useful=%s missed_req=%s arch=%s func=%s fpr=%s dev_accept=%s inter_rater=%s digest=%s\n",
 		indent, sep, he.Executed, he.Status, he.ProvenanceMode, he.AttestedBy, he.AttestedAt, he.EnrolledRosterUsed,
 		he.UniqueEvaluators, he.SubmissionsCount,
 		he.TotalRatedItems, he.HumanLoggedFNCount,
-		formatApplicableMetric(he.InterRaterAgreement, he.InterRaterApplicable),
+		formatApplicableMetric(he.UsefulRecommendationPrecision, he.UsefulRecommendationPrecisionApplicable),
+		formatApplicableMetric(he.MissedRequirementRate, he.MissedRequirementRateApplicable),
+		formatApplicableMetric(he.ArchitectureInsightQuality, he.ArchitectureInsightQualityApplicable),
+		formatApplicableMetric(he.FunctionalImprovementValue, he.FunctionalImprovementValueApplicable),
+		formatApplicableMetric(he.FalsePositiveRate, he.FalsePositiveRateApplicable),
+		formatApplicableMetric(he.DeveloperAcceptanceRate, he.DeveloperAcceptanceRateApplicable),
+		formatApplicableMetric(he.InterRaterAgreement, he.InterRaterAgreementApplicable),
 		he.SubmissionSetDigest)
 }
 

@@ -29,6 +29,10 @@ func canonicalAlternativeEvaluation(src *AlternativeEvaluation) *AlternativeEval
 	cp.HiddenDependencies = canonicalSortedStrings(src.HiddenDependencies)
 	cp.LongTermConsequences = canonicalSortedStrings(src.LongTermConsequences)
 	cp.UnresolvedUncertainties = canonicalSortedStrings(src.UnresolvedUncertainties)
+	cp.ExistingAlternativesConsidered = NormalizeStringSliceTrimmedUnique(src.ExistingAlternativesConsidered)
+	cp.MigrationPlan = strings.TrimSpace(src.MigrationPlan)
+	cp.ReversibilityNotes = strings.TrimSpace(src.ReversibilityNotes)
+	cp.EvidenceUncertaintySummary = strings.TrimSpace(src.EvidenceUncertaintySummary)
 	return &cp
 }
 

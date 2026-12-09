@@ -136,32 +136,63 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		}
 	}
 
-	// 4. Optional Out-of-Band Collaborative Task Pre-Approval (F-011).
-	// By default in collaborative mode (once operator enables allow_writes=true), ordinary
-	// scoped source edits and local tests proceed without repeated manual pre-approval prompts,
-	// while consequential operations (destructive deletes, irreversible migrations, major
-	// architecture changes, external publish/deploy, or scope expansion) still require
-	// patch-bound `crossverify tasks confirm`. Operators who want mandatory per-task
-	// pre-approval even for routine edits set `autonomy.require_task_approval: true`.
+	// 4. Authoritative Task Origin Pre-Execution Gate (Phase 9 F-001) & Collaborative Pre-Approval (F-011).
+	// Runs BEFORE lease acquisition, staging, or ANY staged verify command on BOTH execute and resume,
+	// INCLUDING in autonomous mode! Patch-bound consequential confirmation at Step 8 stays independent.
+	effectiveOriginClass := ResolveEffectiveTaskOriginClass(targetTask, preCS)
+	isOptionalOpp := effectiveOriginClass == types.TaskOriginOptionalProductOpportunity
+	approvalRequiredByOrigin := isOptionalOpp || effectiveOriginClass == types.TaskOriginUnclassifiedAgent
+	approvalRequiredByScopeExpansion := false
+	effectiveOriginScope := resolveEffectiveTaskOriginScopeFiles(targetTask, preCS)
+	requireCollabPreApproval := effectiveMode == config.AutonomyModeCollaborative &&
+		tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
+
 	affDigest := session.ComputeAffectedFilesDigest(targetTask.AffectedFiles)
-	var approvalID string
-	if effectiveMode == config.AutonomyModeCollaborative {
-		requirePreApproval := tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
+	var (
+		approvalID          string
+		validApprovalRecord *types.TaskApprovalRecord
+		optInVerified       bool
+		optInDigest         string
+		optInAt             string
+	)
+	if approvalRequiredByOrigin || effectiveMode == config.AutonomyModeCollaborative {
 		approval, aerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
 		if aerr != nil {
-			if requirePreApproval {
+			if approvalRequiredByOrigin || requireCollabPreApproval {
 				return nil, fmt.Errorf("lookup task approval: %w", aerr)
 			}
 		} else if approval != nil {
+			validApprovalRecord = approval
 			approvalID = approval.ApprovalID
 		}
-		if requirePreApproval && approval == nil {
+		if isOptionalOpp {
+			if validApprovalRecord == nil || !validApprovalRecord.OptInOptional {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: optional product opportunity task %s (rev %d, origin=%s) requires explicit operator opt-in before execution (even in %s mode): run `crossverify tasks approve --audit %s --task %s --opt-in-optional --reason \"...\"`",
+					targetTask.ID, expectedTaskRev, effectiveOriginClass, effectiveMode, auditID, targetTask.ID)
+			}
+			if verr := validateTaskApprovalRecord(validApprovalRecord, effectiveOriginClass, targetTask.AffectedFiles, targetTask.OriginScopeFiles, nil, true); verr != nil {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: optional product opportunity task %s (rev %d): %w; run `crossverify tasks approve --audit %s --task %s --opt-in-optional --reason \"...\"`",
+					targetTask.ID, expectedTaskRev, verr, auditID, targetTask.ID)
+			}
+			optInVerified = true
+			optInDigest = validApprovalRecord.RecordDigest
+			optInAt = validApprovalRecord.ApprovedAt.UTC().Format(time.RFC3339)
+		} else if effectiveOriginClass == types.TaskOriginUnclassifiedAgent {
+			if validApprovalRecord == nil {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: unclassified task %s (rev %d, origin=%s) without verified finding or accepted decision lineage requires operator approval before execution (even in %s mode): run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
+					targetTask.ID, expectedTaskRev, effectiveOriginClass, effectiveMode, auditID, targetTask.ID)
+			}
+			if verr := validateTaskApprovalRecord(validApprovalRecord, effectiveOriginClass, targetTask.AffectedFiles, targetTask.OriginScopeFiles, nil, false); verr != nil {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: unclassified task %s (rev %d): %w; run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
+					targetTask.ID, expectedTaskRev, verr, auditID, targetTask.ID)
+			}
+		} else if requireCollabPreApproval && validApprovalRecord == nil {
 			return nil, fmt.Errorf("collaborative task approval required before executing task %s (rev %d): run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
 				targetTask.ID, expectedTaskRev, auditID, targetTask.ID)
 		}
 	}
 
-	// 5. Validate Edits & Compute Manifest/Patch SHA.
+	// 5. Validate Edits & Compute Manifest/Patch SHA (strictly read-only; no workspace writes or commands).
 	rawEdits := req.Edits
 	if len(rawEdits) == 0 && canReuseTaskAttemptID(targetTask.ActiveExecution) {
 		rawEdits = targetTask.ActiveExecution.Edits
@@ -170,11 +201,6 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if err != nil {
 		return nil, err
 	}
-	baseManifestSHA, stagedPatchSHA, preWriteHashes, expectedPostHashes, err := sandbox.ComputeBaseManifestAndStagedPatchSHA(sb, normEdits)
-	if err != nil {
-		return nil, err
-	}
-
 	verifyCmdIDs := normalizeCommandIDList(req.VerifyCommandIDs)
 	if len(verifyCmdIDs) == 0 && canReuseTaskAttemptID(targetTask.ActiveExecution) {
 		verifyCmdIDs = normalizeCommandIDList(targetTask.ActiveExecution.VerifyCommandIDs)
@@ -182,6 +208,45 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if len(verifyCmdIDs) == 0 {
 		verifyCmdIDs = normalizeCommandIDList(targetTask.VerifyCommandIDs)
 	}
+	// Enforce staged target scope against operator approval / verified origin scope BEFORE staging or commands
+	// on BOTH execute and resume (Phase 9 F-002).
+	if approvalRequiredByOrigin {
+		if verr := validateTaskApprovalRecord(validApprovalRecord, effectiveOriginClass, targetTask.AffectedFiles, effectiveOriginScope, targetPaths, isOptionalOpp); verr != nil {
+			scopeCSV := strings.Join(targetPaths, ",")
+			if isOptionalOpp {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: optional product opportunity task %s (rev %d): %w; update task scope or re-run `crossverify tasks approve --audit %s --task %s --opt-in-optional --scope-files %q --reason \"...\"`",
+					targetTask.ID, expectedTaskRev, verr, auditID, targetTask.ID, scopeCSV)
+			}
+			return nil, fmt.Errorf("AWAITING_APPROVAL: unclassified task %s (rev %d): %w; update task scope or re-run `crossverify tasks approve --audit %s --task %s --scope-files %q --reason \"...\"`",
+				targetTask.ID, expectedTaskRev, verr, auditID, targetTask.ID, scopeCSV)
+		}
+	} else {
+		exceedsOriginScope := len(effectiveOriginScope) > 0 && !affectedFilesWithinOriginScope(targetPaths, effectiveOriginScope)
+		exceedsDeclaredScope := len(targetTask.AffectedFiles) > 0 && !targetPathsWithinDeclaredAffectedFiles(targetPaths, targetTask.AffectedFiles)
+		if exceedsOriginScope || exceedsDeclaredScope {
+			approvalRequiredByScopeExpansion = true
+			if validApprovalRecord == nil && execLease != nil {
+				approval, aerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
+				if aerr != nil {
+					return nil, fmt.Errorf("lookup task approval for expanded staged scope: %w", aerr)
+				}
+				if approval != nil {
+					validApprovalRecord = approval
+					approvalID = approval.ApprovalID
+				}
+			}
+			if verr := validateExpandedScopeApproval(validApprovalRecord, effectiveOriginClass, targetPaths); verr != nil {
+				scopeCSV := strings.Join(targetPaths, ",")
+				return nil, fmt.Errorf("AWAITING_APPROVAL: staged target paths %v exceed authorized lineage scope (origin_scope=%v, affected_files=%v) for task %s (rev %d, origin=%s): %w; obtain operator approval covering those paths via `crossverify tasks approve --audit %s --task %s --scope-files %q --reason \"...\"`",
+					targetPaths, effectiveOriginScope, targetTask.AffectedFiles, targetTask.ID, expectedTaskRev, effectiveOriginClass, verr, auditID, targetTask.ID, scopeCSV)
+			}
+		}
+	}
+	baseManifestSHA, stagedPatchSHA, preWriteHashes, expectedPostHashes, err := sandbox.ComputeBaseManifestAndStagedPatchSHA(sb, normEdits)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := validateRequestedCommandIDs(verifyCmdIDs, trustedCmds); err != nil {
 		return nil, err
 	}
@@ -347,6 +412,15 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			}
 			cp := types.CloneTaskExecutionAttempt(ckpt)
 			t.ActiveExecution = &cp
+			if strings.TrimSpace(t.TaskOriginClass) == "" {
+				t.TaskOriginClass = effectiveOriginClass
+			}
+			if optInVerified {
+				t.OptionalProductOpportunity = true
+				t.OptionalOpportunityOptInVerified = true
+				t.OptionalOpportunityOptInDigest = optInDigest
+				t.OptionalOpportunityOptInAt = optInAt
+			}
 			t.UpdatedAt = cpAt
 			return nil
 		}); uerr != nil {
@@ -597,6 +671,15 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 				}
 				cp := types.CloneTaskExecutionAttempt(awaitingAttempt)
 				t.ActiveExecution = &cp
+				if strings.TrimSpace(t.TaskOriginClass) == "" {
+					t.TaskOriginClass = effectiveOriginClass
+				}
+				if optInVerified {
+					t.OptionalProductOpportunity = true
+					t.OptionalOpportunityOptInVerified = true
+					t.OptionalOpportunityOptInDigest = optInDigest
+					t.OptionalOpportunityOptInAt = optInAt
+				}
 				t.UpdatedAt = now
 				if opKey != "" {
 					if st.AppliedOpIDs == nil {
@@ -633,13 +716,30 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 
 	// 9. Revalidate approvals + Pre-Promotion Durable Intent + Verified Backup Bundle + Atomic Promotion (F-013).
 	requirePreApproval := tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
-	if effectiveMode == config.AutonomyModeCollaborative && (requirePreApproval || approvalID != "") {
+	if approvalRequiredByOrigin || approvalRequiredByScopeExpansion || (effectiveMode == config.AutonomyModeCollaborative && (requirePreApproval || approvalID != "")) {
 		reApp, rerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
 		if rerr != nil {
 			return nil, fmt.Errorf("revalidate task approval: %w", rerr)
 		}
 		if reApp == nil {
+			if approvalRequiredByOrigin || approvalRequiredByScopeExpansion {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: operator task approval expired or invalidated before promotion for task %s (rev %d, origin=%s)", targetTask.ID, expectedTaskRev, effectiveOriginClass)
+			}
 			return nil, fmt.Errorf("collaborative task approval expired or invalidated before promotion for task %s (rev %d)", targetTask.ID, expectedTaskRev)
+		}
+		if approvalRequiredByOrigin {
+			if verr := validateTaskApprovalRecord(reApp, effectiveOriginClass, targetTask.AffectedFiles, effectiveOriginScope, targetPaths, isOptionalOpp); verr != nil {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: task approval invalid before promotion for task %s (rev %d): %w", targetTask.ID, expectedTaskRev, verr)
+			}
+			if isOptionalOpp {
+				optInVerified = true
+				optInDigest = reApp.RecordDigest
+				optInAt = reApp.ApprovedAt.UTC().Format(time.RFC3339)
+			}
+		} else if approvalRequiredByScopeExpansion {
+			if verr := validateExpandedScopeApproval(reApp, effectiveOriginClass, targetPaths); verr != nil {
+				return nil, fmt.Errorf("AWAITING_APPROVAL: expanded-scope task approval invalid before promotion for task %s (rev %d): %w", targetTask.ID, expectedTaskRev, verr)
+			}
 		}
 		approvalID = reApp.ApprovalID
 	}
@@ -845,6 +945,15 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		prevStatus := t.Status
 		// INV-4: Execution promotion ALWAYS transitions task to IMPLEMENTED, NEVER VERIFIED.
 		t.Status = types.TaskImplemented
+		if strings.TrimSpace(t.TaskOriginClass) == "" {
+			t.TaskOriginClass = effectiveOriginClass
+		}
+		if optInVerified {
+			t.OptionalProductOpportunity = true
+			t.OptionalOpportunityOptInVerified = true
+			t.OptionalOpportunityOptInDigest = optInDigest
+			t.OptionalOpportunityOptInAt = optInAt
+		}
 		t.ImplementedSnapshotSHA = implSnapSHA
 		t.ImplementedSnapshotFormat = taskSnapshotFormatV2Native
 		t.ImplementedFileHashes = implFileHashes

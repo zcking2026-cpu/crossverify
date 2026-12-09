@@ -854,3 +854,451 @@ func buildProjectDeveloperSummary(resp *transport.ProjectResponse) *types.Engine
 
 	return sum
 }
+
+type reasoningExecutionClassification struct {
+	Status      types.ReasoningExecutionStatus
+	Label       string
+	Explanation string
+	Hint        string
+}
+
+func isBudgetExhaustedReason(reason string) bool {
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "cost budget exceeded") ||
+		strings.Contains(low, "cost_budget_exceeded") ||
+		strings.Contains(low, "budget exhausted") ||
+		strings.Contains(low, "budget bound violated") ||
+		strings.Contains(low, "provider billing bound violated") ||
+		strings.Contains(low, "skipped_budget")
+}
+
+func distinctReasoningModelAliases(analyses []types.ModelIndependentAnalysis) []string {
+	if len(analyses) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(analyses))
+	out := make([]string, 0, len(analyses))
+	for _, a := range analyses {
+		alias := strings.TrimSpace(a.ModelAlias)
+		if alias == "" || seen[alias] {
+			continue
+		}
+		seen[alias] = true
+		out = append(out, alias)
+	}
+	return out
+}
+
+func collectDegradedReasoningLayers(mr *types.ModelReasoningSummary, trace []types.ReasoningLayerRecord) []types.ReasoningLayerRecord {
+	seen := make(map[string]bool)
+	var out []types.ReasoningLayerRecord
+	scan := func(layers []types.ReasoningLayerRecord) {
+		for _, l := range layers {
+			if strings.ToLower(strings.TrimSpace(l.Status)) != "degraded" {
+				continue
+			}
+			key := l.Layer + "|" + l.Reason
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, l)
+		}
+	}
+	if mr != nil {
+		scan(mr.ExecutedLayers)
+	}
+	scan(trace)
+	return out
+}
+
+func findSkippedModelReasoningReason(trace []types.ReasoningLayerRecord) string {
+	for _, l := range trace {
+		if l.Layer == "model_reasoning" && strings.ToLower(strings.TrimSpace(l.Status)) == "skipped" {
+			return strings.TrimSpace(l.Reason)
+		}
+	}
+	for _, l := range trace {
+		if strings.ToLower(strings.TrimSpace(l.Status)) == "skipped" && strings.TrimSpace(l.Reason) != "" {
+			return strings.TrimSpace(l.Reason)
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyText(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// classifyReasoningExecutionStatus deterministically classifies every verify_project response
+// across all 7 actions into the exact 7 Phase 9 ReasoningExecutionStatus states:
+//  1. Static-first default, explicit caller disable, invalid/empty focus, or static-only action -> Static Only
+//  2. Model reasoning attempted, 0 stages/calls succeeded due to budget exhaustion -> Budget Exhausted
+//  3. Model reasoning attempted, 0 stages/calls succeeded due to provider/egress unavailability -> Provider Unavailable
+//  4. Model reasoning attempted, >=1 stage/call succeeded with partial failure/budget/cap/degradation -> Degraded
+//  5. Deep Improvement completed all required/available stages without degradation -> Deep Improvement
+//  6. Adaptive/non-deep reasoning completed with >=2 distinct models without degradation -> Multi-Model
+//  7. Single model completed without degradation -> Single Model
+func classifyReasoningExecutionStatus(
+	resp *transport.ProjectResponse,
+	req transport.ProjectRequest,
+	focusInvalidOrEmpty bool,
+) reasoningExecutionClassification {
+	makeResult := func(st types.ReasoningExecutionStatus, explanation, hint string) reasoningExecutionClassification {
+		return reasoningExecutionClassification{
+			Status:      st,
+			Label:       st.Label(),
+			Explanation: strings.TrimSpace(explanation),
+			Hint:        strings.TrimSpace(hint),
+		}
+	}
+
+	action := req.Action
+	if action == "" && resp != nil {
+		action = resp.Action
+	}
+
+	// 1a. Explicit empty or all-filtered focus short-circuit.
+	if focusInvalidOrEmpty {
+		return makeResult(
+			types.ReasoningStatusStaticOnly,
+			"Focus scope was explicitly empty or filtered out by workspace/deny policy; skipped workspace broadening and model calls.",
+			"Pass valid in-workspace, non-denied paths in focus_paths (or omit focus_paths for full-workspace analysis).",
+		)
+	}
+
+	// 1b. Strictly static-only actions (sync, query, invalidate).
+	if transport.IsStaticOnlyProjectAction(action) {
+		var expl string
+		switch action {
+		case transport.ProjectActionSync:
+			expl = `Action "sync" is strictly static ($0) and builds or updates the deterministic workspace knowledge graph without invoking models.`
+		case transport.ProjectActionQuery:
+			expl = `Action "query" is strictly static ($0) and queries the deterministic workspace knowledge graph without invoking models.`
+		case transport.ProjectActionInvalidate:
+			expl = `Action "invalidate" is strictly static ($0) and invalidates cached workspace knowledge graph entries without invoking models.`
+		default:
+			expl = "Strictly static ($0) knowledge graph action; model reasoning does not apply."
+		}
+		return makeResult(
+			types.ReasoningStatusStaticOnly,
+			expl,
+			"Run understand, discover, impact, or improve (with use_model=true or deep_mode=true) for model-assisted reasoning.",
+		)
+	}
+
+	if resp == nil {
+		return makeResult(
+			types.ReasoningStatusStaticOnly,
+			"Static-first $0 read-only analysis (default).",
+			"Set use_model=true or deep_mode=true for model-assisted reasoning.",
+		)
+	}
+
+	// 1c. Analysis actions where model reasoning was not attempted.
+	isDeepAttempted := action == transport.ProjectActionImprove && resp.Improvement != nil &&
+		(len(resp.Improvement.DeepModeStages) > 0 || resp.Improvement.DeepModeExecuted)
+	if resp.ModelReasoning == nil && !isDeepAttempted {
+		skipReason := findSkippedModelReasoningReason(resp.ReasoningTrace)
+		switch skipReason {
+		case "focus_invalid_or_empty":
+			return makeResult(
+				types.ReasoningStatusStaticOnly,
+				"Focus scope was explicitly empty or filtered out by workspace/deny policy; skipped workspace broadening and model calls.",
+				"Pass valid in-workspace, non-denied paths in focus_paths (or omit focus_paths for full-workspace analysis).",
+			)
+		case "disabled_by_caller":
+			hint := "Remove disable_model/use_model=false/adaptive_reasoning=false flags to allow model-assisted reasoning."
+			if action == transport.ProjectActionImprove {
+				hint = "Remove disable/false flags and set deep_mode=true (or defaults.deep_improve_default=true) to run Deep Improvement."
+			}
+			return makeResult(
+				types.ReasoningStatusStaticOnly,
+				"Explicitly disabled by caller flag (disable_model=true, use_model=false, or adaptive_reasoning=false); ran $0 static-only analysis.",
+				hint,
+			)
+		case "deep_mode_disabled":
+			return makeResult(
+				types.ReasoningStatusStaticOnly,
+				"Explicitly disabled by deep_mode=false (CLI: --deep=false / --deep-mode=false); ran $0 static continuous improvement scan.",
+				"Set deep_mode=true (or omit deep_mode=false when defaults.deep_improve_default=true) to run Deep Improvement.",
+			)
+		case "static_continuous_improvement_scan":
+			return makeResult(
+				types.ReasoningStatusStaticOnly,
+				"Static-first $0 read-only continuous improvement scan (default); set deep_mode=true or operator defaults.deep_improve_default=true for Deep Improvement.",
+				"Set deep_mode=true (CLI: --deep / --deep-mode) or configure defaults.deep_improve_default=true for multi-stage Deep Improvement.",
+			)
+		default:
+			if action == transport.ProjectActionImprove {
+				return makeResult(
+					types.ReasoningStatusStaticOnly,
+					"Static-first $0 read-only continuous improvement scan (default); deeper cross-model reasoning did not run.",
+					"Set deep_mode=true (CLI: --deep / --deep-mode) or configure defaults.deep_improve_default=true for Deep Improvement.",
+				)
+			}
+			expl := "Static-first $0 read-only analysis (default); no model escalation criteria were triggered."
+			if skipReason != "" {
+				expl = fmt.Sprintf("Static-first $0 read-only analysis (default; %s); model reasoning did not execute.", skipReason)
+			}
+			return makeResult(
+				types.ReasoningStatusStaticOnly,
+				expl,
+				"Set use_model=true, reasoning_depth=\"deep\", or adaptive_reasoning=true with task_type/objective for deeper model reasoning.",
+			)
+		}
+	}
+
+	boundViolated := resp.CostLedger != nil && resp.CostLedger.BoundViolated
+	degradedReason := ""
+	if resp.ModelReasoning != nil {
+		degradedReason = strings.TrimSpace(resp.ModelReasoning.DegradedReason)
+	}
+
+	// Branch A: Deep Improvement Mode (action == "improve" with stage execution records).
+	if isDeepAttempted {
+		var (
+			executedCount int
+			peerExecuted  bool
+			budgetStages  []string
+			failedStages  []string
+			capStages     []string
+		)
+		for _, st := range resp.Improvement.DeepModeStages {
+			switch strings.ToLower(strings.TrimSpace(st.Status)) {
+			case "executed":
+				executedCount++
+				if st.Stage == "peer_analysis" {
+					peerExecuted = true
+				}
+			case "skipped_budget":
+				detail := st.Stage
+				if strings.TrimSpace(st.Reason) != "" {
+					detail += " (" + strings.TrimSpace(st.Reason) + ")"
+				}
+				budgetStages = append(budgetStages, detail)
+			case "failed":
+				detail := st.Stage
+				if strings.TrimSpace(st.Reason) != "" {
+					detail += " (" + strings.TrimSpace(st.Reason) + ")"
+				}
+				failedStages = append(failedStages, detail)
+			case "skipped_cap":
+				detail := st.Stage
+				if strings.TrimSpace(st.Reason) != "" {
+					detail += " (" + strings.TrimSpace(st.Reason) + ")"
+				}
+				capStages = append(capStages, detail)
+			}
+		}
+
+		// 2. 0 stages succeeded due to budget exhaustion.
+		if executedCount == 0 && (len(budgetStages) > 0 || isBudgetExhaustedReason(degradedReason) || boundViolated) {
+			cause := firstNonEmptyText(degradedReason, strings.Join(budgetStages, "; "), "cost_budget_exceeded")
+			return makeResult(
+				types.ReasoningStatusBudgetExhausted,
+				fmt.Sprintf("Deep Improvement attempted model reasoning, but 0 stages succeeded because cost budget was exhausted (%s); fell back to static analysis.", cause),
+				"Increase cost_budget_usd or workspace cost budget to run Deep Improvement stages.",
+			)
+		}
+		// 3. 0 stages succeeded due to provider/egress unavailability or all-provider failure.
+		if executedCount == 0 {
+			cause := firstNonEmptyText(degradedReason, strings.Join(failedStages, "; "), "provider_unavailable")
+			return makeResult(
+				types.ReasoningStatusProviderUnavailable,
+				fmt.Sprintf("Deep Improvement attempted model reasoning, but 0 stages succeeded due to provider or egress unavailability (%s); fell back to static analysis.", cause),
+				"Verify configured provider credentials, model availability, and workspace egress policy.",
+			)
+		}
+
+		// 4. Partial results (>=1 stage succeeded, plus budget/provider/cap degradation).
+		degradedLayers := collectDegradedReasoningLayers(resp.ModelReasoning, resp.ReasoningTrace)
+		if len(budgetStages) > 0 || len(failedStages) > 0 || len(capStages) > 0 ||
+			(resp.ModelReasoning != nil && resp.ModelReasoning.Degraded) || len(degradedLayers) > 0 {
+			var causes []string
+			if len(budgetStages) > 0 {
+				causes = append(causes, "cost budget exhausted on "+strings.Join(budgetStages, ", "))
+			}
+			if len(failedStages) > 0 {
+				causes = append(causes, "provider/stage failure on "+strings.Join(failedStages, ", "))
+			}
+			if len(capStages) > 0 {
+				causes = append(causes, "max_model_calls cap skipped "+strings.Join(capStages, ", "))
+			}
+			if len(causes) == 0 && degradedReason != "" {
+				causes = append(causes, degradedReason)
+			}
+			if len(causes) == 0 && len(degradedLayers) > 0 {
+				causes = append(causes, fmt.Sprintf("%s degraded (%s)", degradedLayers[0].Layer, firstNonEmptyText(degradedLayers[0].Reason, "partial_failure")))
+			}
+			hint := "Check provider availability or budget/call limits to run all Deep Improvement stages without degradation."
+			if len(budgetStages) > 0 {
+				hint = "Increase cost_budget_usd to complete the remaining Deep Improvement stages."
+			} else if len(capStages) > 0 {
+				hint = "Increase max_model_calls (recommended >= 5 for full 2-family Deep Improvement) to complete all stages."
+			}
+			return makeResult(
+				types.ReasoningStatusDegraded,
+				fmt.Sprintf("Deep Improvement produced partial results (%d stage(s) executed), degraded due to %s.", executedCount, strings.Join(causes, "; ")),
+				hint,
+			)
+		}
+
+		// 5. Full Deep Improvement without degradation.
+		if peerExecuted {
+			return makeResult(
+				types.ReasoningStatusDeepImprovement,
+				fmt.Sprintf("Deep Improvement completed all %d cross-model stages (primary, peer, discussion/adjudication) without degradation.", executedCount),
+				"",
+			)
+		}
+		return makeResult(
+			types.ReasoningStatusDeepImprovement,
+			fmt.Sprintf("Deep Improvement completed %d available stage(s) without degradation (single-family mode; no distinct peer family configured).", executedCount),
+			"Configure a second distinct model family to enable independent peer analysis and cross-model discussion.",
+		)
+	}
+
+	// Branch B: Non-deep analysis actions (understand, discover, impact) with ModelReasoning != nil.
+	mr := resp.ModelReasoning
+	distinctModels := distinctReasoningModelAliases(mr.IndependentAnalyses)
+	degradedLayers := collectDegradedReasoningLayers(mr, resp.ReasoningTrace)
+	if len(distinctModels) == 0 && !mr.Degraded {
+		// Fallback when cached/synthesized layers ran without populating IndependentAnalyses aliases.
+		seen := make(map[string]bool)
+		for _, l := range mr.ExecutedLayers {
+			if l.Layer == "static_graph" {
+				continue
+			}
+			if l.Status == "executed" || l.Status == "cached" {
+				for _, m := range l.ModelsUsed {
+					if m = strings.TrimSpace(m); m != "" && !seen[m] {
+						seen[m] = true
+						distinctModels = append(distinctModels, m)
+					}
+				}
+			}
+		}
+	}
+
+	// 2. 0 model calls succeeded due to budget exhaustion.
+	if len(distinctModels) == 0 {
+		budgetTriggered := isBudgetExhaustedReason(degradedReason) || boundViolated
+		if !budgetTriggered {
+			for _, dl := range degradedLayers {
+				if isBudgetExhaustedReason(dl.Reason) {
+					budgetTriggered = true
+					break
+				}
+			}
+		}
+		if budgetTriggered {
+			cause := firstNonEmptyText(degradedReason, "cost_budget_exceeded")
+			return makeResult(
+				types.ReasoningStatusBudgetExhausted,
+				fmt.Sprintf("Model reasoning attempted, but 0 model calls succeeded because cost budget was exhausted (%s); fell back to static analysis.", cause),
+				"Increase cost_budget_usd or workspace cost budget to enable model-assisted reasoning.",
+			)
+		}
+		// 3. 0 model calls succeeded due to provider/egress unavailability.
+		cause := firstNonEmptyText(degradedReason, "provider_unavailable")
+		return makeResult(
+			types.ReasoningStatusProviderUnavailable,
+			fmt.Sprintf("Model reasoning attempted, but 0 model calls succeeded due to provider or egress unavailability (%s); fell back to static analysis.", cause),
+			"Check configured provider credentials, network/egress policy, and model availability.",
+		)
+	}
+
+	// 4. >=1 model succeeded, plus partial degradation (budget exhausted, provider failure, degraded layer).
+	if mr.Degraded || len(degradedLayers) > 0 {
+		var causes []string
+		hasBudgetCause := isBudgetExhaustedReason(degradedReason) || boundViolated
+		for _, dl := range degradedLayers {
+			r := strings.TrimSpace(dl.Reason)
+			if isBudgetExhaustedReason(r) {
+				hasBudgetCause = true
+				causes = append(causes, fmt.Sprintf("%s skipped/degraded due to cost budget exhaustion (%s)", dl.Layer, r))
+			} else if r != "" {
+				causes = append(causes, fmt.Sprintf("%s degraded (%s)", dl.Layer, r))
+			} else {
+				causes = append(causes, fmt.Sprintf("%s degraded", dl.Layer))
+			}
+		}
+		if len(causes) == 0 && degradedReason != "" {
+			causes = append(causes, degradedReason)
+		}
+		hint := "Check secondary/rebuttal provider availability to restore full multi-model reasoning."
+		if hasBudgetCause {
+			hint = "Increase cost_budget_usd to allow all scheduled models and rebuttals to complete."
+		}
+		return makeResult(
+			types.ReasoningStatusDegraded,
+			fmt.Sprintf("Model reasoning produced partial results (%d model(s) succeeded: %s), degraded due to %s.", len(distinctModels), strings.Join(distinctModels, ", "), strings.Join(causes, "; ")),
+			hint,
+		)
+	}
+
+	// 6. Multi-Model clean completion (>=2 distinct models).
+	if len(distinctModels) >= 2 {
+		expl := fmt.Sprintf("Multi-model reasoning completed across %d distinct models (%s) without degradation.", len(distinctModels), strings.Join(distinctModels, ", "))
+		if mr.ReusedCachedSynthesis {
+			expl = fmt.Sprintf("Multi-model reasoning reused verified cached synthesis across %d distinct models (%s) without degradation.", len(distinctModels), strings.Join(distinctModels, ", "))
+		}
+		return makeResult(types.ReasoningStatusMultiModel, expl, "")
+	}
+
+	// 7. Single Model clean completion (1 model).
+	expl := fmt.Sprintf("Single-model reasoning completed with %s without degradation.", distinctModels[0])
+	if mr.ReusedCachedSynthesis {
+		expl = fmt.Sprintf("Single-model reasoning reused verified cached synthesis from %s without degradation.", distinctModels[0])
+	}
+	return makeResult(
+		types.ReasoningStatusSingleModel,
+		expl,
+		"Configure a second distinct model family and set reasoning_depth=\"deep\" for independent multi-model reasoning.",
+	)
+}
+
+// applyReasoningExecutionStatus propagates the single deterministic 7-state classification
+// across top-level ProjectResponse (all 7 actions), DeveloperSummary, ModelReasoning, and
+// ImprovementReport so every surface stays 100% consistent.
+func applyReasoningExecutionStatus(
+	resp *transport.ProjectResponse,
+	req transport.ProjectRequest,
+	focusInvalidOrEmpty bool,
+) {
+	if resp == nil {
+		return
+	}
+	cls := classifyReasoningExecutionStatus(resp, req, focusInvalidOrEmpty)
+	resp.ReasoningStatus = cls.Status
+	resp.ReasoningStatusLabel = cls.Label
+	resp.ReasoningStatusExplanation = cls.Explanation
+	resp.DeeperReasoningHint = cls.Hint
+	if resp.DeveloperSummary != nil {
+		resp.DeveloperSummary.ReasoningStatus = cls.Status
+		resp.DeveloperSummary.ReasoningStatusLabel = cls.Label
+		resp.DeveloperSummary.ReasoningStatusExplanation = cls.Explanation
+		resp.DeveloperSummary.DeeperReasoningHint = cls.Hint
+	}
+	if resp.ModelReasoning != nil {
+		resp.ModelReasoning.ReasoningStatus = cls.Status
+		resp.ModelReasoning.ReasoningStatusLabel = cls.Label
+		resp.ModelReasoning.ReasoningStatusExplanation = cls.Explanation
+		resp.ModelReasoning.DeeperReasoningHint = cls.Hint
+	}
+	if resp.Improvement != nil {
+		resp.Improvement.ReasoningStatus = cls.Status
+		resp.Improvement.ReasoningStatusLabel = cls.Label
+		resp.Improvement.ReasoningStatusExplanation = cls.Explanation
+		resp.Improvement.DeeperReasoningHint = cls.Hint
+	}
+}

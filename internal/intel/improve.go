@@ -1135,6 +1135,19 @@ func RunImprovementScan(
 	var items []types.ImprovementItem
 	var warnings []string
 
+	if opts.FocusPaths != nil && len(opts.FocusPaths) == 0 {
+		warnings = appendUniqueWarning(warnings, "explicit empty focus_paths provided; skipping full workspace improvement scan")
+		return types.ImprovementReport{
+			WorkspaceHash:    g.WorkspaceHash,
+			ReadOnly:         true,
+			AdvisoryOnly:     true,
+			RankingSummary:   buildImprovementRankingSummary(nil, 0, nil),
+			KnowledgeQuality: kq,
+			Warnings:         warnings,
+			GeneratedAt:      time.Now().UTC().Round(0),
+		}, nil
+	}
+
 	// 1. Repeated defects & root-cause clusters across sessions (2+ distinct findings).
 	clusters := computeRecurringDefectClusters(sb, safeCrossRefs)
 	for _, cl := range clusters {
@@ -1387,11 +1400,15 @@ func RunImprovementScan(
 		AcceptedMemory:        opts.AcceptedMemory,
 	})
 	suppressedAll := append([]types.SuppressedRecommendation(nil), dRes.SuppressedRecommendations...)
+	var filteredDecisions []types.FilteredOpportunityDecision
 	if derr != nil {
 		warnings = appendUniqueWarning(warnings, "discovery sub-scan warning: "+derr.Error())
 	} else {
 		for _, w := range dRes.Warnings {
 			warnings = appendUniqueWarning(warnings, w)
+		}
+		if dRes.Summary != nil && len(dRes.Summary.FilteredOpportunities) > 0 {
+			filteredDecisions = append(filteredDecisions, dRes.Summary.FilteredOpportunities...)
 		}
 		allOpps := append(append([]types.DiscoveryOpportunity{}, dRes.Opportunities...), dRes.EvolutionRisks...)
 		for _, opp := range allOpps {
@@ -1408,11 +1425,18 @@ func RunImprovementScan(
 		wfFiltered, wfSuppressed := ApplyDecisionFeedback(wfValid, opts.RejectionMemory, opts.AcceptedMemory)
 		suppressedAll = mergeSuppressedRecommendations(suppressedAll, wfSuppressed)
 		for _, opp := range wfFiltered {
-			items = append(items, improvementItemFromDiscoveryOpp(opp))
+			evalOpp, dec := EvaluateOpportunityJudgment(g, opp)
+			if dec != nil {
+				filteredDecisions = append(filteredDecisions, *dec)
+			}
+			if ShouldFilterOpportunityFromActiveList(evalOpp) {
+				continue
+			}
+			items = append(items, improvementItemFromDiscoveryOpp(evalOpp))
 		}
 	}
 
-	// Deduplicate by ID, ensure all 9 fields + canonical Bucket/ActionTier, and sort by
+	// Deduplicate by ID, ensure all 10 dimensions + judgment + canonical Bucket/ActionTier, and sort by
 	// 4-bucket RecommendationBucket precedence first, then normalized PriorityScore desc.
 	dedup := make([]types.ImprovementItem, 0, len(items))
 	seenID := map[string]bool{}
@@ -1421,7 +1445,7 @@ func RunImprovementScan(
 			continue
 		}
 		seenID[it.ID] = true
-		EnsureImprovementItemNineFields(&it)
+		EnsureImprovementItemTenDimensions(g, &it)
 		dedup = append(dedup, it)
 	}
 	sort.Slice(dedup, func(i, j int) bool {
@@ -1443,15 +1467,23 @@ func RunImprovementScan(
 	if dRes.Summary != nil {
 		prunedNoise = dRes.Summary.PrunedLowValueCount
 	}
-	rankingSummary := buildImprovementRankingSummary(dedup, prunedNoise)
+	mergedFiltered := MergeFilteredOpportunityDecisions(filteredDecisions)
+	rankingSummary := buildImprovementRankingSummary(dedup, prunedNoise, mergedFiltered)
 
 	// Build optional developer-controlled SuggestedTasks for top actionable items (max 8).
+	// NEVER auto-emit SuggestedTasks for BucketProductOpportunity, BucketSpeculativeIdea,
+	// or rejected/deferred items.
 	var suggestedTasks []types.SuggestedImprovementTask
 	for _, it := range dedup {
 		if len(suggestedTasks) >= 8 {
 			break
 		}
-		if it.Bucket == types.BucketSpeculativeIdea || it.ActionTier == types.ActionTierSpeculativeIdea {
+		if it.Bucket != types.BucketMandatoryCorrection && it.Bucket != types.BucketValuableImprovement {
+			continue
+		}
+		if it.ActionTier == types.ActionTierSpeculativeIdea ||
+			it.Disposition == DispositionRejected ||
+			it.Disposition == DispositionDeferred {
 			continue
 		}
 		var findingIDs []string
@@ -1482,6 +1514,7 @@ func RunImprovementScan(
 		AdvisoryOnly:              true,
 		Items:                     dedup,
 		RankingSummary:            rankingSummary,
+		FilteredOpportunities:     mergedFiltered,
 		SuppressedRecommendations: suppressedAll,
 		SuggestedTasks:            suggestedTasks,
 		KnowledgeQuality:          kq,
@@ -1548,9 +1581,10 @@ func recommendationBucketForImprovementItem(item types.ImprovementItem) types.Re
 	}
 }
 
-func buildImprovementRankingSummary(items []types.ImprovementItem, prunedLowValue int) *types.DiscoveryRankingSummary {
+func buildImprovementRankingSummary(items []types.ImprovementItem, prunedLowValue int, filtered []types.FilteredOpportunityDecision) *types.DiscoveryRankingSummary {
 	sum := &types.DiscoveryRankingSummary{
-		PrunedLowValueCount: prunedLowValue,
+		PrunedLowValueCount:   prunedLowValue,
+		FilteredOpportunities: MergeFilteredOpportunityDecisions(filtered),
 	}
 	for _, it := range items {
 		bucket := recommendationBucketForImprovementItem(it)
@@ -1599,7 +1633,7 @@ func EnsureImprovementItemNineFields(item *types.ImprovementItem) {
 		item.ImpactScope = deriveImpactScopeFromRefsAndWorkflow(item.EvidenceRefs, item.Category)
 	}
 
-	item.WhyWorthHandling = discRedactTrim(item.WhyWorthHandling)
+	item.WhyWorthHandling = cleanOptionalJudgmentProse(item.WhyWorthHandling)
 	if item.WhyWorthHandling == "" {
 		item.WhyWorthHandling = item.Summary
 	}
@@ -1612,23 +1646,27 @@ func EnsureImprovementItemNineFields(item *types.ImprovementItem) {
 		item.EstimatedCost = deriveCostLabelFromScore(item.ImplementationCost)
 	}
 
-	item.Alternatives = cleanRedactedUniqueSlice(item.Alternatives, 220)
+	item.Alternatives = cleanSubstantiveProseSlice(item.Alternatives, 220)
 	if len(item.Alternatives) == 0 {
 		item.Alternatives = deriveDefaultAlternatives("", "", item.Bucket, item.EvidenceRefs)
 	}
-	item.PotentialSideEffects = cleanRedactedUniqueSlice(item.PotentialSideEffects, 220)
+	item.PotentialSideEffects = cleanSubstantiveProseSlice(item.PotentialSideEffects, 220)
 	if len(item.PotentialSideEffects) == 0 {
 		item.PotentialSideEffects = deriveDefaultSideEffects("", "", item.Bucket)
 	}
-	item.VerificationMethod = discRedactTrim(item.VerificationMethod)
+	item.VerificationMethod = cleanOptionalJudgmentProse(item.VerificationMethod)
 	if item.VerificationMethod == "" {
 		item.VerificationMethod = deriveDefaultVerificationMethod("", "", item.EvidenceRefs)
 	}
+	item.UrgencyRationale = cleanOptionalJudgmentProse(item.UrgencyRationale)
+	item.SimplerAlternative = cleanOptionalJudgmentProse(item.SimplerAlternative)
+	item.DispositionReason = cleanOptionalJudgmentProse(item.DispositionReason)
 }
 
 func improvementItemFromDiscoveryOpp(opp types.DiscoveryOpportunity) types.ImprovementItem {
 	cp := types.CloneDiscoveryOpportunity(opp)
 	EnsureRecommendationNineFields(&cp)
+	PopulateOpportunityTenDimensions(nil, &cp)
 
 	cat := "simplification"
 	switch cp.Perspective {
@@ -1645,29 +1683,46 @@ func improvementItemFromDiscoveryOpp(opp types.DiscoveryOpportunity) types.Impro
 	if sourceKind == "" {
 		sourceKind = "static_analysis"
 	}
-	return types.ImprovementItem{
-		ID:                       "improve:" + cp.ID,
-		Category:                 cat,
-		Title:                    cp.Title,
-		ActionTier:               cp.ActionTier,
-		Bucket:                   cp.Bucket,
-		SourceKind:               sourceKind,
-		EpistemicTier:            cp.EpistemicTier,
-		Summary:                  cp.WhatIsMissing,
-		Problem:                  cp.Problem,
-		ImpactScope:              cp.ImpactScope,
-		WhyWorthHandling:         cp.WhyWorthHandling,
-		EvidenceRefs:             types.CloneStringSlice(cp.EvidenceRefs),
-		RecommendedAction:        cp.RecommendedSolution,
-		Alternatives:             types.CloneStringSlice(cp.Alternatives),
-		ImplementationCost:       cp.ImplementationCost,
-		EstimatedCost:            cp.EstimatedCost,
-		PotentialSideEffects:     types.CloneStringSlice(cp.PotentialSideEffects),
-		VerificationMethod:       cp.VerificationMethod,
-		PriorityScore:            normalizeDiscoveryScoreTo100(cp.PriorityScore),
-		ReconsiderationJustified: cp.ReconsiderationJustified,
-		ReconsiderationReason:    cp.ReconsiderationReason,
+	item := types.ImprovementItem{
+		ID:                        "improve:" + cp.ID,
+		Category:                  cat,
+		Title:                     cp.Title,
+		ActionTier:                cp.ActionTier,
+		Bucket:                    cp.Bucket,
+		SourceKind:                sourceKind,
+		EpistemicTier:             cp.EpistemicTier,
+		Summary:                   cp.WhatIsMissing,
+		Problem:                   cp.Problem,
+		ImpactScope:               cp.ImpactScope,
+		WhyWorthHandling:          cp.WhyWorthHandling,
+		EvidenceRefs:              types.CloneStringSlice(cp.EvidenceRefs),
+		RecommendedAction:         cp.RecommendedSolution,
+		Alternatives:              types.CloneStringSlice(cp.Alternatives),
+		UserValue:                 cp.UserValue,
+		EngineeringImpact:         cp.EngineeringImpact,
+		ImplementationCost:        cp.ImplementationCost,
+		TechnicalRisk:             cp.TechnicalRisk,
+		DependencyImpact:          cp.DependencyImpact,
+		Confidence:                cp.Confidence,
+		FunctionalImpact:          cp.FunctionalImpact,
+		MaintenanceCost:           cp.MaintenanceCost,
+		ExistingCapabilityOverlap: cp.ExistingCapabilityOverlap,
+		OverlappingCapabilityRefs: types.CloneStringSlice(cp.OverlappingCapabilityRefs),
+		TimingUrgency:             cp.TimingUrgency,
+		UrgencyRationale:          cp.UrgencyRationale,
+		SimplerAlternative:        cp.SimplerAlternative,
+		JudgmentFlags:             types.CloneStringSlice(cp.JudgmentFlags),
+		Disposition:               cp.Disposition,
+		DispositionReason:         cp.DispositionReason,
+		EstimatedCost:             cp.EstimatedCost,
+		PotentialSideEffects:      types.CloneStringSlice(cp.PotentialSideEffects),
+		VerificationMethod:        cp.VerificationMethod,
+		PriorityScore:             normalizeDiscoveryScoreTo100(cp.PriorityScore),
+		ReconsiderationJustified:  cp.ReconsiderationJustified,
+		ReconsiderationReason:     cp.ReconsiderationReason,
 	}
+	EnsureImprovementItemTenDimensions(nil, &item)
+	return item
 }
 
 func sanitizeHistoricalTradeoffs(sb *sandbox.Sandbox, in []types.HistoricalTradeoffSummary) []types.HistoricalTradeoffSummary {

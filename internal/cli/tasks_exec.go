@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/user"
+	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -81,38 +83,100 @@ func currentOperatorUser() string {
 	return "operator"
 }
 
-func loadTaskForOperatorAction(sessDir, auditID, taskID string) (*persistence.Session, *types.ImprovementTask, string, string, error) {
+func loadTaskAndCollabForOperatorAction(sessDir, auditID, taskID string) (*persistence.Session, *persistence.CollabState, *types.ImprovementTask, string, string, error) {
 	store := session.NewStoreLazy(sessDir)
 	sess, err := store.LoadArtifactFree(auditID)
 	if err != nil {
-		return nil, nil, "", "", fmt.Errorf("load audit %s: %w", auditID, err)
+		return nil, nil, nil, "", "", fmt.Errorf("load audit %s: %w", auditID, err)
 	}
 	ws := session.ResolveSessionWorkspace(sess)
 	if ws == "" {
-		return nil, nil, "", "", fmt.Errorf("audit %s has no workspace_path", auditID)
+		return nil, nil, nil, "", "", fmt.Errorf("audit %s has no workspace_path", auditID)
 	}
 	if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessDir); err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, nil, "", "", err
 	}
 	canonWS, wsHash, err := config.WorkspaceIdentity(ws)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, nil, "", "", err
 	}
 	collabStore := session.NewCollabStore(sessDir)
 	cs, err := collabStore.LoadArtifactFree(auditID)
 	if err != nil {
-		return nil, nil, "", "", fmt.Errorf("load collaboration state for audit %s: %w", auditID, err)
+		return nil, nil, nil, "", "", fmt.Errorf("load collaboration state for audit %s: %w", auditID, err)
 	}
 	for i := range cs.Tasks {
 		if cs.Tasks[i].ID == taskID {
 			cp := types.CloneImprovementTask(cs.Tasks[i])
 			if cp.Revision == 0 {
-				return nil, nil, "", "", fmt.Errorf("improvement task %s in audit %s has invalid revision 0", taskID, auditID)
+				return nil, nil, nil, "", "", fmt.Errorf("improvement task %s in audit %s has invalid revision 0", taskID, auditID)
 			}
-			return sess, &cp, canonWS, wsHash, nil
+			return sess, cs, &cp, canonWS, wsHash, nil
 		}
 	}
-	return nil, nil, "", "", fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+	return nil, nil, nil, "", "", fmt.Errorf("improvement task %q not found in audit %s", taskID, auditID)
+}
+
+func loadTaskForOperatorAction(sessDir, auditID, taskID string) (*persistence.Session, *types.ImprovementTask, string, string, error) {
+	sess, _, task, canonWS, wsHash, err := loadTaskAndCollabForOperatorAction(sessDir, auditID, taskID)
+	return sess, task, canonWS, wsHash, err
+}
+
+func normalizeApprovalScopeFilesCLI(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		slash := strings.ReplaceAll(trimmed, "\\", "/")
+		cleaned := strings.TrimPrefix(path.Clean(slash), "./")
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func parseScopeFilesFlagCLI(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	rawPaths := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		slash := strings.ReplaceAll(trimmed, "\\", "/")
+		if strings.HasPrefix(slash, "/") || (len(slash) >= 2 && slash[1] == ':') {
+			return nil, fmt.Errorf("invalid --scope-files path %q: must be workspace-relative", trimmed)
+		}
+		cleaned := strings.TrimPrefix(path.Clean(slash), "./")
+		if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			return nil, fmt.Errorf("invalid --scope-files path %q: must be workspace-relative", trimmed)
+		}
+		rawPaths = append(rawPaths, cleaned)
+	}
+	return normalizeApprovalScopeFilesCLI(rawPaths), nil
+}
+
+func resolveTaskOriginClassForApprovalCLI(task *types.ImprovementTask, cs *persistence.CollabState) string {
+	if task == nil {
+		return types.TaskOriginUnclassifiedAgent
+	}
+	return orchestrator.ResolveEffectiveTaskOriginClass(*task, cs)
 }
 
 func joinConsequentialOperationKind(reasons []string) string {
@@ -128,8 +192,8 @@ func joinConsequentialOperationKind(reasons []string) string {
 	return strings.Join(clean, ",")
 }
 
-// runTasksApprove implements `crossverify tasks approve --audit <id> --task <id> --reason "..." [--ttl 60m] [--config ...] [--sessions-dir ...]`,
-// an interactive TTY-only out-of-band operator approval for collaborative task execution (F-011).
+// runTasksApprove implements `crossverify tasks approve --audit <id> --task <id> --reason "..." [--opt-in-optional] [--scope-files <csv>] [--ttl 60m] [--config ...] [--sessions-dir ...]`,
+// an interactive TTY-only out-of-band operator approval for collaborative/optional/unclassified/expanded-scope task execution (F-011, Phase 9 F-001/F-002).
 func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
@@ -138,6 +202,8 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 	auditFlag := fs.String("audit", "", "Audit ID (required)")
 	taskFlag := fs.String("task", "", "Improvement task ID (required)")
 	reasonFlag := fs.String("reason", "", "Operator approval rationale (required)")
+	optInOptionalFlag := fs.Bool("opt-in-optional", false, "Explicitly opt in to executing an optional product opportunity task")
+	scopeFilesFlag := fs.String("scope-files", "", "Optional comma-separated workspace-relative files to explicitly authorize beyond declared affected_files")
 	ttlFlag := fs.Duration("ttl", defaultTaskApprovalTTL, "Approval TTL (default 60m, max 24h)")
 	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
 	sessionsDirFlag := fs.String("sessions-dir", "", "Optional sessions directory override (defaults to CROSSVERIFY_SESSIONS_DIR or standard path)")
@@ -149,13 +215,15 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 		return 2
 	}
 
-	var cfgVisited, sessionsDirVisited bool
+	var cfgVisited, sessionsDirVisited, scopeFilesVisited bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "config":
 			cfgVisited = true
 		case "sessions-dir":
 			sessionsDirVisited = true
+		case "scope-files":
+			scopeFilesVisited = true
 		}
 	})
 	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
@@ -164,6 +232,15 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 	if sessionsDirVisited && strings.TrimSpace(*sessionsDirFlag) == "" {
 		writeRedactedErr(stderr, "tasks approve error: --sessions-dir must not be empty\n")
+		return 2
+	}
+	extraScopeFiles, scopeErr := parseScopeFilesFlagCLI(*scopeFilesFlag)
+	if scopeErr != nil {
+		writeRedactedErrf(stderr, "tasks approve error: %v\n", scopeErr)
+		return 2
+	}
+	if scopeFilesVisited && len(extraScopeFiles) == 0 {
+		writeRedactedErr(stderr, "tasks approve error: --scope-files must contain at least one valid workspace-relative path when specified\n")
 		return 2
 	}
 
@@ -203,26 +280,49 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 
 	sessDir := resolveEffectiveSessionsDir(*sessionsDirFlag, sessionsDirVisited)
-	_, task, canonWS, wsHash, err := loadTaskForOperatorAction(sessDir, auditID, taskID)
+	_, cs, task, canonWS, wsHash, err := loadTaskAndCollabForOperatorAction(sessDir, auditID, taskID)
 	if err != nil {
 		writeRedactedErrf(stderr, "tasks approve error: %v\n", err)
 		return 1
 	}
 	affDigest := session.ComputeAffectedFilesDigest(task.AffectedFiles)
+	declaredScopeFiles := normalizeApprovalScopeFilesCLI(task.AffectedFiles)
+	combinedScopeRaw := make([]string, 0, len(declaredScopeFiles)+len(extraScopeFiles))
+	combinedScopeRaw = append(combinedScopeRaw, declaredScopeFiles...)
+	combinedScopeRaw = append(combinedScopeRaw, extraScopeFiles...)
+	scopeFiles := normalizeApprovalScopeFilesCLI(combinedScopeRaw)
+	originClass := resolveTaskOriginClassForApprovalCLI(task, cs)
+	optInOptional := *optInOptionalFlag
 
 	writeRedacted(stdout, "CrossVerify Collaborative Task Execution Approval\n")
 	writeRedactedf(stdout, "  Audit ID:              %s\n", auditID)
 	writeRedactedf(stdout, "  Task ID:               %s (rev %d, status=%s)\n", task.ID, task.Revision, task.Status)
 	writeRedactedf(stdout, "  Title:                 %s\n", fallbackDash(singleLineRedacted(task.Title)))
+	writeRedactedf(stdout, "  Task Origin Class:     %s\n", originClass)
+	if task.SourceOpportunityID != "" {
+		writeRedactedf(stdout, "  Source Opportunity:    %s\n", singleLineRedacted(task.SourceOpportunityID))
+	}
+	if task.RecommendationBucket != "" {
+		writeRedactedf(stdout, "  Recommendation Bucket: %s\n", task.RecommendationBucket)
+	}
+	writeRedactedf(stdout, "  Opt-In Optional:       %t\n", optInOptional)
 	writeRedactedf(stdout, "  Workspace:             %s\n", canonWS)
 	if len(task.AffectedFiles) > 0 {
 		writeRedactedf(stdout, "  Affected Files:        %s\n", singleLineRedacted(strings.Join(task.AffectedFiles, ", ")))
 	} else {
 		writeRedacted(stdout, "  Affected Files:        (none)\n")
 	}
+	if len(extraScopeFiles) > 0 {
+		writeRedactedf(stdout, "  Expanded Scope Files:  %s\n", singleLineRedacted(strings.Join(extraScopeFiles, ", ")))
+		writeRedactedf(stdout, "  Approved Scope Union:  %s\n", singleLineRedacted(strings.Join(scopeFiles, ", ")))
+	}
 	writeRedactedf(stdout, "  Affected Files Digest: %s\n", affDigest)
 	writeRedactedf(stdout, "  TTL:                   %s\n", *ttlFlag)
 	writeRedactedf(stdout, "  Reason:                %s\n", reasonText)
+	if originClass == types.TaskOriginOptionalProductOpportunity && !optInOptional {
+		writeRedactedErrf(stderr, "tasks approve error: task %s is classified as optional_product_opportunity; re-run with --opt-in-optional to explicitly authorize execution\n", task.ID)
+		return 1
+	}
 
 	br := bufio.NewReader(stdin)
 	line, readErr := readPromptLineCtx(ctx, `Type "APPROVE" to authorize collaborative execution for this task revision: `, br, stdin, stdout)
@@ -235,13 +335,20 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 
 	// Staleness re-check before persisting approval.
-	_, freshTask, freshCanonWS, freshWSHash, err := loadTaskForOperatorAction(sessDir, auditID, taskID)
+	_, freshCS, freshTask, freshCanonWS, freshWSHash, err := loadTaskAndCollabForOperatorAction(sessDir, auditID, taskID)
 	if err != nil {
 		writeRedactedErrf(stderr, "tasks approve error: %v\n", err)
 		return 1
 	}
 	freshAffDigest := session.ComputeAffectedFilesDigest(freshTask.AffectedFiles)
-	if freshTask.Revision != task.Revision || freshAffDigest != affDigest || freshWSHash != wsHash || freshCanonWS != canonWS {
+	freshOriginClass := resolveTaskOriginClassForApprovalCLI(freshTask, freshCS)
+	if freshTask.Revision != task.Revision ||
+		freshAffDigest != affDigest ||
+		freshWSHash != wsHash ||
+		freshCanonWS != canonWS ||
+		freshOriginClass != originClass ||
+		freshTask.OptionalProductOpportunity != task.OptionalProductOpportunity ||
+		freshTask.RecommendationBucket != task.RecommendationBucket {
 		writeRedactedErrf(stderr, "tasks approve error: task %s changed during operator review (revision %d -> %d); re-run after inspecting updated state\n",
 			task.ID, task.Revision, freshTask.Revision)
 		return 1
@@ -255,6 +362,9 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 		TaskID:              task.ID,
 		TaskRevision:        int(task.Revision),
 		AffectedFilesDigest: affDigest,
+		OptInOptional:       optInOptional,
+		TaskOriginClass:     originClass,
+		ScopeFiles:          scopeFiles,
 		ApprovedBy:          currentOperatorUser(),
 		Reason:              reasonText,
 		ApprovedAt:          now,
@@ -269,6 +379,11 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 	writeRedactedf(stdout, "  ApprovalID:          %s\n", saved.ApprovalID)
 	writeRedactedf(stdout, "  TaskID:              %s\n", saved.TaskID)
 	writeRedactedf(stdout, "  TaskRevision:        %d\n", saved.TaskRevision)
+	writeRedactedf(stdout, "  TaskOriginClass:     %s\n", saved.TaskOriginClass)
+	writeRedactedf(stdout, "  OptInOptional:       %t\n", saved.OptInOptional)
+	if len(saved.ScopeFiles) > 0 {
+		writeRedactedf(stdout, "  ScopeFiles:          %s\n", singleLineRedacted(strings.Join(saved.ScopeFiles, ", ")))
+	}
 	writeRedactedf(stdout, "  AffectedFilesDigest: %s\n", saved.AffectedFilesDigest)
 	writeRedactedf(stdout, "  ExpiresAt:           %s\n", saved.ExpiresAt.Format(time.RFC3339))
 	return 0

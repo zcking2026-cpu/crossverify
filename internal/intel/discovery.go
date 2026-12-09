@@ -79,6 +79,7 @@ func ValidateDiscoveryOpportunity(
 		return types.DiscoveryOpportunity{}, err
 	}
 	EnsureRecommendationNineFields(&cp)
+	PopulateOpportunityTenDimensions(g, &cp)
 	return cp, nil
 }
 
@@ -135,6 +136,9 @@ func validateOpportunityCore(
 	cp.ImpactScope = discRedactTrim(cp.ImpactScope)
 	cp.WhyWorthHandling = discRedactTrim(cp.WhyWorthHandling)
 	cp.VerificationMethod = discRedactTrim(cp.VerificationMethod)
+	cp.UrgencyRationale = discRedactTrim(cp.UrgencyRationale)
+	cp.SimplerAlternative = discRedactTrim(cp.SimplerAlternative)
+	cp.DispositionReason = discRedactTrim(cp.DispositionReason)
 
 	if cp.Title == "" {
 		return types.DiscoveryOpportunity{}, errors.New("missing mandatory field: title")
@@ -168,7 +172,8 @@ func validateOpportunityCore(
 		return types.DiscoveryOpportunity{}, err
 	}
 
-	// Sanitize/redact assumptions.
+	// Sanitize/redact assumptions and reject low-effort filler entries before checking
+	// that evolution risks carry non-empty substantive assumptions.
 	if len(cp.Assumptions) > 0 {
 		cleanedAssumptions := make([]string, 0, len(cp.Assumptions))
 		seenA := make(map[string]struct{}, len(cp.Assumptions))
@@ -176,6 +181,9 @@ func validateOpportunityCore(
 			clean := discRedactTrim(a)
 			if clean == "" {
 				continue
+			}
+			if discIsExplicitFillerToken(clean) || discIsLowEffortProseFiller(clean) {
+				return types.DiscoveryOpportunity{}, fmt.Errorf("low-effort filler rejected in assumptions: %q", clean)
 			}
 			if _, dup := seenA[clean]; dup {
 				continue
@@ -206,6 +214,12 @@ func validateOpportunityCore(
 	if cp.UserValue < 1 || cp.UserValue > 5 {
 		return types.DiscoveryOpportunity{}, fmt.Errorf("user_value %d out of range [1, 5]", cp.UserValue)
 	}
+	if cp.EngineeringImpact == 0 && cp.FunctionalImpact > 0 {
+		cp.EngineeringImpact = cp.FunctionalImpact
+	}
+	if cp.FunctionalImpact == 0 && cp.EngineeringImpact > 0 {
+		cp.FunctionalImpact = cp.EngineeringImpact
+	}
 	if cp.EngineeringImpact < 1 || cp.EngineeringImpact > 5 {
 		return types.DiscoveryOpportunity{}, fmt.Errorf("engineering_impact %d out of range [1, 5]", cp.EngineeringImpact)
 	}
@@ -223,6 +237,33 @@ func validateOpportunityCore(
 	}
 	if cp.LongTermMaintenanceBenefit < 0 || cp.LongTermMaintenanceBenefit > 5 {
 		return types.DiscoveryOpportunity{}, fmt.Errorf("long_term_maintenance_benefit %d out of range [1, 5]", cp.LongTermMaintenanceBenefit)
+	}
+	if cp.FunctionalImpact < 0 || cp.FunctionalImpact > 5 {
+		return types.DiscoveryOpportunity{}, fmt.Errorf("functional_impact %d out of range [1, 5]", cp.FunctionalImpact)
+	}
+	if cp.MaintenanceCost < 0 || cp.MaintenanceCost > 5 {
+		return types.DiscoveryOpportunity{}, fmt.Errorf("maintenance_cost %d out of range [1, 5]", cp.MaintenanceCost)
+	}
+	if rawOv := strings.TrimSpace(cp.ExistingCapabilityOverlap); rawOv != "" {
+		if normOv := NormalizeCapabilityOverlap(rawOv); normOv == "" {
+			return types.DiscoveryOpportunity{}, fmt.Errorf("invalid existing_capability_overlap %q", rawOv)
+		} else {
+			cp.ExistingCapabilityOverlap = normOv
+		}
+	}
+	if rawUrg := strings.TrimSpace(cp.TimingUrgency); rawUrg != "" {
+		if normUrg := NormalizeTimingUrgency(rawUrg); normUrg == "" {
+			return types.DiscoveryOpportunity{}, fmt.Errorf("invalid timing_urgency %q", rawUrg)
+		} else {
+			cp.TimingUrgency = normUrg
+		}
+	}
+	if rawDisp := strings.TrimSpace(cp.Disposition); rawDisp != "" {
+		if normDisp := NormalizeOpportunityDisposition(rawDisp); normDisp == "" {
+			return types.DiscoveryOpportunity{}, fmt.Errorf("invalid disposition %q", rawDisp)
+		} else {
+			cp.Disposition = normDisp
+		}
 	}
 
 	// Enforce grounded, non-denied EvidenceRefs against sb and g.Files.
@@ -282,6 +323,9 @@ func validateOpportunityCore(
 	} else {
 		cp.Alternatives = cleanRedactedUniqueSlice(cp.Alternatives, 220)
 		cp.PotentialSideEffects = cleanRedactedUniqueSlice(cp.PotentialSideEffects, 220)
+	}
+	if autofillNine {
+		PopulateOpportunityTenDimensions(g, &cp)
 	}
 
 	return cp, nil
@@ -365,12 +409,15 @@ func RunDiscovery(
 	}
 
 	var warnings []string
+	explicitEmptyFocus := opts.FocusPaths != nil && len(opts.FocusPaths) == 0
 	safeFocus, hadSensitiveFocus := normalizeQueryTargetPaths(sb, opts.FocusPaths)
 	if hadSensitiveFocus {
 		warnings = appendUniqueWarning(warnings, "filtered sensitive focus path from discovery scope")
 	}
-	focusFilteredOut := len(opts.FocusPaths) > 0 && len(safeFocus) == 0
-	if focusFilteredOut {
+	focusFilteredOut := explicitEmptyFocus || (len(opts.FocusPaths) > 0 && len(safeFocus) == 0)
+	if explicitEmptyFocus {
+		warnings = appendUniqueWarning(warnings, "explicit empty focus_paths provided; skipping full workspace discovery scan")
+	} else if focusFilteredOut {
 		warnings = appendUniqueWarning(warnings, "no valid non-sensitive focus paths matched discovery scope")
 	}
 
@@ -490,7 +537,20 @@ func RunDiscovery(
 
 	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, rawOpps, maxDiscoveryMaxItems)
 	filteredOpps, suppressed := ApplyDecisionFeedback(validOpps, opts.RejectionMemory, opts.AcceptedMemory)
-	prunedOpps, preCapOpps, prunedOppKeys, _ := pruneLowValueOpportunitiesDetailed(filteredOpps, opts.MaxOpportunities)
+	judgedOpps := make([]types.DiscoveryOpportunity, 0, len(filteredOpps))
+	var filteredDecisions []types.FilteredOpportunityDecision
+	for _, opp := range filteredOpps {
+		evalOpp, dec := EvaluateOpportunityJudgment(g, opp)
+		if dec != nil {
+			filteredDecisions = append(filteredDecisions, *dec)
+		}
+		if ShouldFilterOpportunityFromActiveList(evalOpp) {
+			continue
+		}
+		judgedOpps = append(judgedOpps, evalOpp)
+	}
+	prunedOpps, preCapOpps, prunedOppKeys, _, prunedOppDecisions := pruneLowValueOpportunitiesWithDecisions(judgedOpps, opts.MaxOpportunities)
+	filteredDecisions = append(filteredDecisions, prunedOppDecisions...)
 	prunedCount := len(prunedOppKeys)
 	res.Opportunities = prunedOpps
 	res.PreCapOpportunities = preCapOpps
@@ -506,14 +566,26 @@ func RunDiscovery(
 		}
 		validRisks, riskRejected := ValidateAndRankOpportunities(sb, g, rawRisks, maxDiscoveryMaxItems)
 		filteredRisks, suppressedRisks := ApplyEvolutionRiskFeedback(validRisks, opts.RejectionMemory, opts.AcceptedMemory)
+		judgedRisks := make([]types.DiscoveryOpportunity, 0, len(filteredRisks))
+		for _, risk := range filteredRisks {
+			evalRisk, dec := EvaluateOpportunityJudgment(g, risk)
+			if dec != nil {
+				filteredDecisions = append(filteredDecisions, *dec)
+			}
+			if evalRisk.ExistingCapabilityOverlap == OverlapDuplicate {
+				continue
+			}
+			judgedRisks = append(judgedRisks, evalRisk)
+		}
 		res.SuppressedRecommendations = mergeSuppressedRecommendations(res.SuppressedRecommendations, suppressedRisks)
-		prunedRisks, preCapRisks, prunedRiskKeys, _ := pruneLowValueEvolutionRisksDetailed(filteredRisks, opts.MaxOpportunities)
+		prunedRisks, preCapRisks, prunedRiskKeys, _, prunedRiskDecisions := pruneLowValueEvolutionRisksWithDecisions(judgedRisks, opts.MaxOpportunities)
+		filteredDecisions = append(filteredDecisions, prunedRiskDecisions...)
 		res.EvolutionRisks = prunedRisks
 		res.PreCapEvolutionRisks = preCapRisks
 		res.RejectedCount += riskRejected
 		prunedCount += len(prunedRiskKeys)
 	}
-	res.Summary = BuildDiscoveryRankingSummary(res.Opportunities, res.EvolutionRisks, prunedCount)
+	res.Summary = BuildDiscoveryRankingSummaryWithFiltered(res.Opportunities, res.EvolutionRisks, prunedCount, filteredDecisions)
 
 	return res, nil
 }
@@ -1039,7 +1111,23 @@ func MergeModelDiscovery(
 
 	validOpps, oppRejected := ValidateAndRankOpportunities(sb, g, combinedOpps, maxDiscoveryMaxItems)
 	filteredOpps, mergedSuppressed := ApplyDecisionFeedback(validOpps, opts.RejectionMemory, opts.AcceptedMemory)
-	prunedOpps, preCapOpps, prunedOppKeys, modelPrunedOppKeys := pruneLowValueOpportunitiesDetailed(filteredOpps, opts.MaxOpportunities)
+	var filteredDecisions []types.FilteredOpportunityDecision
+	if base.Summary != nil && len(base.Summary.FilteredOpportunities) > 0 {
+		filteredDecisions = append(filteredDecisions, base.Summary.FilteredOpportunities...)
+	}
+	judgedOpps := make([]types.DiscoveryOpportunity, 0, len(filteredOpps))
+	for _, opp := range filteredOpps {
+		evalOpp, dec := EvaluateOpportunityJudgment(g, opp)
+		if dec != nil {
+			filteredDecisions = append(filteredDecisions, *dec)
+		}
+		if ShouldFilterOpportunityFromActiveList(evalOpp) {
+			continue
+		}
+		judgedOpps = append(judgedOpps, evalOpp)
+	}
+	prunedOpps, preCapOpps, prunedOppKeys, modelPrunedOppKeys, prunedOppDecisions := pruneLowValueOpportunitiesWithDecisions(judgedOpps, opts.MaxOpportunities)
+	filteredDecisions = append(filteredDecisions, prunedOppDecisions...)
 	var validRisks []types.DiscoveryOpportunity
 	var preCapRisks []types.DiscoveryOpportunity
 	riskRejected := 0
@@ -1049,7 +1137,20 @@ func MergeModelDiscovery(
 	if opts.IncludeEvolutionRisks {
 		validRisks, riskRejected = ValidateAndRankOpportunities(sb, g, combinedRisks, maxDiscoveryMaxItems)
 		validRisks, suppressedRisks = ApplyEvolutionRiskFeedback(validRisks, opts.RejectionMemory, opts.AcceptedMemory)
-		validRisks, preCapRisks, prunedRiskKeys, modelPrunedRiskKeys = pruneLowValueEvolutionRisksDetailed(validRisks, opts.MaxOpportunities)
+		judgedRisks := make([]types.DiscoveryOpportunity, 0, len(validRisks))
+		for _, risk := range validRisks {
+			evalRisk, dec := EvaluateOpportunityJudgment(g, risk)
+			if dec != nil {
+				filteredDecisions = append(filteredDecisions, *dec)
+			}
+			if evalRisk.ExistingCapabilityOverlap == OverlapDuplicate {
+				continue
+			}
+			judgedRisks = append(judgedRisks, evalRisk)
+		}
+		var prunedRiskDecisions []types.FilteredOpportunityDecision
+		validRisks, preCapRisks, prunedRiskKeys, modelPrunedRiskKeys, prunedRiskDecisions = pruneLowValueEvolutionRisksWithDecisions(judgedRisks, opts.MaxOpportunities)
+		filteredDecisions = append(filteredDecisions, prunedRiskDecisions...)
 	}
 
 	basePruned := 0
@@ -1067,7 +1168,7 @@ func MergeModelDiscovery(
 	merged.SuppressedRecommendations = mergeSuppressedRecommendations(base.SuppressedRecommendations, mergedSuppressedAll)
 	merged.ModelPrunedKeys = modelPrunedKeys
 	merged.ModelPrunedCount = len(modelPrunedKeys)
-	merged.Summary = BuildDiscoveryRankingSummary(merged.Opportunities, merged.EvolutionRisks, basePruned+len(prunedOppKeys)+len(prunedRiskKeys))
+	merged.Summary = BuildDiscoveryRankingSummaryWithFiltered(merged.Opportunities, merged.EvolutionRisks, basePruned+len(prunedOppKeys)+len(prunedRiskKeys), filteredDecisions)
 	merged.RejectedCount = base.RejectedCount + extraRejected + oppRejected + riskRejected
 	return merged, nil
 }
@@ -1238,6 +1339,8 @@ var discFillerPhrases = map[string]bool{
 	"no known side effects": true,
 	"no alternatives":       true,
 	"no alternative":        true,
+	"no assumptions":        true,
+	"no assumption":         true,
 	"same as above":         true,
 	"ditto":                 true,
 	"...":                   true,
@@ -1280,7 +1383,7 @@ func discIsLowEffortProseFiller(s string) bool {
 	}
 	low := strings.ToLower(strings.TrimRight(trimmed, ".:;!?"))
 	switch low {
-	case "run tests", "test it", "check it", "fix it", "verify", "tests pass", "looks good", "no impact",
+	case "run tests", "test it", "check it", "fix it", "just fix it", "do it", "verify", "tests pass", "looks good", "no impact",
 		"improve it", "handle it", "update it", "address it", "resolve it", "refactor it", "clean it up", "make it better":
 		return true
 	}
@@ -1303,6 +1406,10 @@ func validateOptionalPhase8NonFiller(opp types.DiscoveryOpportunity) error {
 		name string
 		val  string
 	}{
+		{"what_is_missing", opp.WhatIsMissing},
+		{"why_it_matters", opp.WhyItMatters},
+		{"affected_workflow", opp.AffectedWorkflow},
+		{"consequence_if_unresolved", opp.ConsequenceIfUnresolved},
 		{"problem", opp.Problem},
 		{"impact_scope", opp.ImpactScope},
 		{"why_worth_handling", opp.WhyWorthHandling},
@@ -1310,13 +1417,13 @@ func validateOptionalPhase8NonFiller(opp types.DiscoveryOpportunity) error {
 		{"recommended_solution", opp.RecommendedSolution},
 		{"estimated_cost", opp.EstimatedCost},
 		{"verification_method", opp.VerificationMethod},
+		{"urgency_rationale", opp.UrgencyRationale},
+		{"simpler_alternative", opp.SimplerAlternative},
+		{"disposition_reason", opp.DispositionReason},
 	} {
-		if strings.TrimSpace(pair.val) != "" && discIsExplicitFillerToken(pair.val) {
+		if strings.TrimSpace(pair.val) != "" && (discIsExplicitFillerToken(pair.val) || discIsLowEffortProseFiller(pair.val)) {
 			return fmt.Errorf("low-effort filler rejected for field %s: %q", pair.name, pair.val)
 		}
-	}
-	if strings.TrimSpace(opp.RecommendedSolution) != "" && discIsLowEffortProseFiller(opp.RecommendedSolution) {
-		return fmt.Errorf("low-effort filler rejected for field recommended_solution: %q", opp.RecommendedSolution)
 	}
 	for _, arrPair := range []struct {
 		name string
@@ -1324,9 +1431,10 @@ func validateOptionalPhase8NonFiller(opp types.DiscoveryOpportunity) error {
 	}{
 		{"alternatives", opp.Alternatives},
 		{"potential_side_effects", opp.PotentialSideEffects},
+		{"assumptions", opp.Assumptions},
 	} {
 		for _, v := range arrPair.vals {
-			if strings.TrimSpace(v) != "" && discIsExplicitFillerToken(v) {
+			if strings.TrimSpace(v) != "" && (discIsExplicitFillerToken(v) || discIsLowEffortProseFiller(v)) {
 				return fmt.Errorf("low-effort filler rejected in %s: %q", arrPair.name, v)
 			}
 		}
@@ -1416,6 +1524,13 @@ var discPhase8JSONKeys = []string{
 	"alternatives",
 	"potential_side_effects",
 	"verification_method",
+	"functional_impact",
+	"maintenance_cost",
+	"existing_capability_overlap",
+	"timing_urgency",
+	"simpler_alternative",
+	"disposition",
+	"disposition_reason",
 }
 
 func discParseModelArrayItems(rawArr json.RawMessage) ([]discParsedModelItem, error) {

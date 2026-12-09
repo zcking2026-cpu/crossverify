@@ -223,6 +223,160 @@ func defaultHumanEvaluationReport() *HumanEvaluationReport {
 	}
 }
 
+// BuildEvaluationProvenanceBreakdown constructs an explicit 3-way provenance separation across
+// self-generated/offline fixtures, live external model results, and independent human evaluations.
+// Cohorts are strictly separated and Pooled is unconditionally false.
+func BuildEvaluationProvenanceBreakdown(report *IndependentIntelligenceReport) *EvaluationProvenanceBreakdown {
+	var syntheticCount, externalOSSCount, liveInternalCount int
+	totalStatic := 0
+	if report != nil {
+		totalStatic = len(report.Projects)
+		for _, p := range report.Projects {
+			switch {
+			case p.IsExternalOSSSlice:
+				externalOSSCount++
+			case p.IsLiveProductionCode:
+				liveInternalCount++
+			default:
+				syntheticCount++
+			}
+		}
+	}
+
+	selfGen := ProvenanceCohortStatus{
+		Executed: totalStatic > 0,
+		Status:   "not_conducted",
+		CaseCount: totalStatic,
+		SourceDescription: fmt.Sprintf(
+			"Offline deterministic static fixtures (%d curated synthetic, %d pinned external OSS slices, %d internal Go slices); zero live LLM calls and never pooled with live model or human evaluations.",
+			syntheticCount, externalOSSCount, liveInternalCount,
+		),
+	}
+	if totalStatic > 0 {
+		selfGen.Status = "completed"
+	}
+
+	liveCohort := ProvenanceCohortStatus{
+		Executed:          false,
+		Status:            "not_conducted",
+		CaseCount:         0,
+		SourceDescription: "Live model-assisted evaluation not executed (offline static-only mode).",
+	}
+	if report != nil && report.ModelAssisted != nil && report.ModelAssisted.Executed {
+		ma := report.ModelAssisted
+		seenLive := make(map[string]bool)
+		for _, id := range ma.QualifiedSingleProjectIDs {
+			seenLive[id] = true
+		}
+		for _, id := range ma.QualifiedMultiProjectIDs {
+			seenLive[id] = true
+		}
+		for _, id := range ma.PairedProjectIDs {
+			seenLive[id] = true
+		}
+		liveStatus := "completed"
+		if len(seenLive) == 0 {
+			liveStatus = "degraded"
+		} else if len(ma.IncompleteArmProjects) > 0 || len(ma.DegradedProjectIDs) > 0 || len(ma.SkippedProjectIDs) > 0 {
+			liveStatus = "partial"
+		}
+		liveCohort = ProvenanceCohortStatus{
+			Executed:          true,
+			Status:            liveStatus,
+			CaseCount:         len(seenLive),
+			SourceDescription: "Live external model-assisted benchmark runs (SingleModel and/or MultiModel arms) executed under a shared suite budget cap; strictly separated from static fixtures and human evaluations.",
+		}
+	}
+
+	humanCohort := ProvenanceCohortStatus{
+		Executed:           false,
+		Status:             "not_conducted",
+		CaseCount:          0,
+		SubmissionCount:    0,
+		TrustedAttestation: false,
+		SourceDescription:  "Independent human evaluation has not been conducted (status=not_conducted); automated fixtures and live model results do not substitute for human judgment.",
+	}
+	if report != nil && report.HumanEvaluation != nil && report.HumanEvaluation.Executed {
+		he := report.HumanEvaluation
+		trusted := he.ProvenanceMode == HumanEvalProvenanceModeOperatorAttested &&
+			strings.TrimSpace(he.AttestedBy) != "" &&
+			strings.TrimSpace(he.ExportManifestSHA256) != "" &&
+			strings.TrimSpace(he.ExternalReceiptSHA256) != ""
+		humanCohort = ProvenanceCohortStatus{
+			Executed:           true,
+			Status:             he.Status,
+			CaseCount:          len(he.EvaluatedProjectIDs),
+			SubmissionCount:    he.SubmissionsCount,
+			TrustedAttestation: trusted,
+			SourceDescription:  "Independent blind human engineer evaluations verified against trusted export-time manifest and external operator attestation receipt; never pooled with automated fixture or live model metrics.",
+		}
+	}
+
+	return &EvaluationProvenanceBreakdown{
+		SelfGeneratedFixtures:       selfGen,
+		LiveModelResults:            liveCohort,
+		IndependentHumanEvaluations: humanCohort,
+		Pooled:                      false,
+	}
+}
+
+// RefreshIndependentReportProvenance recalculates disclosures and 3-way provenance separation
+// after attaching live model results or verified human evaluation results.
+func RefreshIndependentReportProvenance(report *IndependentIntelligenceReport) {
+	populateIndependentReportDisclosures(report)
+}
+
+// AttachVerifiedHumanEvaluation validates and scores humanEvalDir through the single shared
+// ImportAndScoreHumanEvalWithOptions pipeline, attaches the result to report without pooling it
+// into automated fixture or live model ratios, and refreshes 3-way provenance disclosures.
+func AttachVerifiedHumanEvaluation(
+	report *IndependentIntelligenceReport,
+	humanEvalDir string,
+	expectedMinRaters int,
+	opts HumanEvalTrustOptions,
+) error {
+	if report == nil {
+		return errors.New("independent benchmark report is nil")
+	}
+	he, err := ImportAndScoreHumanEvalWithOptions(humanEvalDir, expectedMinRaters, opts)
+	if err != nil {
+		return err
+	}
+	report.HumanEvaluation = he
+	RefreshIndependentReportProvenance(report)
+	return nil
+}
+
+// RunIndependentIntelligenceSuite executes the static independent benchmark and optionally
+// validates/attaches an operator-attested human evaluation bundle through the single shared scorer.
+// Human-eval validation runs fail-fast before expensive sub-benchmarks so tampered or unattested
+// bundles fail closed immediately.
+func RunIndependentIntelligenceSuite(
+	ctx context.Context,
+	independentDir string,
+	liveRepoDir string,
+	humanEvalDir string,
+	opts HumanEvalTrustOptions,
+) (*IndependentIntelligenceReport, error) {
+	var verifiedHE *HumanEvaluationReport
+	if strings.TrimSpace(humanEvalDir) != "" || strings.TrimSpace(opts.CandidateOperatorStateDir) != "" {
+		he, err := ImportAndScoreHumanEvalWithOptions(humanEvalDir, 1, opts)
+		if err != nil {
+			return nil, err
+		}
+		verifiedHE = he
+	}
+	report, err := RunIndependentIntelligenceBenchmark(ctx, independentDir, liveRepoDir)
+	if err != nil {
+		return nil, err
+	}
+	if verifiedHE != nil {
+		report.HumanEvaluation = verifiedHE
+		RefreshIndependentReportProvenance(report)
+	}
+	return report, nil
+}
+
 func populateIndependentReportDisclosures(report *IndependentIntelligenceReport) {
 	if report == nil {
 		return
@@ -243,6 +397,7 @@ func populateIndependentReportDisclosures(report *IndependentIntelligenceReport)
 	if report.HumanEvaluation == nil {
 		report.HumanEvaluation = defaultHumanEvaluationReport()
 	}
+	report.ProvenanceBreakdown = BuildEvaluationProvenanceBreakdown(report)
 	report.GateCoverage = "Advisory diagnostic benchmark reported alongside, and evaluated separately from, the Phase 5 Release Gate (which gates the deterministic 12D and 7-archetype suite)."
 	humanLim := "Human evaluation has not been conducted (status=not_conducted); automated static fixtures and external OSS slices do NOT establish human-evaluated general engineering intelligence."
 	if he := report.HumanEvaluation; he != nil && he.Executed {

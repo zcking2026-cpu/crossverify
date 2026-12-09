@@ -453,3 +453,144 @@ func TestWave2ADecisionRecordDigestBindingAndTamperDetection(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase9DecisionRecordFrozenPrePhase9CompatAndTamperDetection(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// 1. Frozen pre-Phase-9 DecisionRecord with populated Evaluation and zero Phase 9 fields
+	// must serialize to the exact pre-Phase-9 canonical JSON and SHA-256 digest.
+	prePhase9 := DecisionRecord{
+		ID:                      "dec_pre_phase9",
+		AuditID:                 "aud_pre_phase9",
+		ThreadID:                "thr_9",
+		FindingIDs:              []string{"F-2", "F-1"},
+		ProposalIDs:             []string{"prop_b", "prop_a"},
+		ProposalDispositions:    map[string]string{"prop_a": "ACCEPTED", "prop_b": "REJECTED"},
+		Outcome:                 DecisionPartialAccept,
+		Rationale:               "Keep additive contract.",
+		AcceptedRisks:           []string{"risk_1"},
+		AcceptedRecommendations: []string{"rec_1"},
+		AcceptedRecommendationReasons: map[string]string{
+			"rec_1": "lowest operational overhead",
+		},
+		RejectedAlternatives: []string{"alt_1"},
+		RejectedAlternativeReasons: map[string]string{
+			"alt_1": "breaking schema migration",
+		},
+		SnapshotSHA:                 "snap_pre9",
+		SnapshotFormat:              "workspace_fingerprint_v2",
+		RequirementBaselineCaptured: true,
+		CodeInventorySHA256:         "inv_pre9",
+		Evaluation: &AlternativeEvaluation{
+			Dimensions: AlternativeDimensionScores{
+				Maintainability:      5,
+				Correctness:          5,
+				Simplicity:           4,
+				OperationalCost:      4,
+				ImplementationEffort: 4,
+			},
+			SupportingEvidence: []string{"ev_b", "ev_a"},
+			Advantages:         []string{"zero downtime"},
+			Confidence:         0.9,
+		},
+		Author:    "primary",
+		CreatedAt: now,
+	}
+
+	canonPre9, err := json.Marshal(CanonicalizeDecisionRecord(prePhase9))
+	if err != nil {
+		t.Fatalf("marshal prePhase9: %v", err)
+	}
+	wantPre9JSON := `{"id":"dec_pre_phase9","audit_id":"aud_pre_phase9","thread_id":"thr_9","finding_ids":["F-1","F-2"],"proposal_ids":["prop_a","prop_b"],"proposal_dispositions":{"prop_a":"ACCEPTED","prop_b":"REJECTED"},"outcome":"PARTIAL_ACCEPT","rationale":"Keep additive contract.","accepted_risks":["risk_1"],"accepted_recommendations":["rec_1"],"accepted_recommendation_reasons":{"rec_1":"lowest operational overhead"},"rejected_alternatives":["alt_1"],"rejected_alternative_reasons":{"alt_1":"breaking schema migration"},"snapshot_sha":"snap_pre9","snapshot_format":"workspace_fingerprint_v2","requirement_baseline_captured":true,"code_inventory_sha256":"inv_pre9","evaluation":{"dimensions":{"maintainability":5,"correctness":5,"simplicity":4,"operational_cost":4,"implementation_effort":4},"supporting_evidence":["ev_a","ev_b"],"advantages":["zero downtime"],"confidence":0.9},"author":"primary","record_digest":"","created_at":"2026-12-08T12:00:00Z"}`
+	if string(canonPre9) != wantPre9JSON {
+		t.Fatalf("pre-Phase-9 canonical JSON drifted:\n got: %s\nwant: %s", canonPre9, wantPre9JSON)
+	}
+	wantFrozenDigest := SHA256Hex([]byte(wantPre9JSON))
+	gotPre9Digest, err := ComputeDecisionRecordDigest(prePhase9)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(prePhase9): %v", err)
+	}
+	if gotPre9Digest != wantFrozenDigest {
+		t.Fatalf("pre-Phase-9 digest mismatch: got %s, want %s", gotPre9Digest, wantFrozenDigest)
+	}
+
+	// Empty / whitespace-only Phase 9 evaluation fields must collapse cleanly to the exact frozen digest.
+	prePhase9WithEmptyP9 := CloneDecisionRecord(prePhase9)
+	prePhase9WithEmptyP9.Evaluation.ExistingAlternativesConsidered = []string{"", "   "}
+	prePhase9WithEmptyP9.Evaluation.MigrationPlan = "   "
+	prePhase9WithEmptyP9.Evaluation.ReversibilityNotes = "\t"
+	prePhase9WithEmptyP9.Evaluation.EvidenceUncertaintySummary = "  "
+	gotEmptyP9Digest, err := ComputeDecisionRecordDigest(prePhase9WithEmptyP9)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(prePhase9WithEmptyP9): %v", err)
+	}
+	if gotEmptyP9Digest != wantFrozenDigest {
+		t.Fatalf("empty/whitespace Phase 9 fields altered pre-Phase-9 digest: got %s, want %s", gotEmptyP9Digest, wantFrozenDigest)
+	}
+
+	// 2. Populated Phase 9 fields normalize deterministically regardless of ordering/whitespace/duplicates.
+	recA := CloneDecisionRecord(prePhase9)
+	recA.Evaluation.Dimensions.LongTermComplexity = 4
+	recA.Evaluation.Dimensions.UserImpact = 5
+	recA.Evaluation.Dimensions.MigrationRequirements = 5
+	recA.Evaluation.Dimensions.Reversibility = 5
+	recA.Evaluation.Dimensions.EvidenceQuality = 4
+	recA.Evaluation.ExistingAlternativesConsidered = []string{"  v2 endpoint ", "extend DTO", "extend DTO", ""}
+	recA.Evaluation.MigrationPlan = "  additive omitempty rollout  "
+	recA.Evaluation.ReversibilityNotes = "  drop optional fields safely  "
+	recA.Evaluation.EvidenceUncertaintySummary = "  unit tests verified; prod p99 inferred  "
+
+	recB := CloneDecisionRecord(prePhase9)
+	recB.Evaluation.Dimensions.LongTermComplexity = 4
+	recB.Evaluation.Dimensions.UserImpact = 5
+	recB.Evaluation.Dimensions.MigrationRequirements = 5
+	recB.Evaluation.Dimensions.Reversibility = 5
+	recB.Evaluation.Dimensions.EvidenceQuality = 4
+	recB.Evaluation.ExistingAlternativesConsidered = []string{"extend DTO", "v2 endpoint"}
+	recB.Evaluation.MigrationPlan = "additive omitempty rollout"
+	recB.Evaluation.ReversibilityNotes = "drop optional fields safely"
+	recB.Evaluation.EvidenceUncertaintySummary = "unit tests verified; prod p99 inferred"
+
+	digA, err := ComputeDecisionRecordDigest(recA)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(recA): %v", err)
+	}
+	digB, err := ComputeDecisionRecordDigest(recB)
+	if err != nil {
+		t.Fatalf("ComputeDecisionRecordDigest(recB): %v", err)
+	}
+	if digA != digB {
+		t.Fatalf("expected identical Phase 9 digests for equivalent inputs: %s vs %s", digA, digB)
+	}
+	if digA == wantFrozenDigest {
+		t.Fatalf("Phase 9 populated digest must differ from pre-Phase-9 digest")
+	}
+
+	recB.RecordDigest = digA
+	if err := VerifyDecisionRecordDigest(recB); err != nil {
+		t.Fatalf("VerifyDecisionRecordDigest(recB): %v", err)
+	}
+
+	// 3. Mutating EVERY new persisted Phase 9 field MUST break digest verification.
+	phase9TamperCases := []struct {
+		name   string
+		mutate func(r *DecisionRecord)
+	}{
+		{"Dimensions.LongTermComplexity", func(r *DecisionRecord) { r.Evaluation.Dimensions.LongTermComplexity = 1 }},
+		{"Dimensions.UserImpact", func(r *DecisionRecord) { r.Evaluation.Dimensions.UserImpact = 1 }},
+		{"Dimensions.MigrationRequirements", func(r *DecisionRecord) { r.Evaluation.Dimensions.MigrationRequirements = 1 }},
+		{"Dimensions.Reversibility", func(r *DecisionRecord) { r.Evaluation.Dimensions.Reversibility = 1 }},
+		{"Dimensions.EvidenceQuality", func(r *DecisionRecord) { r.Evaluation.Dimensions.EvidenceQuality = 1 }},
+		{"ExistingAlternativesConsidered", func(r *DecisionRecord) { r.Evaluation.ExistingAlternativesConsidered[0] = "tampered alt" }},
+		{"MigrationPlan", func(r *DecisionRecord) { r.Evaluation.MigrationPlan = "tampered migration" }},
+		{"ReversibilityNotes", func(r *DecisionRecord) { r.Evaluation.ReversibilityNotes = "tampered reversibility" }},
+		{"EvidenceUncertaintySummary", func(r *DecisionRecord) { r.Evaluation.EvidenceUncertaintySummary = "tampered uncertainty" }},
+	}
+	for _, tc := range phase9TamperCases {
+		tampered := CloneDecisionRecord(recB)
+		tc.mutate(&tampered)
+		if err := VerifyDecisionRecordDigest(tampered); err == nil {
+			t.Fatalf("expected VerifyDecisionRecordDigest to fail after tampering Phase 9 field %s", tc.name)
+		}
+	}
+}

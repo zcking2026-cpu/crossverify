@@ -366,38 +366,31 @@ func (dc *decisionCoordinator) recordDecision(
 		}
 
 		rec, berr := collab.BuildDecisionRecord(collab.DecisionInput{
-			AuditID:                     auditID,
-			ThreadID:                    threadID,
-			FindingIDs:                  resolvedFindingIDs,
-			ProposalIDs:                 req.ProposalIDs,
-			ProposalDispositions:        validatedDispositions,
-			Outcome:                     req.Outcome,
-			Rationale:                   req.Rationale,
-			AcceptedRisks:               req.AcceptedRisks,
-			AcceptedRecommendations:     req.AcceptedRecommendations,
-			RejectedAlternatives:        req.RejectedAlternatives,
-			RejectedAlternativeReasons:  req.RejectedAlternativeReasons,
-			SnapshotSHA:                 capture.snapshotSHA,
-			SnapshotFormat:              capture.snapshotFormat,
-			ContractBaseline:            capture.contractBaseline,
-			RequirementBaseline:         capture.requirementBaseline,
-			RequirementBaselineCaptured: capture.requirementBaselineCaptured,
-			CodeInventorySHA256:         capture.codeInventorySHA256,
-			Evaluation:                  req.Evaluation,
-			SupersedesDecisionID:        req.SupersedesDecisionID,
-			Author:                      req.Author,
-			Now:                         now,
+			AuditID:                       auditID,
+			ThreadID:                      threadID,
+			FindingIDs:                    resolvedFindingIDs,
+			ProposalIDs:                   req.ProposalIDs,
+			ProposalDispositions:          validatedDispositions,
+			Outcome:                       req.Outcome,
+			Rationale:                     req.Rationale,
+			AcceptedRisks:                 req.AcceptedRisks,
+			AcceptedRecommendations:       req.AcceptedRecommendations,
+			AcceptedRecommendationReasons: req.AcceptedRecommendationReasons,
+			RejectedAlternatives:          req.RejectedAlternatives,
+			RejectedAlternativeReasons:    req.RejectedAlternativeReasons,
+			SnapshotSHA:                   capture.snapshotSHA,
+			SnapshotFormat:                capture.snapshotFormat,
+			ContractBaseline:              capture.contractBaseline,
+			RequirementBaseline:           capture.requirementBaseline,
+			RequirementBaselineCaptured:   capture.requirementBaselineCaptured,
+			CodeInventorySHA256:           capture.codeInventorySHA256,
+			Evaluation:                    req.Evaluation,
+			SupersedesDecisionID:          req.SupersedesDecisionID,
+			Author:                        req.Author,
+			Now:                           now,
 		}, st.Decisions)
 		if berr != nil {
 			return berr
-		}
-		if len(req.AcceptedRecommendationReasons) > 0 {
-			rec.AcceptedRecommendationReasons = types.CloneStringMap(req.AcceptedRecommendationReasons)
-			digest, digestErr := collab.ComputeDecisionDigest(rec)
-			if digestErr != nil {
-				return digestErr
-			}
-			rec.RecordDigest = digest
 		}
 
 		// Synchronize linked proposal statuses via explicit disposition table (F-006).
@@ -1570,6 +1563,11 @@ func validateAlternativeEvaluation(eval *types.AlternativeEvaluation) error {
 		{"simplicity", dims.Simplicity},
 		{"operational_cost", dims.OperationalCost},
 		{"implementation_effort", dims.ImplementationEffort},
+		{"long_term_complexity", dims.LongTermComplexity},
+		{"user_impact", dims.UserImpact},
+		{"migration_requirements", dims.MigrationRequirements},
+		{"reversibility", dims.Reversibility},
+		{"evidence_quality", dims.EvidenceQuality},
 	}
 	for _, c := range checks {
 		if c.val != 0 && (c.val < 1 || c.val > 5) {
@@ -1743,6 +1741,223 @@ func computeDecisionTradeoffComparison(alternatives []types.AlternativeCompariso
 	return rows
 }
 
+type judgmentDimensionSpec struct {
+	name         string
+	unscored     bool
+	resolve      func(d types.AlternativeDimensionScores) int
+	contextLabel string
+	contextFunc  func(e *types.AlternativeEvaluation) string
+}
+
+var canonicalJudgmentDimensions = []judgmentDimensionSpec{
+	{
+		name:     "existing_alternatives",
+		unscored: true,
+	},
+	{
+		name: "simplicity",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			if d.Simplicity > 0 {
+				return d.Simplicity
+			}
+			if d.Complexity >= 1 && d.Complexity <= 5 {
+				return 6 - d.Complexity
+			}
+			return 0
+		},
+	},
+	{
+		name: "long_term_complexity",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.LongTermComplexity
+		},
+	},
+	{
+		name: "operational_cost",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			if d.OperationalCost > 0 {
+				return d.OperationalCost
+			}
+			return d.LongTermOperationalCost
+		},
+	},
+	{
+		name: "user_impact",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			if d.UserImpact > 0 {
+				return d.UserImpact
+			}
+			return d.UserExperience
+		},
+	},
+	{
+		name: "compatibility",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.Compatibility
+		},
+	},
+	{
+		name: "migration_requirements",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.MigrationRequirements
+		},
+		contextLabel: "migration_plan",
+		contextFunc: func(e *types.AlternativeEvaluation) string {
+			if e == nil {
+				return ""
+			}
+			return strings.TrimSpace(e.MigrationPlan)
+		},
+	},
+	{
+		name: "reversibility",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.Reversibility
+		},
+		contextLabel: "reversibility_notes",
+		contextFunc: func(e *types.AlternativeEvaluation) string {
+			if e == nil {
+				return ""
+			}
+			return strings.TrimSpace(e.ReversibilityNotes)
+		},
+	},
+	{
+		name: "evidence_and_uncertainty",
+		resolve: func(d types.AlternativeDimensionScores) int {
+			return d.EvidenceQuality
+		},
+		contextLabel: "evidence_uncertainty",
+		contextFunc: func(e *types.AlternativeEvaluation) string {
+			if e == nil {
+				return ""
+			}
+			return strings.TrimSpace(e.EvidenceUncertaintySummary)
+		},
+	},
+}
+
+func comparisonOptionKey(alt types.AlternativeComparisonRow, idx int) string {
+	key := strings.TrimSpace(alt.ProposalID)
+	if key == "" {
+		key = strings.TrimSpace(alt.Title)
+	}
+	if key == "" {
+		key = fmt.Sprintf("alternative_%d", idx+1)
+	}
+	return key
+}
+
+func computeDecisionJudgmentComparison(alternatives []types.AlternativeComparisonRow) []types.DimensionComparisonRow {
+	rows := make([]types.DimensionComparisonRow, 0, len(canonicalJudgmentDimensions))
+	for _, spec := range canonicalJudgmentDimensions {
+		if spec.unscored {
+			// existing_alternatives is strictly an unscored summary row so alternative count
+			// is never falsely ranked by max-score winner logic.
+			entries := make([]string, 0, len(alternatives))
+			for i, alt := range alternatives {
+				if alt.Evaluation == nil {
+					continue
+				}
+				alts := types.NormalizeStringSliceTrimmedUnique(alt.Evaluation.ExistingAlternativesConsidered)
+				if len(alts) == 0 {
+					continue
+				}
+				entries = append(entries, fmt.Sprintf("%s: %s", comparisonOptionKey(alt, i), strings.Join(alts, ", ")))
+			}
+			note := "unscored (no existing alternatives recorded)"
+			if len(entries) > 0 {
+				note = "unscored summary — " + strings.Join(entries, "; ")
+			}
+			rows = append(rows, types.DimensionComparisonRow{
+				Dimension:         spec.name,
+				ScoresByProposal:  nil,
+				LeadingProposalID: "",
+				TradeoffNote:      note,
+			})
+			continue
+		}
+
+		var scores map[string]int
+		var ctxEntries []string
+		for i, alt := range alternatives {
+			if alt.Evaluation == nil {
+				continue
+			}
+			key := comparisonOptionKey(alt, i)
+			if score := spec.resolve(alt.Evaluation.Dimensions); score > 0 {
+				if scores == nil {
+					scores = make(map[string]int, len(alternatives))
+				}
+				scores[key] = score
+			}
+			if spec.contextFunc != nil {
+				if c := spec.contextFunc(alt.Evaluation); c != "" {
+					ctxEntries = append(ctxEntries, fmt.Sprintf("%s: %s", key, c))
+				}
+			}
+		}
+
+		row := types.DimensionComparisonRow{
+			Dimension:        spec.name,
+			ScoresByProposal: scores,
+		}
+		if len(scores) == 0 {
+			row.TradeoffNote = "not scored"
+		} else {
+			keys := make([]string, 0, len(scores))
+			maxScore := 0
+			for k, s := range scores {
+				keys = append(keys, k)
+				if s > maxScore {
+					maxScore = s
+				}
+			}
+			sort.Strings(keys)
+
+			var leaders []string
+			for _, k := range keys {
+				if scores[k] == maxScore {
+					leaders = append(leaders, k)
+				}
+			}
+
+			if len(leaders) >= 2 {
+				row.LeadingProposalID = "tie"
+				row.TradeoffNote = fmt.Sprintf("tie at %d/5 (%s)", maxScore, strings.Join(leaders, ", "))
+			} else {
+				leader := leaders[0]
+				row.LeadingProposalID = leader
+				if len(keys) == 1 {
+					row.TradeoffNote = fmt.Sprintf("leader: %s (%d/5)", leader, maxScore)
+				} else if len(keys) == 2 {
+					otherScore := 0
+					for _, k := range keys {
+						if k != leader {
+							otherScore = scores[k]
+							break
+						}
+					}
+					row.TradeoffNote = fmt.Sprintf("leader: %s (%d/5 vs %d/5)", leader, maxScore, otherScore)
+				} else {
+					others := make([]string, 0, len(keys)-1)
+					for _, k := range keys {
+						if k != leader {
+							others = append(others, fmt.Sprintf("%s %d/5", k, scores[k]))
+						}
+					}
+					row.TradeoffNote = fmt.Sprintf("leader: %s (%d/5 vs %s)", leader, maxScore, strings.Join(others, ", "))
+				}
+			}
+		}
+		if len(ctxEntries) > 0 && spec.contextLabel != "" {
+			row.TradeoffNote = fmt.Sprintf("%s; %s: %s", row.TradeoffNote, spec.contextLabel, strings.Join(ctxEntries, "; "))
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 func buildDecisionBrief(
 	cs *persistence.CollabState,
 	dec *types.DecisionRecord,
@@ -1756,6 +1971,13 @@ func buildDecisionBrief(
 		brief.DecisionID = dec.ID
 		brief.Outcome = dec.Outcome
 		brief.AcceptedRecommendations = appendUniqueOrderedString(brief.AcceptedRecommendations, dec.AcceptedRecommendations...)
+		if len(dec.AcceptedRecommendationReasons) > 0 {
+			if normReasons, aerr := types.NormalizeStringMapTrimmed(dec.AcceptedRecommendationReasons, "accepted_recommendation_reasons"); aerr == nil && len(normReasons) > 0 {
+				brief.AcceptedRecommendationReasons = normReasons
+			} else {
+				brief.AcceptedRecommendationReasons = types.CloneStringMap(dec.AcceptedRecommendationReasons)
+			}
+		}
 		brief.RejectedAlternatives = appendUniqueOrderedString(brief.RejectedAlternatives, dec.RejectedAlternatives...)
 		if len(dec.RejectedAlternativeReasons) > 0 {
 			if normReasons, rerr := types.NormalizeStringMapTrimmed(dec.RejectedAlternativeReasons, "rejected_alternative_reasons"); rerr == nil && len(normReasons) > 0 {
@@ -1860,6 +2082,7 @@ func buildDecisionBrief(
 		}
 	}
 	brief.TradeoffComparison = computeDecisionTradeoffComparison(brief.AlternativesEvaluated)
+	brief.JudgmentComparison = computeDecisionJudgmentComparison(brief.AlternativesEvaluated)
 	return brief
 }
 
@@ -1899,6 +2122,14 @@ func computeDecideRequestFingerprint(req transport.DecideRequest) string {
 			normAcceptedReasons = types.CloneStringMap(req.AcceptedRecommendationReasons)
 		}
 	}
+	var normEval *types.AlternativeEvaluation
+	if req.Evaluation != nil {
+		normEval = types.CloneAlternativeEvaluation(req.Evaluation)
+		normEval.ExistingAlternativesConsidered = types.NormalizeStringSliceTrimmedUnique(normEval.ExistingAlternativesConsidered)
+		normEval.MigrationPlan = strings.TrimSpace(normEval.MigrationPlan)
+		normEval.ReversibilityNotes = strings.TrimSpace(normEval.ReversibilityNotes)
+		normEval.EvidenceUncertaintySummary = strings.TrimSpace(normEval.EvidenceUncertaintySummary)
+	}
 	canonical := transport.DecideRequest{
 		Action:                        strings.ToLower(strings.TrimSpace(req.Action)),
 		AuditID:                       strings.TrimSpace(req.AuditID),
@@ -1914,9 +2145,9 @@ func computeDecideRequestFingerprint(req transport.DecideRequest) string {
 		AcceptedRecommendationReasons: normAcceptedReasons,
 		RejectedAlternatives:          emptyToNil(req.RejectedAlternatives),
 		RejectedAlternativeReasons:    normRejectedReasons,
-		Evaluation:                 types.CloneAlternativeEvaluation(req.Evaluation),
-		SupersedesDecisionID:       strings.TrimSpace(req.SupersedesDecisionID),
-		Author:                     strings.TrimSpace(req.Author),
+		Evaluation:                    normEval,
+		SupersedesDecisionID:          strings.TrimSpace(req.SupersedesDecisionID),
+		Author:                        strings.TrimSpace(req.Author),
 		// Detail and IdempotencyKey excluded.
 	}
 	raw, _ := json.Marshal(canonical)

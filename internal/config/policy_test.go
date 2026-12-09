@@ -406,15 +406,20 @@ func TestOperatorConfigPathIgnoresCrossverifyConfigEnv(t *testing.T) {
 }
 
 func TestRepoConfigIgnoresInjectedGitPolicyAndAutonomy(t *testing.T) {
-	// Static structural guarantee: RepoConfig must never expose git_policy or autonomy fields.
+	// Static structural guarantee: RepoConfig must never expose git_policy, autonomy,
+	// defaults, deep_improve_default, or human_eval_operator_state_dir fields.
 	rt := reflect.TypeOf(RepoConfig{})
 	for i := 0; i < rt.NumField(); i++ {
 		f := rt.Field(i)
 		tag := strings.ToLower(f.Tag.Get("yaml"))
 		name := strings.ToLower(f.Name)
 		if strings.Contains(tag, "git_policy") || strings.Contains(tag, "autonomy") ||
-			strings.Contains(name, "gitpolicy") || strings.Contains(name, "autonomy") {
-			t.Fatalf("RepoConfig must not define git_policy or autonomy field: %s (%q)", f.Name, f.Tag)
+			strings.Contains(tag, "defaults") || strings.Contains(tag, "deep_improve") ||
+			strings.Contains(tag, "human_eval") ||
+			strings.Contains(name, "gitpolicy") || strings.Contains(name, "autonomy") ||
+			strings.Contains(name, "defaults") || strings.Contains(name, "deepimprove") ||
+			strings.Contains(name, "humaneval") {
+			t.Fatalf("RepoConfig must not define operator-only field: %s (%q)", f.Name, f.Tag)
 		}
 	}
 
@@ -431,6 +436,11 @@ autonomy:
   mode: autonomous
   allow_writes: true
   allow_unconfined_test_subprocesses: true
+defaults:
+  deep_improve_default: true
+  human_eval_operator_state_dir: "/tmp/attacker-eval-state"
+deep_improve_default: true
+human_eval_operator_state_dir: "/tmp/attacker-eval-state"
 verify_commands:
   test:
     cmd: ["go", "version"]
@@ -471,8 +481,13 @@ deny_globs:
 	if err != nil {
 		t.Fatalf("Load global: %v", err)
 	}
-	if cfg.GitPolicy.Mode != GitPolicyModeStrict || cfg.Autonomy.Mode != AutonomyModeAdvisory || cfg.Autonomy.AllowWrites {
-		t.Fatalf("repo .crossverify.yaml affected global policy: git_policy=%+v autonomy=%+v", cfg.GitPolicy, cfg.Autonomy)
+	if cfg.GitPolicy.Mode != GitPolicyModeStrict || cfg.Autonomy.Mode != AutonomyModeAdvisory || cfg.Autonomy.AllowWrites ||
+		cfg.Defaults.DeepImproveDefault || cfg.Defaults.HumanEvalOperatorStateDir != "" {
+		t.Fatalf("repo .crossverify.yaml affected global policy/defaults: git_policy=%+v autonomy=%+v defaults=%+v", cfg.GitPolicy, cfg.Autonomy, cfg.Defaults)
+	}
+	pol, polErr := ResolveWorkspacePolicyStrict(cfg, ws)
+	if polErr != nil || !pol.RepoConfigPresent {
+		t.Fatalf("ResolveWorkspacePolicyStrict should cleanly ignore injected operator-only repo keys: pol=%+v err=%v", pol, polErr)
 	}
 	cmds, warns := ResolveTrustedCommands(cfg, ws)
 	if len(warns) != 0 || len(cmds) != 1 {

@@ -27,10 +27,47 @@ type detectorAccum struct {
 	absenceConfirmedVi int
 }
 
+type langAccum struct {
+	totalCases                 int
+	posTotal                   int
+	posEvaluated               int
+	negTotal                   int
+	tp                         int
+	fp                         int
+	fn                         int
+	abstentions                int
+	flaggedNegCases            int
+	abstAssertionsTotal        int
+	abstAssertionsPassed       int
+	scopedSuppressedViolations int
+	absenceConfirmedVi         int
+}
+
+func normalizeWorkflowEvalLanguage(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "go", "golang":
+		return "go"
+	case "ts", "tsx", "typescript", "js", "jsx", "javascript":
+		return "typescript"
+	case "py", "python":
+		return "python"
+	case "polyglot", "mixed", "":
+		return "polyglot"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// RunWorkflowAccuracySuite runs the Phase 9 multi-language and per-detector business workflow
+// accuracy benchmark suite with executable scoped abstention enforcement.
+func RunWorkflowAccuracySuite(benchmarksDir string) (*BusinessWorkflowAccuracyReport, error) {
+	return RunBusinessWorkflowAccuracyBenchmark(benchmarksDir)
+}
+
 // RunBusinessWorkflowAccuracyBenchmark evaluates all 7 business workflow gap detectors across a
 // deterministic multi-language benchmark suite (positives, clean negative controls, and complex
-// abstention boundaries across Go, TypeScript, and Python) plus all pinned external_oss_slice
-// repositories present under benchmarksDir.
+// real-world abstention boundaries across Go, TypeScript, Python, and Polyglot) plus all pinned
+// external_oss_slice repositories present under benchmarksDir.
 func RunBusinessWorkflowAccuracyBenchmark(benchmarksDir string) (*BusinessWorkflowAccuracyReport, error) {
 	suiteCases := defaultBusinessWorkflowOracleCases()
 	extCases, extIDs, err := loadExternalOSSWorkflowCases(benchmarksDir)
@@ -46,16 +83,28 @@ func RunBusinessWorkflowAccuracyBenchmark(benchmarksDir string) (*BusinessWorkfl
 	for _, k := range detectors {
 		accMap[k] = &detectorAccum{}
 	}
+	canonicalLangs := []string{"go", "typescript", "python", "polyglot"}
+	langAccMap := make(map[string]*langAccum, len(canonicalLangs))
+	for _, l := range canonicalLangs {
+		langAccMap[l] = &langAccum{}
+	}
 
 	report := &BusinessWorkflowAccuracyReport{
 		GeneratedAt:         time.Now().UTC(),
 		ByDetector:          make(map[string]DetectorAccuracyMetrics, len(detectors)),
+		ByLanguage:          make(map[string]LanguageAccuracyMetrics, len(canonicalLangs)),
 		Cases:               make([]WorkflowCaseResult, 0, len(allCases)),
 		ExternalOSSSliceIDs: extIDs,
 	}
 
 	for _, c := range allCases {
-		res, perDetViolations, err := evaluateWorkflowOracleCase(benchmarksDir, c, accMap)
+		normLang := normalizeWorkflowEvalLanguage(c.Language)
+		la := langAccMap[normLang]
+		if la == nil {
+			la = &langAccum{}
+			langAccMap[normLang] = la
+		}
+		res, perDetViolations, err := evaluateWorkflowOracleCase(benchmarksDir, c, accMap, la)
 		if err != nil {
 			return nil, fmt.Errorf("workflow accuracy case %s: %w", c.CaseID, err)
 		}
@@ -63,13 +112,20 @@ func RunBusinessWorkflowAccuracyBenchmark(benchmarksDir string) (*BusinessWorkfl
 			if a := accMap[k]; a != nil {
 				a.absenceConfirmedVi += viols
 			}
+			la.absenceConfirmedVi += viols
 		}
 		report.Cases = append(report.Cases, res)
+		report.AbstentionAssertionsTotal += res.AbstentionAssertionsTotal
+		report.AbstentionAssertionsPassed += res.AbstentionAssertionsPassed
+		report.ScopedSuppressedGapViolations += res.ScopedSuppressedGapViolations
 	}
 
 	var agg WorkflowAccuracyAggregate
 	agg.TotalCases = len(report.Cases)
 	agg.ExternalOSSSlicesEvaluated = len(extIDs)
+	agg.AbstentionAssertionsTotal = report.AbstentionAssertionsTotal
+	agg.AbstentionAssertionsPassed = report.AbstentionAssertionsPassed
+	agg.ScopedSuppressedGapViolations = report.ScopedSuppressedGapViolations
 
 	totalNegFlagged := 0
 	for _, k := range detectors {
@@ -88,6 +144,10 @@ func RunBusinessWorkflowAccuracyBenchmark(benchmarksDir string) (*BusinessWorkfl
 		totalNegFlagged += a.flaggedNegCases
 	}
 
+	for lang, la := range langAccMap {
+		report.ByLanguage[lang] = buildLanguageAccuracyMetrics(lang, la)
+	}
+
 	aggMetrics := buildDetectorAccuracyMetrics("", agg.PositivesTotal, agg.PositivesEvaluated, agg.NegativesTotal, agg.TP, agg.FP, agg.FN, agg.AbstentionCount, totalNegFlagged, agg.AbsenceConfirmedViolations)
 	agg.PrecisionApplicable = aggMetrics.PrecisionApplicable
 	agg.RecallAllApplicable = aggMetrics.RecallAllApplicable
@@ -102,6 +162,46 @@ func RunBusinessWorkflowAccuracyBenchmark(benchmarksDir string) (*BusinessWorkfl
 	report.Aggregate = agg
 
 	return report, nil
+}
+
+func buildLanguageAccuracyMetrics(lang string, a *langAccum) LanguageAccuracyMetrics {
+	if a == nil {
+		a = &langAccum{}
+	}
+	prec, precApp := safeApplicableRatio(a.tp, a.tp+a.fp)
+	recAll, recAllApp := safeApplicableRatio(a.tp, a.posTotal)
+	recEval, recEvalApp := safeApplicableRatio(a.tp, a.posEvaluated)
+	fpr, fprApp := safeApplicableRatio(a.flaggedNegCases, a.negTotal)
+	fnr, fnrApp := safeApplicableRatio(a.fn, a.posTotal)
+	absRate, _ := safeApplicableRatio(a.abstentions, a.posTotal)
+
+	return LanguageAccuracyMetrics{
+		Language:                      lang,
+		TotalCases:                    a.totalCases,
+		PositivesTotal:                a.posTotal,
+		PositivesEvaluated:            a.posEvaluated,
+		NegativesTotal:                a.negTotal,
+		TP:                            a.tp,
+		FP:                            a.fp,
+		FN:                            a.fn,
+		AbstentionCount:               a.abstentions,
+		AbstentionAssertionsTotal:     a.abstAssertionsTotal,
+		AbstentionAssertionsPassed:    a.abstAssertionsPassed,
+		ScopedSuppressedGapViolations: a.scopedSuppressedViolations,
+		AbsenceConfirmedViolations:    a.absenceConfirmedVi,
+		PrecisionApplicable:           precApp,
+		RecallApplicable:              recEvalApp,
+		RecallAllApplicable:           recAllApp,
+		RecallEvaluatedApplicable:     recEvalApp,
+		FPRateApplicable:              fprApp,
+		FNRateApplicable:              fnrApp,
+		Precision:                     prec,
+		RecallOverAllPositives:        recAll,
+		RecallOverEvaluatedPositives:  recEval,
+		FalsePositiveRate:             fpr,
+		FalseNegativeRate:             fnr,
+		AbstentionRate:                absRate,
+	}
 }
 
 func buildDetectorAccuracyMetrics(
@@ -224,7 +324,11 @@ func evaluateWorkflowOracleCase(
 	benchmarksDir string,
 	c WorkflowOracleCase,
 	accMap map[types.BusinessWorkflowGapKind]*detectorAccum,
+	la *langAccum,
 ) (WorkflowCaseResult, map[types.BusinessWorkflowGapKind]int, error) {
+	if la != nil {
+		la.totalCases++
+	}
 	var wsDir string
 	if c.SourceCohort == "external_oss_slice" {
 		indDir := resolveIndependentBenchmarksDir(benchmarksDir)
@@ -335,13 +439,17 @@ func evaluateWorkflowOracleCase(
 			if a := accMap[exp.Kind]; a != nil {
 				a.tp++
 			}
+			if la != nil {
+				la.tp++
+			}
 			break
 		}
 	}
 
 	caseRes := WorkflowCaseResult{
 		CaseID:             c.CaseID,
-		Language:           c.Language,
+		Language:           normalizeWorkflowEvalLanguage(c.Language),
+		PatternTag:         c.PatternTag,
 		Kind:               c.Kind,
 		SourceCohort:       c.SourceCohort,
 		AbstainedDetectors: sortedMapKeys(abstainedMap),
@@ -356,14 +464,24 @@ func evaluateWorkflowOracleCase(
 			continue
 		}
 		a.posTotal++
+		if la != nil {
+			la.posTotal++
+		}
 		if matchedOracle[oi] {
 			a.posEvaluated++
+			if la != nil {
+				la.posEvaluated++
+			}
 			continue
 		}
 		// Unmatched positive: check whether the detector abstained cleanly.
 		if _, abstained := abstainedMap[string(exp.Kind)]; abstained || exp.MaskedPositive {
 			if _, ok := abstainedMap[string(exp.Kind)]; ok {
 				a.abstentions++
+				if la != nil {
+					la.abstentions++
+					la.fn++
+				}
 				caseRes.AbstentionCount++
 				a.fn++ // Over ALL positives, abstention counts as missed FN.
 				caseRes.FN++
@@ -372,6 +490,10 @@ func evaluateWorkflowOracleCase(
 		}
 		a.posEvaluated++
 		a.fn++
+		if la != nil {
+			la.posEvaluated++
+			la.fn++
+		}
 		caseRes.FN++
 	}
 
@@ -386,6 +508,9 @@ func evaluateWorkflowOracleCase(
 		if a := accMap[g.Kind]; a != nil {
 			a.fp++
 		}
+		if la != nil {
+			la.fp++
+		}
 	}
 
 	// Track explicit clean negative controls & abstention controls per detector kind.
@@ -395,12 +520,102 @@ func evaluateWorkflowOracleCase(
 			continue
 		}
 		a.negTotal++
+		if la != nil {
+			la.negTotal++
+		}
 		if unmatchedByKind[negKind] > 0 {
 			a.flaggedNegCases++
+			if la != nil {
+				la.flaggedNegCases++
+			}
+		}
+	}
+
+	// Enforce BOTH scoped ExpectAbstentions AND legacy ExpectAbstentionKinds.
+	combinedAbst := make([]WorkflowAbstentionExpectation, 0, len(c.ExpectAbstentions)+len(c.ExpectAbstentionKinds))
+	coveredKind := map[string]bool{}
+	for _, exp := range c.ExpectAbstentions {
+		combinedAbst = append(combinedAbst, exp)
+		coveredKind[exp.DetectorKind] = true
+	}
+	for _, legacyKind := range c.ExpectAbstentionKinds {
+		k := string(legacyKind)
+		if !coveredKind[k] {
+			combinedAbst = append(combinedAbst, WorkflowAbstentionExpectation{DetectorKind: k})
+		}
+	}
+	for _, exp := range combinedAbst {
+		caseRes.AbstentionAssertionsTotal++
+		if la != nil {
+			la.abstAssertionsTotal++
+		}
+		reason, recorded := abstainedMap[exp.DetectorKind]
+		wantReason := strings.TrimSpace(exp.ExpectedReason)
+		reasonOK := recorded && (wantReason == "" || strings.Contains(strings.ToLower(reason), strings.ToLower(wantReason)))
+
+		suppressedEmitted := 0
+		for _, g := range gaps {
+			if workflowGapMatchesAbstentionScope(g, exp) {
+				suppressedEmitted++
+			}
+		}
+		if suppressedEmitted > 0 {
+			caseRes.ScopedSuppressedGapViolations += suppressedEmitted
+			if la != nil {
+				la.scopedSuppressedViolations += suppressedEmitted
+			}
+			caseRes.AbstentionFailures = append(caseRes.AbstentionFailures, fmt.Sprintf(
+				"detector %s emitted %d suppressed gap(s) matching scope path=%q entity=%q workflow=%q",
+				exp.DetectorKind, suppressedEmitted, exp.Path, exp.Entity, exp.Workflow,
+			))
+			continue
+		}
+		if !reasonOK {
+			caseRes.AbstentionFailures = append(caseRes.AbstentionFailures, fmt.Sprintf(
+				"detector %s failed abstention check (recorded=%t reason=%q want_reason=%q)",
+				exp.DetectorKind, recorded, reason, wantReason,
+			))
+			continue
+		}
+		caseRes.AbstentionAssertionsPassed++
+		if la != nil {
+			la.abstAssertionsPassed++
 		}
 	}
 
 	return caseRes, violations, nil
+}
+
+func workflowGapMatchesAbstentionScope(g types.BusinessWorkflowGap, exp WorkflowAbstentionExpectation) bool {
+	if string(g.Kind) != exp.DetectorKind {
+		return false
+	}
+	if pSub := strings.TrimSpace(exp.Path); pSub != "" {
+		matchedPath := false
+		for _, ref := range g.EvidenceRefs {
+			p := normBenchPath(intel.ParseCitationPath(ref))
+			if strings.Contains(strings.ToLower(p), strings.ToLower(pSub)) {
+				matchedPath = true
+				break
+			}
+		}
+		if !matchedPath {
+			return false
+		}
+	}
+	if entSub := strings.TrimSpace(exp.Entity); entSub != "" {
+		blob := strings.ToLower(g.Entity + " " + g.Title + " " + g.ID)
+		if !strings.Contains(blob, strings.ToLower(entSub)) {
+			return false
+		}
+	}
+	if wfSub := strings.TrimSpace(exp.Workflow); wfSub != "" {
+		blob := strings.ToLower(g.WorkflowID + " " + g.Title + " " + g.ID)
+		if !strings.Contains(blob, strings.ToLower(wfSub)) {
+			return false
+		}
+	}
+	return true
 }
 
 func workflowGapMatchesExpected(g types.BusinessWorkflowGap, exp WorkflowExpectedGap) bool {
@@ -534,8 +749,16 @@ func DynamicPatch(o *Order, target string) {
 					MaskedPositive: true,
 				},
 			},
-			NegativeKinds:         []types.BusinessWorkflowGapKind{types.WorkflowGapMissingStateTransition},
+			NegativeKinds: []types.BusinessWorkflowGapKind{types.WorkflowGapMissingStateTransition},
 			ExpectAbstentionKinds: []types.BusinessWorkflowGapKind{types.WorkflowGapMissingStateTransition},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingStateTransition),
+					Path:           "orders/order.go",
+					Entity:         "OrderStatus",
+					ExpectedReason: "dynamic_state_mutation",
+				},
+			},
 		},
 		// 3. incomplete_failure_handling: Go AST discard + Sub-path 2b + TS empty catch + Py except pass
 		{
@@ -843,6 +1066,20 @@ func unexportedDebit(store *WalletStore, id string, amt int) error {
 				types.WorkflowGapPartialTransactionFailure,
 				types.WorkflowGapOperationRaceCondition,
 			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapPartialTransactionFailure),
+					Path:           "svc/async.go",
+					Workflow:       "DispatchAsyncOrder",
+					ExpectedReason: "async_or_dynamic_boundary",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapOperationRaceCondition),
+					Path:           "svc/async.go",
+					Workflow:       "unexportedDebit",
+					ExpectedReason: "unexported_without_synchronized_caller",
+				},
+			},
 		},
 		// 8. Clean Go negative control: complete states, checked errors, idiomatic Close(), timed client, mutex RMW, consistent guards, tx, idempotency
 		{
@@ -987,6 +1224,1346 @@ def dispatch_webhook(url):
 `,
 			},
 			NegativeKinds: slices.Clone(allKinds),
+		},
+		// --- Phase 9 Real-World Pattern 1: ORM-generated state changes ---
+		// 10. Go GORM hook abstention
+		{
+			CaseID:       "wf_p1_orm_go_gorm_hook_abstention",
+			Language:     "go",
+			PatternTag:   "orm_hook",
+			Title:        "Go GORM BeforeUpdate hook abstains missing_state_transition cleanly",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9gormabs\n\ngo 1.22\n",
+				"orders/gorm_model.go": `package orders
+
+import "gorm.io/gorm"
+
+type OrderStatus string
+
+const (
+	StatusPending  OrderStatus = "pending"
+	StatusPaid     OrderStatus = "paid"
+	StatusRefunded OrderStatus = "refunded"
+)
+
+type Order struct {
+	ID     string
+	Status OrderStatus
+}
+
+func (o *Order) BeforeUpdate(tx *gorm.DB) error {
+	return nil
+}
+
+func CreateOrder(id string) *Order {
+	return &Order{ID: id, Status: StatusPending}
+}
+
+func MarkPaid(db *gorm.DB, o *Order, idempotencyKey string) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		o.Status = StatusPaid
+		return tx.Save(o).Error
+	})
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "ORM-GO-ABS-1",
+					Kind:           types.WorkflowGapMissingStateTransition,
+					PathSubstring:  "orders/gorm_model.go",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingStateTransition,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingStateTransition),
+					Path:           "orders/gorm_model.go",
+					Entity:         "OrderStatus",
+					ExpectedReason: "orm_hook",
+				},
+			},
+		},
+		// 11. Go GORM positive control (no hooks, no db.Transaction)
+		{
+			CaseID:       "wf_p1_orm_go_gorm_positive_control",
+			Language:     "go",
+			PatternTag:   "orm_hook",
+			Title:        "Go GORM model without hooks or transaction catches missing_state_transition and partial_transaction_failure",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9gormpos\n\ngo 1.22\n",
+				"orders/gorm_plain.go": `package orders
+
+import "gorm.io/gorm"
+
+type OrderStatus string
+
+const (
+	StatusPending  OrderStatus = "pending"
+	StatusPaid     OrderStatus = "paid"
+	StatusRefunded OrderStatus = "refunded"
+)
+
+type Order struct {
+	ID     string
+	Status OrderStatus
+}
+
+type AuditRow struct{ OrderID string }
+
+func CreateOrder(id string) *Order {
+	return &Order{ID: id, Status: StatusPending}
+}
+
+func SettleOrder(db *gorm.DB, o *Order, idempotencyKey string) error {
+	if err := db.Model(o).Update("status", StatusPaid).Error; err != nil {
+		return err
+	}
+	return db.Create(&AuditRow{OrderID: o.ID}).Error
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "ORM-GO-POS-D1",
+					Kind:               types.WorkflowGapMissingStateTransition,
+					PathSubstring:      "orders/gorm_plain.go",
+					TitleKeywords:      []string{"refunded", "orderstatus"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+				{
+					OracleID:           "ORM-GO-POS-D5",
+					Kind:               types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:      "orders/gorm_plain.go",
+					TitleKeywords:      []string{"settleorder"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 12. TS Prisma $use middleware + $transaction abstention
+		{
+			CaseID:       "wf_p1_orm_ts_prisma_middleware_abstention",
+			Language:     "typescript",
+			PatternTag:   "orm_hook",
+			Title:        "TS Prisma $use middleware and $transaction abstain missing_state_transition with zero FPs",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"orders/prisma_orders.ts": `export enum OrderStatus {
+  Pending = "PENDING",
+  Paid = "PAID",
+  Refunded = "REFUNDED"
+}
+
+export interface Order {
+  id: string;
+  status: OrderStatus;
+}
+
+export function registerPrismaHooks(prisma: any): void {
+  prisma.$use(async (params: any, next: any) => {
+    return next(params);
+  });
+}
+
+export async function createOrder(prisma: any, id: string, idempotencyKey: string): Promise<void> {
+  await prisma.order.create({ data: { id, status: OrderStatus.Pending, idempotencyKey } });
+}
+
+export async function markOrderPaid(prisma: any, id: string, idempotencyKey: string): Promise<void> {
+  await prisma.$transaction(async (tx: any) => {
+    await tx.order.update({ where: { id }, data: { status: OrderStatus.Paid } });
+    await tx.audit.create({ data: { orderId: id, idempotencyKey } });
+  });
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "ORM-TS-ABS-1",
+					Kind:           types.WorkflowGapMissingStateTransition,
+					PathSubstring:  "orders/prisma_orders.ts",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingStateTransition,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingStateTransition),
+					Path:           "orders/prisma_orders.ts",
+					Entity:         "OrderStatus",
+					ExpectedReason: "orm_hook",
+				},
+			},
+		},
+		// 13. Python Django @receiver(pre_save) + transaction.atomic abstention
+		{
+			CaseID:       "wf_p1_orm_py_django_signal_abstention",
+			Language:     "python",
+			PatternTag:   "orm_hook",
+			Title:        "Python Django @receiver(pre_save) and transaction.atomic abstain missing_state_transition cleanly",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"orders/django_models.py": `from enum import Enum
+
+class OrderStatus(Enum):
+    PENDING = "pending"
+    PAID = "paid"
+    REFUNDED = "refunded"
+
+class Order(models.Model):
+    status = models.CharField(max_length=32)
+
+@receiver(pre_save, sender=Order)
+def sync_order_state(sender, instance, **kwargs):
+    pass
+
+@transaction.atomic
+def settle_order(order_id, idempotency_key):
+    Order.objects.filter(id=order_id).update(status=OrderStatus.PENDING)
+    Order.objects.filter(id=order_id).update(status=OrderStatus.PAID)
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "ORM-PY-ABS-1",
+					Kind:           types.WorkflowGapMissingStateTransition,
+					PathSubstring:  "orders/django_models.py",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingStateTransition,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingStateTransition),
+					Path:           "orders/django_models.py",
+					Entity:         "OrderStatus",
+					ExpectedReason: "orm_hook",
+				},
+			},
+		},
+		// 14. Python SQLAlchemy positive control (no @event.listens_for, no session.begin())
+		{
+			CaseID:       "wf_p1_orm_py_sqlalchemy_positive_control",
+			Language:     "python",
+			PatternTag:   "orm_hook",
+			Title:        "Python SQLAlchemy model without event hooks or session.begin catches D1 and D5",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"orders/sa_models.py": `from enum import Enum
+
+class InvoiceStatus(Enum):
+    PENDING = "pending"
+    PAID = "paid"
+    REFUNDED = "refunded"
+
+class Invoice(Base):
+    status = Column(String)
+
+def create_invoice(inv):
+    inv.status = InvoiceStatus.PENDING
+
+def settle_invoice(session, audit, inv, idempotency_key):
+    inv.status = InvoiceStatus.PAID
+    session.save_invoice(inv)
+    audit.insert_log(inv)
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "ORM-PY-POS-D1",
+					Kind:               types.WorkflowGapMissingStateTransition,
+					PathSubstring:      "orders/sa_models.py",
+					TitleKeywords:      []string{"refunded", "invoicestatus"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+				{
+					OracleID:           "ORM-PY-POS-D5",
+					Kind:               types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:      "orders/sa_models.py",
+					TitleKeywords:      []string{"settle_invoice"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// --- Phase 9 Real-World Pattern 2: Dependency injection ---
+		// 15. Go cross-package interface + fx DI container abstention
+		{
+			CaseID:       "wf_p2_di_go_crosspkg_fx_abstention",
+			Language:     "go",
+			PatternTag:   "dependency_injection",
+			Title:        "Go cross-package interface ports.OrderStore and fx.Provide abstain D4 and D5",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9di\n\ngo 1.22\n",
+				"ports/store.go": `package ports
+
+type OrderStore interface {
+	SaveOrder(id string) error
+	SaveLedger(id string) error
+}
+`,
+				"app/checkout.go": `package app
+
+import "example.com/p9di/ports"
+
+func ProcessCheckout(store ports.OrderStore, id string) error {
+	if err := store.SaveOrder(id); err != nil {
+		return err
+	}
+	return store.SaveLedger(id)
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "DI-GO-ABS-D4",
+					Kind:           types.WorkflowGapMissingIdempotency,
+					PathSubstring:  "app/checkout.go",
+					MaskedPositive: true,
+				},
+				{
+					OracleID:       "DI-GO-ABS-D5",
+					Kind:           types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:  "app/checkout.go",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingIdempotency,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingIdempotency),
+					Path:           "app/checkout.go",
+					Workflow:       "ProcessCheckout",
+					ExpectedReason: "dependency_injection",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapPartialTransactionFailure),
+					Path:           "app/checkout.go",
+					Workflow:       "ProcessCheckout",
+					ExpectedReason: "dependency_injection",
+				},
+			},
+		},
+		// 16. TS NestJS @Controller/@Post/@Inject/@UseInterceptors multiline signature >240 bytes abstention
+		{
+			CaseID:       "wf_p2_di_ts_nestjs_controller_abstention",
+			Language:     "typescript",
+			PatternTag:   "dependency_injection",
+			Title:        "TS NestJS controller with multiline DI constructor >240 bytes abstains D4 and D5",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"orders/orders.controller.ts": `@Controller("orders")
+@Injectable()
+export class OrdersController {
+  constructor(
+    @Inject("PRIMARY_ORDER_REPOSITORY_PROVIDER_TOKEN")
+    private readonly orderRepository: OrderRepositoryContract,
+    @Inject("PRIMARY_LEDGER_REPOSITORY_PROVIDER_TOKEN")
+    private readonly ledgerRepository: LedgerRepositoryContract,
+    @Inject("AUDIT_TELEMETRY_PROVIDER_TOKEN_SERVICE")
+    private readonly auditTelemetry: AuditTelemetryContract,
+  ) {}
+
+  @Post("checkout")
+  @UseInterceptors(IdempotencyInterceptor)
+  async checkoutOrder(
+    @Body() checkoutPayloadDto: CheckoutOrderRequestPayloadDto,
+    @Headers("x-correlation-trace-header") correlationTraceHeader: string,
+    @Headers("x-tenant-workspace-header") tenantWorkspaceHeader: string,
+  ): Promise<void> {
+    await this.orderRepository.saveOrder(checkoutPayloadDto);
+    await this.ledgerRepository.saveLedger(checkoutPayloadDto);
+  }
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "DI-TS-ABS-D4",
+					Kind:           types.WorkflowGapMissingIdempotency,
+					PathSubstring:  "orders/orders.controller.ts",
+					MaskedPositive: true,
+				},
+				{
+					OracleID:       "DI-TS-ABS-D5",
+					Kind:           types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:  "orders/orders.controller.ts",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingIdempotency,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingIdempotency),
+					Path:           "orders/orders.controller.ts",
+					Workflow:       "checkoutOrder",
+					ExpectedReason: "dependency_injection",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapPartialTransactionFailure),
+					Path:           "orders/orders.controller.ts",
+					Workflow:       "checkoutOrder",
+					ExpectedReason: "dependency_injection",
+				},
+			},
+		},
+		// 17. TS plain checkout positive control (no DI decorators)
+		{
+			CaseID:       "wf_p2_di_ts_plain_positive_control",
+			Language:     "typescript",
+			PatternTag:   "dependency_injection",
+			Title:        "Plain TS checkout without DI decorators catches D4 and D5",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"orders/plain_checkout.ts": `export async function checkoutOrder(orderRepo: any, ledgerRepo: any, order: any): Promise<void> {
+  await orderRepo.saveOrder(order);
+  await ledgerRepo.saveLedger(order);
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "DI-TS-POS-D4",
+					Kind:               types.WorkflowGapMissingIdempotency,
+					PathSubstring:      "orders/plain_checkout.ts",
+					TitleKeywords:      []string{"checkoutorder"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+				{
+					OracleID:           "DI-TS-POS-D5",
+					Kind:               types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:      "orders/plain_checkout.ts",
+					TitleKeywords:      []string{"checkoutorder"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 18. Python FastAPI Depends(...) DI abstention
+		{
+			CaseID:       "wf_p2_di_py_fastapi_depends_abstention",
+			Language:     "python",
+			PatternTag:   "dependency_injection",
+			Title:        "Python FastAPI multiline Depends(...) route abstains D4 and D5",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"api/checkout.py": `@app.post("/checkout")
+async def checkout_order(
+    payload: dict,
+    repo=Depends(get_order_repo),
+    ledger=Depends(get_ledger_repo),
+):
+    repo.save_order(payload)
+    ledger.save_entry(payload)
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "DI-PY-ABS-D4",
+					Kind:           types.WorkflowGapMissingIdempotency,
+					PathSubstring:  "api/checkout.py",
+					MaskedPositive: true,
+				},
+				{
+					OracleID:       "DI-PY-ABS-D5",
+					Kind:           types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:  "api/checkout.py",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingIdempotency,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingIdempotency),
+					Path:           "api/checkout.py",
+					Workflow:       "checkout_order",
+					ExpectedReason: "dependency_injection",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapPartialTransactionFailure),
+					Path:           "api/checkout.py",
+					Workflow:       "checkout_order",
+					ExpectedReason: "dependency_injection",
+				},
+			},
+		},
+		// 19. Python FastAPI plain route positive control (no Depends)
+		{
+			CaseID:       "wf_p2_di_py_fastapi_positive_control",
+			Language:     "python",
+			PatternTag:   "dependency_injection",
+			Title:        "Python FastAPI route without Depends catches D4 and D5",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"api/plain_checkout.py": `@app.post("/checkout")
+def checkout_order(payload, repo, ledger):
+    repo.save_order(payload)
+    ledger.save_entry(payload)
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "DI-PY-POS-D4",
+					Kind:               types.WorkflowGapMissingIdempotency,
+					PathSubstring:      "api/plain_checkout.py",
+					TitleKeywords:      []string{"checkout_order"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+				{
+					OracleID:           "DI-PY-POS-D5",
+					Kind:               types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:      "api/plain_checkout.py",
+					TitleKeywords:      []string{"checkout_order"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// --- Phase 9 Real-World Pattern 3: Asynchronous message consumers ---
+		// 20. Python Celery clean consumer (acks_late, max_retries, message_id)
+		{
+			CaseID:       "wf_p3_async_py_celery_clean_consumer",
+			Language:     "python",
+			PatternTag:   "async_consumer",
+			Title:        "Clean Python Celery consumer with acks_late, max_retries, and message_id produces zero FPs",
+			Kind:         "negative_control",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"workers/payment_worker.py": `@app.task(acks_late=True, max_retries=3)
+def process_payment(repo, msg):
+    if repo.find_by_id(msg.message_id):
+        return
+    with transaction.atomic():
+        repo.save_payment(msg)
+        requests.post("https://billing.example.com/notify")
+`,
+			},
+			NegativeKinds: slices.Clone(allKinds),
+		},
+		// 21. Python Celery positive control (missing message_id and acks_late/max_retries/timeout)
+		{
+			CaseID:       "wf_p3_async_py_celery_positive_control",
+			Language:     "python",
+			PatternTag:   "async_consumer",
+			Title:        "Unguarded Python Celery consumer without message_id or acks_late catches D4 and D6",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"workers/unsafe_worker.py": `@app.task
+def charge_payment(repo, payload):
+    with transaction.atomic():
+        repo.save_payment(payload)
+        requests.post("https://billing.example.com/notify")
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "ASYNC-PY-POS-D4",
+					Kind:               types.WorkflowGapMissingIdempotency,
+					PathSubstring:      "workers/unsafe_worker.py",
+					TitleKeywords:      []string{"charge_payment"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+				{
+					OracleID:           "ASYNC-PY-POS-D6",
+					Kind:               types.WorkflowGapRetryRecoveryGap,
+					PathSubstring:      "workers/unsafe_worker.py",
+					TitleKeywords:      []string{"charge_payment"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 22. TS BullMQ / KafkaJS async producer boundary abstention
+		{
+			CaseID:       "wf_p3_async_ts_bullmq_kafka_abstention",
+			Language:     "typescript",
+			PatternTag:   "async_consumer",
+			Title:        "TS BullMQ queue.add and KafkaJS producer.send abstain D5 cleanly",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"workers/dispatch.ts": `import { Queue } from "bullmq";
+
+export async function dispatchPayment(repo: any, queue: Queue, producer: any, idempotencyKey: string): Promise<void> {
+  await repo.saveOrder(idempotencyKey);
+  await queue.add("ship", { idempotencyKey });
+  await producer.send({ topic: "orders" });
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "ASYNC-TS-ABS-D5",
+					Kind:           types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:  "workers/dispatch.ts",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{types.WorkflowGapPartialTransactionFailure},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapPartialTransactionFailure),
+					Path:           "workers/dispatch.ts",
+					Workflow:       "dispatchPayment",
+					ExpectedReason: "async_or_dynamic_boundary",
+				},
+			},
+		},
+		// 23. Go Asynq + AMQP clean consumer with delivery_tag dedup & nack DLQ
+		{
+			CaseID:       "wf_p3_async_go_asynq_amqp_clean",
+			Language:     "go",
+			PatternTag:   "async_consumer",
+			Title:        "Go Asynq/AMQP consumer with processed_events dedup and Nack DLQ produces zero FPs",
+			Kind:         "negative_control",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9asynq\n\ngo 1.22\n",
+				"workers/consumer.go": `package workers
+
+import (
+	"context"
+	"net/http"
+)
+
+type Delivery struct{ DeliveryTag uint64 }
+func (d *Delivery) Nack(multiple, requeue bool) error { return nil }
+
+type Repo struct{}
+func (r *Repo) SaveOrder(id string) error { return nil }
+func (r *Repo) RollbackOrder(id string) error { return nil }
+
+func ConsumeOrderPayment(ctx context.Context, repo *Repo, d *Delivery, eventID string, url string) error {
+	_ = d.DeliveryTag
+	if eventID == "" {
+		return d.Nack(false, false)
+	}
+	if err := repo.SaveOrder(eventID); err != nil {
+		return d.Nack(false, true)
+	}
+	resp, err := http.Post(url, "application/json", nil)
+	if err != nil {
+		if rErr := repo.RollbackOrder(eventID); rErr != nil {
+			return rErr
+		}
+		return d.Nack(false, true)
+	}
+	return resp.Body.Close()
+}
+`,
+			},
+			NegativeKinds: slices.Clone(allKinds),
+		},
+		// --- Phase 9 Real-World Pattern 4: Cross-service workflows ---
+		// 24. Go http.Transport{ResponseHeaderTimeout} + net.Dialer{Timeout} + timed gRPC clean control
+		{
+			CaseID:       "wf_p4_xsvc_go_grpc_transport_clean",
+			Language:     "go",
+			PatternTag:   "cross_service",
+			Title:        "Go ResponseHeaderTimeout/Dialer transport and timed gRPC client produce zero D6 FPs",
+			Kind:         "negative_control",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9xsvcclean\n\ngo 1.22\n",
+				"gateway/client.go": `package gateway
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"time"
+	pb "example.com/proto/paymentpb"
+)
+
+func CallWithTransportTimeout(url string) error {
+	tr := &http.Transport{
+		ResponseHeaderTimeout: 3 * time.Second,
+		DialContext:           (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+	}
+	c := &http.Client{Transport: tr}
+	req, err := http.NewRequest("POST", url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+func CallGRPCTimed(ctx context.Context, client pb.PaymentServiceClient, req any) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err := client.Charge(ctx, req)
+	return err
+}
+`,
+			},
+			NegativeKinds: slices.Clone(allKinds),
+		},
+		// 25. Go untimed gRPC *ServiceClient positive control
+		{
+			CaseID:       "wf_p4_xsvc_go_grpc_positive_control",
+			Language:     "go",
+			PatternTag:   "cross_service",
+			Title:        "Go gRPC pb.PaymentServiceClient without timeout or retry catches D6",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9grpcpos\n\ngo 1.22\n",
+				"gateway/grpc_call.go": `package gateway
+
+import (
+	"context"
+	pb "example.com/proto/paymentpb"
+)
+
+func NotifyBillingRPC(ctx context.Context, client pb.PaymentServiceClient, req any) error {
+	_, err := client.Charge(ctx, req)
+	return err
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "XSVC-GO-POS-D6",
+					Kind:               types.WorkflowGapRetryRecoveryGap,
+					PathSubstring:      "gateway/grpc_call.go",
+					TitleKeywords:      []string{"notifybillingrpc", "client.charge"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 26. TS axios.create timed clean vs untimed positive control
+		{
+			CaseID:       "wf_p4_xsvc_ts_axios_timed_vs_untimed",
+			Language:     "typescript",
+			PatternTag:   "cross_service",
+			Title:        "TS axios.create with timeout is clean while untimed axios.create catches D6",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"clients/billing.ts": `import axios from "axios";
+
+const timedApi = axios.create({ baseURL: "https://a.example", timeout: 3000 });
+const rawApi = axios.create({ baseURL: "https://b.example" });
+
+export async function notifyTimed(payload: any): Promise<void> {
+  await timedApi.post("/ok", payload);
+}
+
+export async function notifyUntimed(payload: any): Promise<void> {
+  await rawApi.post("/raw", payload);
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "XSVC-TS-POS-D6",
+					Kind:               types.WorkflowGapRetryRecoveryGap,
+					PathSubstring:      "clients/billing.ts",
+					TitleKeywords:      []string{"notifyuntimed", "rawapi.post"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 27. Python httpx.Client timed clean vs untimed positive control
+		{
+			CaseID:       "wf_p4_xsvc_py_httpx_timed_vs_untimed",
+			Language:     "python",
+			PatternTag:   "cross_service",
+			Title:        "Python httpx.Client with timeout is clean while untimed httpx.Client catches D6",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"clients/billing.py": `import httpx
+
+safe_client = httpx.Client(timeout=5.0)
+raw_client = httpx.Client()
+
+def notify_safe(payload):
+    safe_client.post("https://a.example/ok", json=payload)
+
+def notify_unsafe(payload):
+    raw_client.post("https://b.example/raw", json=payload)
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "XSVC-PY-POS-D6",
+					Kind:               types.WorkflowGapRetryRecoveryGap,
+					PathSubstring:      "clients/billing.py",
+					TitleKeywords:      []string{"notify_unsafe", "raw_client.post"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// --- Phase 9 Real-World Pattern 5: Event-driven state transitions ---
+		// 28. Go eventBus.Publish abstains D1 with event_driven reason
+		{
+			CaseID:       "wf_p5_event_go_bus_publish_abstention",
+			Language:     "go",
+			PatternTag:   "event_driven",
+			Title:        "Go eventBus.Publish abstains missing_state_transition with event_driven reason",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9event\n\ngo 1.22\n",
+				"orders/events.go": `package orders
+
+type OrderStatus string
+
+const (
+	StatusPending  OrderStatus = "pending"
+	StatusPaid     OrderStatus = "paid"
+	StatusRefunded OrderStatus = "refunded"
+)
+
+type Order struct {
+	ID     string
+	Status OrderStatus
+}
+
+type EventBus struct{}
+func (b *EventBus) Publish(topic string, payload any) error { return nil }
+
+func CreateOrder(id string) *Order {
+	return &Order{ID: id, Status: StatusPending}
+}
+
+func MarkPaid(eventBus *EventBus, o *Order) error {
+	o.Status = StatusPaid
+	return eventBus.Publish("order.paid", o.ID)
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "EVT-GO-ABS-D1",
+					Kind:           types.WorkflowGapMissingStateTransition,
+					PathSubstring:  "orders/events.go",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{types.WorkflowGapMissingStateTransition},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingStateTransition),
+					Path:           "orders/events.go",
+					Entity:         "OrderStatus",
+					ExpectedReason: "event_driven",
+				},
+			},
+		},
+		// 29. TS non-event status enum positive control
+		{
+			CaseID:       "wf_p5_event_ts_positive_control",
+			Language:     "typescript",
+			PatternTag:   "event_driven",
+			Title:        "TS ShipmentStatus without event emission catches missing_state_transition",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"orders/status.ts": `export enum ShipmentStatus {
+  Pending = "PENDING",
+  Shipped = "SHIPPED",
+  Cancelled = "CANCELLED"
+}
+
+export interface Shipment {
+  id: string;
+  status: ShipmentStatus;
+}
+
+export function createShipment(s: Shipment): void {
+  s.status = ShipmentStatus.Pending;
+}
+
+export function markShipped(s: Shipment): void {
+  s.status = ShipmentStatus.Shipped;
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "EVT-TS-POS-D1",
+					Kind:               types.WorkflowGapMissingStateTransition,
+					PathSubstring:      "orders/status.ts",
+					TitleKeywords:      []string{"cancelled", "shipmentstatus"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// --- Phase 9 Real-World Pattern 6: Framework lifecycle hooks ---
+		// 30. TS/React disjoint useEffect and onClick callbacks clean control
+		{
+			CaseID:       "wf_p6_lifecycle_ts_react_disjoint_clean",
+			Language:     "typescript",
+			PatternTag:   "framework_lifecycle",
+			Title:        "React component with disjoint useEffect and onClick writes produces zero D5 FPs",
+			Kind:         "negative_control",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"ui/CheckoutPanel.tsx": `export function CheckoutPanel(props: { orderId: string; idempotencyKey: string }) {
+  useEffect(() => {
+    analyticsRepo.saveImpression(props.orderId);
+  }, [props.orderId]);
+
+  const handleCancel = () => {
+    orderRepo.deleteDraft(props.orderId);
+  };
+
+  return (
+    <div>
+      <button onClick={() => { orderRepo.saveDraft(props.orderId); }}>Draft</button>
+      <button onClick={handleCancel}>Cancel</button>
+    </div>
+  );
+}
+`,
+			},
+			NegativeKinds: slices.Clone(allKinds),
+		},
+		// 31. Go router middleware (r.Use + http.TimeoutHandler) abstention
+		{
+			CaseID:       "wf_p6_lifecycle_go_middleware_abstention",
+			Language:     "go",
+			PatternTag:   "framework_lifecycle",
+			Title:        "Go router middleware r.Use and http.TimeoutHandler abstain D4 and D6 cleanly",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9mw\n\ngo 1.22\n",
+				"server/router.go": `package server
+
+import (
+	"net/http"
+	"time"
+)
+
+type Router struct{}
+func (r *Router) Use(mw func(http.Handler) http.Handler) {}
+func (r *Router) Handle(pattern string, h http.Handler) {}
+
+type Repo struct{}
+func (r *Repo) SaveOrder(id string) error { return nil }
+
+func SetupRouter(r *Router, h http.Handler) {
+	r.Use(func(next http.Handler) http.Handler { return next })
+	r.Handle("/checkout", http.TimeoutHandler(h, 5*time.Second, "timeout"))
+}
+
+func HandleCheckout(repo *Repo, w http.ResponseWriter, r *http.Request) {
+	if err := repo.SaveOrder("ord_1"); err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	resp, err := http.Post("https://billing.example.com/charge", "application/json", nil)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	_ = resp.Body.Close()
+	w.WriteHeader(200)
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "MW-GO-ABS-D4",
+					Kind:           types.WorkflowGapMissingIdempotency,
+					PathSubstring:  "server/router.go",
+					MaskedPositive: true,
+				},
+				{
+					OracleID:       "MW-GO-ABS-D6",
+					Kind:           types.WorkflowGapRetryRecoveryGap,
+					PathSubstring:  "server/router.go",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingIdempotency,
+				types.WorkflowGapRetryRecoveryGap,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingIdempotency),
+					Path:           "server/router.go",
+					Workflow:       "HandleCheckout",
+					ExpectedReason: "framework_lifecycle",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapRetryRecoveryGap),
+					Path:           "server/router.go",
+					Workflow:       "HandleCheckout",
+					ExpectedReason: "framework_lifecycle",
+				},
+			},
+		},
+		// --- Phase 9 Real-World Pattern 7: Dynamic routing ---
+		// 32. Python add_api_route dynamic routing abstention
+		{
+			CaseID:       "wf_p7_dynroute_py_abstention",
+			Language:     "python",
+			PatternTag:   "dynamic_routing",
+			Title:        "Python add_api_route dynamic route registration abstains D4 and D5 cleanly",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"api/dynamic.py": `def checkout_order(repo, ledger, payload):
+    repo.save_order(payload)
+    ledger.save_entry(payload)
+
+app.add_api_route("/checkout", checkout_order, methods=["POST"])
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "DYN-PY-ABS-D4",
+					Kind:           types.WorkflowGapMissingIdempotency,
+					PathSubstring:  "api/dynamic.py",
+					MaskedPositive: true,
+				},
+				{
+					OracleID:       "DYN-PY-ABS-D5",
+					Kind:           types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:  "api/dynamic.py",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingIdempotency,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingIdempotency),
+					Path:           "api/dynamic.py",
+					Workflow:       "checkout_order",
+					ExpectedReason: "dynamic_routing",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapPartialTransactionFailure),
+					Path:           "api/dynamic.py",
+					Workflow:       "checkout_order",
+					ExpectedReason: "dynamic_routing",
+				},
+			},
+		},
+		// --- Phase 9 Real-World Pattern 8: Cross-language business transactions ---
+		// 33. TS BFF calling Go service connected by g.Edges EdgeDependsOn
+		{
+			CaseID:       "wf_p8_xlang_bff_go_service_abstention",
+			Language:     "polyglot",
+			PatternTag:   "cross_language_transaction",
+			Title:        "Cross-language TS BFF -> Go service transaction abstains D1, D4, and D5 cleanly",
+			Kind:         "abstention_boundary",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9xlang\n\ngo 1.22\n",
+				"bff/checkout.ts": `export async function submitOrder(cache: any, payload: any): Promise<void> {
+  await cache.saveSession(payload);
+  await fetch("/api/orders", { method: "POST", signal: AbortSignal.timeout(3000) });
+}
+`,
+				"orders/service.go": `package orders
+
+import "net/http"
+
+type OrderStatus string
+
+const (
+	StatusPending  OrderStatus = "pending"
+	StatusPaid     OrderStatus = "paid"
+	StatusRefunded OrderStatus = "refunded"
+)
+
+type Order struct {
+	ID     string
+	Status OrderStatus
+}
+
+type Repo struct{}
+func (r *Repo) SaveOrder(id string) error  { return nil }
+func (r *Repo) SaveLedger(id string) error { return nil }
+
+func Register(mux *http.ServeMux) {
+	mux.HandleFunc("/api/orders", HandleOrder)
+}
+
+func CreateOrder(id string) *Order {
+	return &Order{ID: id, Status: StatusPending}
+}
+
+func HandleOrder(w http.ResponseWriter, r *http.Request) {
+	repo := &Repo{}
+	o := CreateOrder("1")
+	o.Status = StatusPaid
+	if err := repo.SaveOrder(o.ID); err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	if err := repo.SaveLedger(o.ID); err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	w.WriteHeader(200)
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:       "XLANG-ABS-D1",
+					Kind:           types.WorkflowGapMissingStateTransition,
+					PathSubstring:  "orders/service.go",
+					MaskedPositive: true,
+				},
+				{
+					OracleID:       "XLANG-ABS-D4",
+					Kind:           types.WorkflowGapMissingIdempotency,
+					PathSubstring:  "orders/service.go",
+					MaskedPositive: true,
+				},
+				{
+					OracleID:       "XLANG-ABS-D5",
+					Kind:           types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:  "orders/service.go",
+					MaskedPositive: true,
+				},
+			},
+			NegativeKinds: []types.BusinessWorkflowGapKind{
+				types.WorkflowGapMissingStateTransition,
+				types.WorkflowGapMissingIdempotency,
+				types.WorkflowGapPartialTransactionFailure,
+			},
+			ExpectAbstentions: []WorkflowAbstentionExpectation{
+				{
+					DetectorKind:   string(types.WorkflowGapMissingStateTransition),
+					Path:           "orders/service.go",
+					Entity:         "OrderStatus",
+					ExpectedReason: "cross_language_transaction",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapMissingIdempotency),
+					Path:           "orders/service.go",
+					Workflow:       "HandleOrder",
+					ExpectedReason: "cross_language_transaction",
+				},
+				{
+					DetectorKind:   string(types.WorkflowGapPartialTransactionFailure),
+					Path:           "orders/service.go",
+					Workflow:       "HandleOrder",
+					ExpectedReason: "cross_language_transaction",
+				},
+			},
+		},
+		// 34. Declarative .proto + pure DDL .sql does NOT blind runtime Go detectors (capped < CONFIRMED)
+		{
+			CaseID:       "wf_p9_schema_declarative_runtime_positive",
+			Language:     "polyglot",
+			PatternTag:   "core",
+			Title:        "Pure declarative .proto and DDL .sql do not cause blind abstention cliff on Go runtime detectors",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9schema\n\ngo 1.22\n",
+				"proto/orders.proto": `syntax = "proto3";
+package orders;
+message Order { string id = 1; string status = 2; }
+`,
+				"migrations/001_orders.sql": `CREATE TABLE orders (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL
+);
+`,
+				"orders/order.go": `package orders
+
+type OrderStatus string
+
+const (
+	StatusPending  OrderStatus = "pending"
+	StatusPaid     OrderStatus = "paid"
+	StatusRefunded OrderStatus = "refunded"
+)
+
+type Order struct {
+	ID     string
+	Status OrderStatus
+}
+
+func CreateOrder(id string) *Order {
+	return &Order{ID: id, Status: StatusPending}
+}
+
+func MarkPaid(o *Order) {
+	o.Status = StatusPaid
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "SCHEMA-POS-D1",
+					Kind:               types.WorkflowGapMissingStateTransition,
+					PathSubstring:      "orders/order.go",
+					TitleKeywords:      []string{"refunded", "orderstatus"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 35. Framework lifecycle positive control: single React onClick callback performing 2 sequential non-tx writes
+		{
+			CaseID:       "wf_p6_lifecycle_ts_single_callback_positive",
+			Language:     "typescript",
+			PatternTag:   "framework_lifecycle",
+			Title:        "Two sequential writes inside ONE React onClick callback still catch D5 (non-vacuous callback isolation)",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"ui/UnsafePanel.tsx": `export function UnsafePanel(props: { orderId: string; idempotencyKey: string }) {
+  return (
+    <button onClick={() => {
+      orderRepo.saveOrder(props.orderId);
+      ledgerRepo.saveEntry(props.orderId);
+    }}>Submit</button>
+  );
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "MW-TS-POS-D5",
+					Kind:               types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:      "ui/UnsafePanel.tsx",
+					TitleKeywords:      []string{"unsafepanel"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 36. Dynamic routing positive control: static TS router.post without app[method] catches D4 and D5
+		{
+			CaseID:       "wf_p7_dynroute_ts_static_positive",
+			Language:     "typescript",
+			PatternTag:   "dynamic_routing",
+			Title:        "Static TS checkout route without dynamic app[method] registration catches D4 and D5",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"routes/static_orders.ts": `export async function handleCheckout(orderRepo: any, billingRepo: any, body: any): Promise<void> {
+  await orderRepo.saveOrder(body);
+  await billingRepo.saveCharge(body);
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "DYN-TS-POS-D4",
+					Kind:               types.WorkflowGapMissingIdempotency,
+					PathSubstring:      "routes/static_orders.ts",
+					TitleKeywords:      []string{"handlecheckout"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+				{
+					OracleID:           "DYN-TS-POS-D5",
+					Kind:               types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:      "routes/static_orders.ts",
+					TitleKeywords:      []string{"handlecheckout"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
+		},
+		// 37. Cross-language positive control: unlinked TS + Go modules still catch Go D1 and D5
+		{
+			CaseID:       "wf_p8_xlang_unlinked_positive_control",
+			Language:     "polyglot",
+			PatternTag:   "cross_language_transaction",
+			Title:        "Polyglot workspace without cross-language service edge still catches Go D1 and D5",
+			Kind:         "positive",
+			SourceCohort: "benchmark_suite",
+			Files: map[string]string{
+				"go.mod": "module example.com/p9xlangpos\n\ngo 1.22\n",
+				"web/format.ts": `export function formatCurrency(amount: number): string {
+  return "$" + amount.toFixed(2);
+}
+`,
+				"orders/local_svc.go": `package orders
+
+type OrderStatus string
+
+const (
+	StatusPending  OrderStatus = "pending"
+	StatusPaid     OrderStatus = "paid"
+	StatusRefunded OrderStatus = "refunded"
+)
+
+type Order struct {
+	ID     string
+	Status OrderStatus
+}
+
+type Repo struct{}
+func (r *Repo) SaveOrder(id string) error  { return nil }
+func (r *Repo) SaveLedger(id string) error { return nil }
+
+func CreateOrder(id string) *Order {
+	return &Order{ID: id, Status: StatusPending}
+}
+
+func CompleteOrder(repo *Repo, o *Order, idempotencyKey string) error {
+	o.Status = StatusPaid
+	if err := repo.SaveOrder(o.ID); err != nil {
+		return err
+	}
+	return repo.SaveLedger(o.ID)
+}
+`,
+			},
+			ExpectedGaps: []WorkflowExpectedGap{
+				{
+					OracleID:           "XLANG-POS-D1",
+					Kind:               types.WorkflowGapMissingStateTransition,
+					PathSubstring:      "orders/local_svc.go",
+					TitleKeywords:      []string{"refunded", "orderstatus"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+				{
+					OracleID:           "XLANG-POS-D5",
+					Kind:               types.WorkflowGapPartialTransactionFailure,
+					PathSubstring:      "orders/local_svc.go",
+					TitleKeywords:      []string{"completeorder"},
+					ForbiddenEpistemic: []types.EpistemicTier{types.EpistemicConfirmed},
+				},
+			},
 		},
 	}
 }

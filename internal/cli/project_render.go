@@ -197,6 +197,7 @@ func redactWorkflowScanCoverageForCLI(in *types.WorkflowScanCoverage) *types.Wor
 	cp.ScannedByLanguage = redactStringIntMapForCLI(cp.ScannedByLanguage)
 	cp.ParseFailuresByLanguage = redactStringIntMapForCLI(cp.ParseFailuresByLanguage)
 	cp.AbstainedByDetector = redactStringMap(cp.AbstainedByDetector)
+	cp.SchemaOrInfraPaths = redactStringSlice(cp.SchemaOrInfraPaths)
 	return cp
 }
 
@@ -365,8 +366,35 @@ func redactDiscoveryOpportunitiesForCLI(in []types.DiscoveryOpportunity) []types
 		d.PotentialSideEffects = redactStringSlice(d.PotentialSideEffects)
 		d.VerificationMethod = redactCLIString(d.VerificationMethod)
 		d.Assumptions = redactStringSlice(d.Assumptions)
+		d.ExistingCapabilityOverlap = redactCLIString(d.ExistingCapabilityOverlap)
+		d.OverlappingCapabilityRefs = redactStringSlice(d.OverlappingCapabilityRefs)
+		d.TimingUrgency = redactCLIString(d.TimingUrgency)
+		d.UrgencyRationale = redactCLIString(d.UrgencyRationale)
+		d.SimplerAlternative = redactCLIString(d.SimplerAlternative)
+		d.JudgmentFlags = redactStringSlice(d.JudgmentFlags)
+		d.Disposition = redactCLIString(d.Disposition)
+		d.DispositionReason = redactCLIString(d.DispositionReason)
 		d.ReconsiderationReason = redactCLIString(d.ReconsiderationReason)
 		out[i] = d
+	}
+	return out
+}
+
+func redactFilteredOpportunitiesForCLI(in []types.FilteredOpportunityDecision) []types.FilteredOpportunityDecision {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.FilteredOpportunityDecision, len(in))
+	for i, f := range in {
+		f.ID = redactCLIString(f.ID)
+		f.Title = redactCLIString(f.Title)
+		f.Bucket = types.RecommendationBucket(redactCLIString(string(f.Bucket)))
+		f.Disposition = redactCLIString(f.Disposition)
+		f.ReasonCodes = redactStringSlice(f.ReasonCodes)
+		f.Rationale = redactCLIString(f.Rationale)
+		f.SimplerAlternative = redactCLIString(f.SimplerAlternative)
+		f.OverlappingRefs = redactStringSlice(f.OverlappingRefs)
+		out[i] = f
 	}
 	return out
 }
@@ -445,6 +473,10 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 	cp := *resp
 	cp.Action = redactCLIString(cp.Action)
 	cp.WorkspaceHash = redactCLIString(cp.WorkspaceHash)
+	cp.ReasoningStatus = types.ReasoningExecutionStatus(redactCLIString(string(cp.ReasoningStatus)))
+	cp.ReasoningStatusLabel = redactCLIString(cp.ReasoningStatusLabel)
+	cp.ReasoningStatusExplanation = redactCLIString(cp.ReasoningStatusExplanation)
+	cp.DeeperReasoningHint = redactCLIString(cp.DeeperReasoningHint)
 	cp.InvalidatedScope = redactCLIString(cp.InvalidatedScope)
 	cp.Warnings = redactStringSlice(resp.Warnings)
 	cp.NextAction = redactCLIString(cp.NextAction)
@@ -521,8 +553,9 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 	cp.Opportunities = redactDiscoveryOpportunitiesForCLI(resp.Opportunities)
 	cp.EvolutionRisks = redactDiscoveryOpportunitiesForCLI(resp.EvolutionRisks)
 	if resp.DiscoverySummary != nil {
-		ds := *resp.DiscoverySummary
-		cp.DiscoverySummary = &ds
+		ds := types.CloneDiscoveryRankingSummary(resp.DiscoverySummary)
+		ds.FilteredOpportunities = redactFilteredOpportunitiesForCLI(ds.FilteredOpportunities)
+		cp.DiscoverySummary = ds
 	}
 	cp.SuppressedRecommendations = redactSuppressedRecommendationsForCLI(resp.SuppressedRecommendations)
 	if resp.KnowledgeQuality != nil {
@@ -532,7 +565,15 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 	if resp.Improvement != nil {
 		imp := types.CloneImprovementReport(*resp.Improvement)
 		imp.WorkspaceHash = redactCLIString(imp.WorkspaceHash)
+		imp.ReasoningStatus = types.ReasoningExecutionStatus(redactCLIString(string(imp.ReasoningStatus)))
+		imp.ReasoningStatusLabel = redactCLIString(imp.ReasoningStatusLabel)
+		imp.ReasoningStatusExplanation = redactCLIString(imp.ReasoningStatusExplanation)
+		imp.DeeperReasoningHint = redactCLIString(imp.DeeperReasoningHint)
 		imp.Warnings = redactStringSlice(imp.Warnings)
+		if imp.RankingSummary != nil {
+			imp.RankingSummary.FilteredOpportunities = redactFilteredOpportunitiesForCLI(imp.RankingSummary.FilteredOpportunities)
+		}
+		imp.FilteredOpportunities = redactFilteredOpportunitiesForCLI(imp.FilteredOpportunities)
 		if imp.Items != nil {
 			items := make([]types.ImprovementItem, len(imp.Items))
 			for i, it := range imp.Items {
@@ -550,6 +591,14 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 				it.EvidenceRefs = redactStringSlice(it.EvidenceRefs)
 				it.RecommendedAction = redactCLIString(it.RecommendedAction)
 				it.Alternatives = redactStringSlice(it.Alternatives)
+				it.ExistingCapabilityOverlap = redactCLIString(it.ExistingCapabilityOverlap)
+				it.OverlappingCapabilityRefs = redactStringSlice(it.OverlappingCapabilityRefs)
+				it.TimingUrgency = redactCLIString(it.TimingUrgency)
+				it.UrgencyRationale = redactCLIString(it.UrgencyRationale)
+				it.SimplerAlternative = redactCLIString(it.SimplerAlternative)
+				it.JudgmentFlags = redactStringSlice(it.JudgmentFlags)
+				it.Disposition = redactCLIString(it.Disposition)
+				it.DispositionReason = redactCLIString(it.DispositionReason)
 				it.EstimatedCost = redactCLIString(it.EstimatedCost)
 				it.PotentialSideEffects = redactStringSlice(it.PotentialSideEffects)
 				it.VerificationMethod = redactCLIString(it.VerificationMethod)
@@ -647,6 +696,10 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 		mr.NoveltyKey = redactCLIString(mr.NoveltyKey)
 		mr.DegradedReason = redactCLIString(mr.DegradedReason)
 		mr.SynthesisGuidance = redactCLIString(mr.SynthesisGuidance)
+		mr.ReasoningStatus = types.ReasoningExecutionStatus(redactCLIString(string(mr.ReasoningStatus)))
+		mr.ReasoningStatusLabel = redactCLIString(mr.ReasoningStatusLabel)
+		mr.ReasoningStatusExplanation = redactCLIString(mr.ReasoningStatusExplanation)
+		mr.DeeperReasoningHint = redactCLIString(mr.DeeperReasoningHint)
 		for i := range mr.IndependentAnalyses {
 			mr.IndependentAnalyses[i].ModelAlias = redactCLIString(mr.IndependentAnalyses[i].ModelAlias)
 			mr.IndependentAnalyses[i].ModelFamily = redactCLIString(mr.IndependentAnalyses[i].ModelFamily)
@@ -689,6 +742,10 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 		ds.AdjudicationHighlights = redactStringSlice(ds.AdjudicationHighlights)
 		ds.Uncertainties = redactStringSlice(ds.Uncertainties)
 		ds.NextExecutableTasks = redactStringSlice(ds.NextExecutableTasks)
+		ds.ReasoningStatus = types.ReasoningExecutionStatus(redactCLIString(string(ds.ReasoningStatus)))
+		ds.ReasoningStatusLabel = redactCLIString(ds.ReasoningStatusLabel)
+		ds.ReasoningStatusExplanation = redactCLIString(ds.ReasoningStatusExplanation)
+		ds.DeeperReasoningHint = redactCLIString(ds.DeeperReasoningHint)
 		for i := range ds.Recommendations {
 			ds.Recommendations[i].ID = redactCLIString(ds.Recommendations[i].ID)
 			ds.Recommendations[i].Title = redactCLIString(ds.Recommendations[i].Title)
@@ -1550,6 +1607,11 @@ func printProjectImprovement(w io.Writer, rep *types.ImprovementReport, compact 
 			}
 		}
 	}
+	filtered := rep.FilteredOpportunities
+	if len(filtered) == 0 && rep.RankingSummary != nil {
+		filtered = rep.RankingSummary.FilteredOpportunities
+	}
+	printFilteredOpportunities(w, filtered, compact)
 	if includeTopSections {
 		if rep.DeepModeExecuted || len(rep.DeepModeStages) > 0 {
 			writeRedacted(w, "\n")
@@ -1855,6 +1917,97 @@ func collectDeveloperSummaryBuckets(resp *transport.ProjectResponse) (counts typ
 	return counts, grouped, hasBuckets
 }
 
+func printFilteredOpportunities(w io.Writer, filtered []types.FilteredOpportunityDecision, compact bool) {
+	if len(filtered) == 0 {
+		return
+	}
+	writeRedactedf(w, "\nFiltered/Deferred Opportunities (%d):\n", len(filtered))
+	limit := len(filtered)
+	if compact && limit > 5 {
+		limit = 5
+	}
+	for _, f := range filtered[:limit] {
+		tags := []string{fallbackDash(singleLineRedacted(f.Disposition))}
+		if b := singleLineRedacted(string(f.Bucket)); b != "" {
+			tags = append(tags, b)
+		}
+		if codes := redactSingleLineList(f.ReasonCodes); len(codes) > 0 {
+			tags = append(tags, "reasons="+strings.Join(codes, ","))
+		}
+		writeRedactedf(w, "  - %s [%s] %s\n",
+			fallbackDash(singleLineRedacted(f.ID)),
+			strings.Join(tags, "|"),
+			fallbackDash(singleLineRedacted(f.Title)))
+		if rat := singleLineRedacted(f.Rationale); rat != "" {
+			writeRedactedf(w, "      rationale: %s\n", rat)
+		}
+		if alt := singleLineRedacted(f.SimplerAlternative); alt != "" {
+			writeRedactedf(w, "      simpler_alternative: %s\n", alt)
+		}
+		if !compact {
+			if refs := redactSingleLineList(f.OverlappingRefs); len(refs) > 0 {
+				writeRedactedf(w, "      overlapping_refs: %s\n", strings.Join(refs, ", "))
+			}
+		}
+	}
+	if len(filtered) > limit {
+		writeRedactedf(w, "  (+%d more filtered/deferred opportunities)\n", len(filtered)-limit)
+	}
+}
+
+func resolveProjectReasoningStatusForRender(resp *transport.ProjectResponse) (label, explanation, hint string) {
+	if resp == nil {
+		return "", "", ""
+	}
+	pick := func(st types.ReasoningExecutionStatus, lbl, expl, h string) {
+		if label == "" {
+			if t := strings.TrimSpace(lbl); t != "" {
+				label = t
+			} else if st.IsValid() {
+				label = st.Label()
+			} else if strings.TrimSpace(string(st)) != "" {
+				label = string(st)
+			}
+		}
+		if explanation == "" && strings.TrimSpace(expl) != "" {
+			explanation = strings.TrimSpace(expl)
+		}
+		if hint == "" && strings.TrimSpace(h) != "" {
+			hint = strings.TrimSpace(h)
+		}
+	}
+	pick(resp.ReasoningStatus, resp.ReasoningStatusLabel, resp.ReasoningStatusExplanation, resp.DeeperReasoningHint)
+	if resp.DeveloperSummary != nil {
+		pick(resp.DeveloperSummary.ReasoningStatus, resp.DeveloperSummary.ReasoningStatusLabel, resp.DeveloperSummary.ReasoningStatusExplanation, resp.DeveloperSummary.DeeperReasoningHint)
+	}
+	if resp.Improvement != nil {
+		pick(resp.Improvement.ReasoningStatus, resp.Improvement.ReasoningStatusLabel, resp.Improvement.ReasoningStatusExplanation, resp.Improvement.DeeperReasoningHint)
+	}
+	if resp.ModelReasoning != nil {
+		pick(resp.ModelReasoning.ReasoningStatus, resp.ModelReasoning.ReasoningStatusLabel, resp.ModelReasoning.ReasoningStatusExplanation, resp.ModelReasoning.DeeperReasoningHint)
+	}
+	return label, explanation, hint
+}
+
+func printProjectReasoningStatus(w io.Writer, resp *transport.ProjectResponse) {
+	label, explanation, hint := resolveProjectReasoningStatusForRender(resp)
+	cleanLabel := singleLineRedacted(label)
+	cleanExpl := singleLineRedacted(explanation)
+	cleanHint := singleLineRedacted(hint)
+	if cleanLabel != "" || cleanExpl != "" {
+		if cleanLabel != "" && cleanExpl != "" {
+			writeRedactedf(w, "Reasoning Status: %s — %s\n", cleanLabel, cleanExpl)
+		} else if cleanLabel != "" {
+			writeRedactedf(w, "Reasoning Status: %s\n", cleanLabel)
+		} else {
+			writeRedactedf(w, "Reasoning Status: %s\n", cleanExpl)
+		}
+	}
+	if cleanHint != "" {
+		writeRedactedf(w, "Deeper Reasoning Hint: %s\n", cleanHint)
+	}
+}
+
 func printProjectDeveloperSummary(w io.Writer, resp *transport.ProjectResponse, compact bool) {
 	if resp == nil || resp.DeveloperSummary == nil {
 		return
@@ -1862,6 +2015,11 @@ func printProjectDeveloperSummary(w io.Writer, resp *transport.ProjectResponse, 
 	ds := resp.DeveloperSummary
 	writeRedacted(w, "\nDeveloper Summary:\n")
 	writeRedactedf(w, "  Understood: %s\n", fallbackDash(singleLineRedacted(ds.Understood)))
+	if statusLabel := singleLineRedacted(ds.ReasoningStatusLabel); statusLabel != "" {
+		writeRedactedf(w, "  Reasoning Status: %s\n", statusLabel)
+	} else if ds.ReasoningStatus.IsValid() {
+		writeRedactedf(w, "  Reasoning Status: %s\n", singleLineRedacted(ds.ReasoningStatus.Label()))
+	}
 	writeRedactedf(w, "  Models: %s\n", fallbackDash(singleLineRedacted(strings.Join(ds.ContributingModels, ", "))))
 	writeRedactedf(w, "  Facts vs Inferences: Verified (CONFIRMED): %d | Strongly Supported: %d | Inferred: %d | Speculative: %d\n",
 		ds.VerifiedCount, ds.StronglySupportedCount, ds.InferredCount, ds.SpeculativeCount)
@@ -1969,8 +2127,9 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 	}
 	compact := strings.EqualFold(strings.TrimSpace(detail), "compact")
 
-	// 1. Brief 1-line header.
+	// 1. Brief 1-line header + Top-Down Reasoning Status.
 	writeRedactedf(w, "Project Action: %s\n", fallbackDash(singleLineRedacted(resp.Action)))
+	printProjectReasoningStatus(w, resp)
 
 	if resp.Action == transport.ProjectActionInvalidate {
 		writeRedactedf(w, "Invalidated Scope: %s | Cost Ledger Preserved: %t\n",
@@ -2083,6 +2242,9 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 		}
 		printProjectOpportunities(w, "Opportunities", resp.Opportunities, compact, false)
 		printProjectOpportunities(w, "Evolution Risks", resp.EvolutionRisks, compact, true)
+		if resp.DiscoverySummary != nil {
+			printFilteredOpportunities(w, resp.DiscoverySummary.FilteredOpportunities, compact)
+		}
 
 	case transport.ProjectActionImpact:
 		if imp := resp.Impact; imp != nil {

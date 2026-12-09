@@ -2877,3 +2877,343 @@ func TestCloneAndRoundTripPhase8IntelAndCollabTypes(t *testing.T) {
 		t.Fatalf("mutating cloned TaskWorkflowCoordination mutated original")
 	}
 }
+
+func TestPhase9ReasoningExecutionStatusLabelsAndValidation(t *testing.T) {
+	all := AllReasoningExecutionStatuses()
+	if len(all) != 7 {
+		t.Fatalf("AllReasoningExecutionStatuses() len = %d, want 7", len(all))
+	}
+	wantLabels := map[ReasoningExecutionStatus]string{
+		ReasoningStatusStaticOnly:          "Static Only",
+		ReasoningStatusSingleModel:         "Single Model",
+		ReasoningStatusMultiModel:          "Multi-Model",
+		ReasoningStatusDeepImprovement:     "Deep Improvement",
+		ReasoningStatusDegraded:            "Degraded",
+		ReasoningStatusProviderUnavailable: "Provider Unavailable",
+		ReasoningStatusBudgetExhausted:     "Budget Exhausted",
+	}
+	for _, st := range all {
+		if !st.IsValid() {
+			t.Fatalf("ReasoningExecutionStatus %q expected valid", st)
+		}
+		if got, want := st.Label(), wantLabels[st]; got != want {
+			t.Fatalf("ReasoningExecutionStatus(%q).Label() = %q, want %q", st, got, want)
+		}
+	}
+	for _, bad := range []ReasoningExecutionStatus{"", "unknown", "STATIC_ONLY", "deep"} {
+		if bad.IsValid() {
+			t.Fatalf("ReasoningExecutionStatus %q unexpectedly valid", bad)
+		}
+		if got := bad.Label(); got != "" {
+			t.Fatalf("ReasoningExecutionStatus(%q).Label() = %q, want empty", bad, got)
+		}
+	}
+}
+
+func TestCloneAndRoundTripPhase9IntelAndCollabTypes(t *testing.T) {
+	now := time.Unix(1700009000, 0).UTC()
+
+	assertRoundTrip := func(t *testing.T, label string, src any, dst any) {
+		t.Helper()
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", label, err)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("%s: unmarshal: %v", label, err)
+		}
+		got := reflect.ValueOf(dst).Elem().Interface()
+		if !reflect.DeepEqual(src, got) {
+			t.Fatalf("%s JSON round-trip mismatch:\n got:  %#v\n want: %#v", label, got, src)
+		}
+	}
+
+	// 1. FilteredOpportunityDecision nil/empty preservation and deep cloning.
+	if got := CloneFilteredOpportunityDecisions(nil); got != nil {
+		t.Fatalf("CloneFilteredOpportunityDecisions(nil) = %#v, want nil", got)
+	}
+	if empty := CloneFilteredOpportunityDecisions([]FilteredOpportunityDecision{}); empty == nil || len(empty) != 0 {
+		t.Fatalf("CloneFilteredOpportunityDecisions(empty) = %#v, want non-nil empty", empty)
+	}
+
+	filtered := FilteredOpportunityDecision{
+		ID:                 "opp-filt-1",
+		Title:              "Redundant wrapper helper",
+		Bucket:             BucketProductOpportunity,
+		Disposition:        "rejected",
+		ReasonCodes:        []string{"duplicate_capability", "high_maintenance_cost"},
+		Rationale:          "existing helper already covers this path",
+		SimplerAlternative: "reuse internal/util.Normalize",
+		OverlappingRefs:    []string{"internal/util/norm.go:12"},
+	}
+
+	// 2. DiscoveryOpportunity Phase 9 fields + deep clone + JSON round-trip.
+	origOpp := DiscoveryOpportunity{
+		ID:                        "opp-p9",
+		Title:                     "Unify retry backoff",
+		Perspective:               PerspectiveReliability,
+		ActionTier:                ActionTierOptionalImprovement,
+		Bucket:                    BucketValuableImprovement,
+		EpistemicTier:             EpistemicStronglySupported,
+		WhatIsMissing:             "shared jitter policy",
+		WhyItMatters:              "prevents thundering herd",
+		UserValue:                 4,
+		EngineeringImpact:         4,
+		ImplementationCost:        2,
+		TechnicalRisk:             1,
+		FunctionalImpact:          4,
+		MaintenanceCost:           2,
+		ExistingCapabilityOverlap: "partial",
+		OverlappingCapabilityRefs: []string{"internal/engine/retry.go:25"},
+		TimingUrgency:             "next_milestone",
+		UrgencyRationale:          "needed before multi-provider burst load",
+		SimplerAlternative:        "add jitter parameter to existing retry helper",
+		JudgmentFlags:             []string{"partial_overlap", "simpler_alternative_available"},
+		Disposition:               "recommended",
+		DispositionReason:         "high reliability gain with minimal code",
+		Confidence:                0.85,
+		PriorityScore:             7.8,
+	}
+	clonedOpp := CloneDiscoveryOpportunity(origOpp)
+	if !reflect.DeepEqual(origOpp, clonedOpp) {
+		t.Fatalf("CloneDiscoveryOpportunity Phase 9 mismatch")
+	}
+	var decOpp DiscoveryOpportunity
+	assertRoundTrip(t, "DiscoveryOpportunity(Phase9)", origOpp, &decOpp)
+	clonedOpp.OverlappingCapabilityRefs[0] = "mut.go:1"
+	clonedOpp.JudgmentFlags[0] = "mut_flag"
+	if origOpp.OverlappingCapabilityRefs[0] != "internal/engine/retry.go:25" ||
+		origOpp.JudgmentFlags[0] != "partial_overlap" {
+		t.Fatalf("mutating cloned DiscoveryOpportunity Phase 9 slices mutated original")
+	}
+
+	// 3. DiscoveryRankingSummary.FilteredOpportunities + ImprovementItem + ImprovementReport.
+	origIR := ImprovementReport{
+		WorkspaceHash: "ws-p9",
+		ReadOnly:      true,
+		AdvisoryOnly:  true,
+		Items: []ImprovementItem{
+			{
+				ID:                        "imp-p9",
+				Category:                  "simplification",
+				Title:                     "Consolidate config defaults",
+				ActionTier:                ActionTierOptionalImprovement,
+				Bucket:                    BucketValuableImprovement,
+				EpistemicTier:             EpistemicStronglySupported,
+				Summary:                   "Two duplicate default helpers exist",
+				UserValue:                 3,
+				EngineeringImpact:         4,
+				ImplementationCost:        2,
+				TechnicalRisk:             1,
+				DependencyImpact:          2,
+				Confidence:                0.9,
+				FunctionalImpact:          3,
+				MaintenanceCost:           1,
+				ExistingCapabilityOverlap: "partial",
+				OverlappingCapabilityRefs: []string{"internal/config/config.go:154"},
+				TimingUrgency:             "now",
+				UrgencyRationale:          "prevents config drift in active phase",
+				SimplerAlternative:        "share DefaultConfig helper",
+				JudgmentFlags:             []string{"low_risk_win"},
+				Disposition:               "recommended",
+				DispositionReason:         "reduces maintenance burden",
+				PriorityScore:             7.4,
+			},
+		},
+		RankingSummary: &DiscoveryRankingSummary{
+			MandatoryCorrections:  0,
+			OptionalImprovements:  1,
+			ValuableImprovements:  1,
+			ProductOpportunities:  0,
+			SpeculativeIdeas:      0,
+			FilteredOpportunities: []FilteredOpportunityDecision{filtered},
+		},
+		FilteredOpportunities:      []FilteredOpportunityDecision{filtered},
+		ReasoningStatus:            ReasoningStatusDeepImprovement,
+		ReasoningStatusLabel:       ReasoningStatusDeepImprovement.Label(),
+		ReasoningStatusExplanation: "Executed 4-stage deep improvement workflow.",
+		DeeperReasoningHint:        "Deep improvement already active.",
+		GeneratedAt:                now,
+	}
+	clonedIR := CloneImprovementReport(origIR)
+	if !reflect.DeepEqual(origIR, clonedIR) {
+		t.Fatalf("CloneImprovementReport Phase 9 mismatch:\n got:  %#v\n want: %#v", clonedIR, origIR)
+	}
+	var decIR ImprovementReport
+	assertRoundTrip(t, "ImprovementReport(Phase9)", origIR, &decIR)
+
+	clonedIR.Items[0].OverlappingCapabilityRefs[0] = "mut-imp-ref"
+	clonedIR.Items[0].JudgmentFlags[0] = "mut-imp-flag"
+	clonedIR.RankingSummary.FilteredOpportunities[0].ReasonCodes[0] = "mut-rank-rc"
+	clonedIR.RankingSummary.FilteredOpportunities[0].OverlappingRefs[0] = "mut-rank-ref"
+	clonedIR.FilteredOpportunities[0].ReasonCodes[0] = "mut-rep-rc"
+	clonedIR.FilteredOpportunities[0].OverlappingRefs[0] = "mut-rep-ref"
+	if origIR.Items[0].OverlappingCapabilityRefs[0] != "internal/config/config.go:154" ||
+		origIR.Items[0].JudgmentFlags[0] != "low_risk_win" ||
+		origIR.RankingSummary.FilteredOpportunities[0].ReasonCodes[0] != "duplicate_capability" ||
+		origIR.RankingSummary.FilteredOpportunities[0].OverlappingRefs[0] != "internal/util/norm.go:12" ||
+		origIR.FilteredOpportunities[0].ReasonCodes[0] != "duplicate_capability" ||
+		origIR.FilteredOpportunities[0].OverlappingRefs[0] != "internal/util/norm.go:12" {
+		t.Fatalf("mutating cloned ImprovementReport Phase 9 slices mutated original")
+	}
+
+	// 4. WorkflowScanCoverage Phase 9 fields + EngineeringSummary & ModelReasoningSummary status fields.
+	origCov := &WorkflowScanCoverage{
+		TotalCandidateFiles:            25,
+		ScannedFileCount:               20,
+		SchemaOrInfraFileCount:         3,
+		SchemaOrInfraPaths:             []string{"migrations/001_init.sql", "infra/main.tf"},
+		HasUninspectedSchemaOrInfra:    true,
+		SchemaOrInfraMayAffectWorkflow: true,
+		FocusInvalidOrEmpty:            true,
+	}
+	clonedCov := CloneWorkflowScanCoverage(origCov)
+	if !reflect.DeepEqual(origCov, clonedCov) {
+		t.Fatalf("CloneWorkflowScanCoverage Phase 9 mismatch")
+	}
+	var decCov WorkflowScanCoverage
+	assertRoundTrip(t, "WorkflowScanCoverage(Phase9)", *origCov, &decCov)
+	clonedCov.SchemaOrInfraPaths[0] = "mut.sql"
+	if origCov.SchemaOrInfraPaths[0] != "migrations/001_init.sql" {
+		t.Fatalf("mutating cloned WorkflowScanCoverage.SchemaOrInfraPaths mutated original")
+	}
+
+	origES := &EngineeringSummary{
+		Understood:                 "Static graph analysis complete.",
+		ReasoningStatus:            ReasoningStatusStaticOnly,
+		ReasoningStatusLabel:       ReasoningStatusStaticOnly.Label(),
+		ReasoningStatusExplanation: "Static analysis ran at $0 with no model calls.",
+		DeeperReasoningHint:        "Pass use_model=true or deep_mode=true for model reasoning.",
+	}
+	if !reflect.DeepEqual(origES, CloneEngineeringSummary(origES)) {
+		t.Fatalf("CloneEngineeringSummary Phase 9 mismatch")
+	}
+	var decES EngineeringSummary
+	assertRoundTrip(t, "EngineeringSummary(Phase9)", *origES, &decES)
+
+	origMRS := &ModelReasoningSummary{
+		Mode:                       "static_only_degraded",
+		ReasoningStatus:            ReasoningStatusBudgetExhausted,
+		ReasoningStatusLabel:       ReasoningStatusBudgetExhausted.Label(),
+		ReasoningStatusExplanation: "Workspace reasoning budget exhausted.",
+		DeeperReasoningHint:        "Raise cost_budget_usd to enable deeper passes.",
+	}
+	if !reflect.DeepEqual(origMRS, CloneModelReasoningSummary(origMRS)) {
+		t.Fatalf("CloneModelReasoningSummary Phase 9 mismatch")
+	}
+	var decMRS ModelReasoningSummary
+	assertRoundTrip(t, "ModelReasoningSummary(Phase9)", *origMRS, &decMRS)
+
+	// 5. ImprovementTask & TaskApprovalRecord Phase 9 provenance/opt-in fields.
+	origTask := ImprovementTask{
+		ID:                               "tsk-p9",
+		AuditID:                          "aud-p9",
+		Revision:                         1,
+		Title:                            "Add optional batch export",
+		TaskOriginClass:                  TaskOriginOptionalProductOpportunity,
+		SourceOpportunityID:              "opp-prod-1",
+		RecommendationBucket:             BucketProductOpportunity,
+		OptionalProductOpportunity:       true,
+		OptionalOpportunityOptInVerified: true,
+		OptionalOpportunityOptInDigest:   "optin_sha256_deadbeef",
+		OptionalOpportunityOptInAt:       "2026-12-08T16:00:00Z",
+		OriginScopeFiles:                 []string{"internal/cli/export.go"},
+		VerificationMode:                 TaskVerifyServerCommandAndReview,
+		Status:                           TaskOpen,
+		CreatedAt:                        now,
+		UpdatedAt:                        now,
+	}
+	clonedTask := CloneImprovementTask(origTask)
+	if !reflect.DeepEqual(origTask, clonedTask) {
+		t.Fatalf("CloneImprovementTask Phase 9 mismatch")
+	}
+	var decTask ImprovementTask
+	assertRoundTrip(t, "ImprovementTask(Phase9)", origTask, &decTask)
+	clonedTask.OriginScopeFiles[0] = "mut-scope.go"
+	if origTask.OriginScopeFiles[0] != "internal/cli/export.go" {
+		t.Fatalf("mutating cloned ImprovementTask.OriginScopeFiles mutated original")
+	}
+
+	origApproval := TaskApprovalRecord{
+		ApprovalID:          "tapr_p9",
+		WorkspaceHash:       "ws-hash",
+		CanonicalWorkspace:  "/repo",
+		AuditID:             "aud-p9",
+		TaskID:              "tsk-p9",
+		TaskRevision:        1,
+		AffectedFilesDigest: "aff-sha",
+		OptInOptional:       true,
+		TaskOriginClass:     TaskOriginOptionalProductOpportunity,
+		ScopeFiles:          []string{"internal/cli/export.go"},
+		ApprovedBy:          "operator",
+		Reason:              "explicitly opt in to product opportunity",
+		ApprovedAt:          now,
+		ExpiresAt:           now.Add(time.Hour),
+		RecordDigest:        "rec-sha",
+	}
+	clonedApproval := CloneTaskApprovalRecord(origApproval)
+	if !reflect.DeepEqual(origApproval, clonedApproval) {
+		t.Fatalf("CloneTaskApprovalRecord Phase 9 mismatch")
+	}
+	var decApproval TaskApprovalRecord
+	assertRoundTrip(t, "TaskApprovalRecord(Phase9)", origApproval, &decApproval)
+	clonedApproval.ScopeFiles[0] = "mut-approval.go"
+	if origApproval.ScopeFiles[0] != "internal/cli/export.go" {
+		t.Fatalf("mutating cloned TaskApprovalRecord.ScopeFiles mutated original")
+	}
+
+	// 6. AlternativeDimensionScores, AlternativeEvaluation, and DecisionBrief Phase 9 fields.
+	origEval := &AlternativeEvaluation{
+		Dimensions: AlternativeDimensionScores{
+			Correctness:           5,
+			Simplicity:            4,
+			Maintainability:       5,
+			LongTermComplexity:    4,
+			UserImpact:            5,
+			MigrationRequirements: 5,
+			Reversibility:         5,
+			EvidenceQuality:       4,
+		},
+		SupportingEvidence:             []string{"internal/types/intel.go:1"},
+		ExistingAlternativesConsidered: []string{"extend existing DTO", "create v2 endpoint"},
+		MigrationPlan:                  "Zero-downtime additive omitempty rollout.",
+		ReversibilityNotes:             "Remove optional fields without breaking clients.",
+		EvidenceUncertaintySummary:     "Benchmarks verified locally; production latency inferred.",
+	}
+	clonedEval := CloneAlternativeEvaluation(origEval)
+	if !reflect.DeepEqual(origEval, clonedEval) {
+		t.Fatalf("CloneAlternativeEvaluation Phase 9 mismatch")
+	}
+	var decEval AlternativeEvaluation
+	assertRoundTrip(t, "AlternativeEvaluation(Phase9)", *origEval, &decEval)
+	clonedEval.ExistingAlternativesConsidered[0] = "mut-alt-considered"
+	if origEval.ExistingAlternativesConsidered[0] != "extend existing DTO" {
+		t.Fatalf("mutating cloned AlternativeEvaluation.ExistingAlternativesConsidered mutated original")
+	}
+
+	origBrief := &DecisionBrief{
+		DecisionAuthority: "host_or_human_only",
+		DecisionID:        "dec-p9",
+		Outcome:           DecisionAccept,
+		TradeoffComparison: []DimensionComparisonRow{
+			{Dimension: "correctness", ScoresByProposal: map[string]int{"p1": 5}, LeadingProposalID: "p1"},
+		},
+		JudgmentComparison: []DimensionComparisonRow{
+			{Dimension: "reversibility", ScoresByProposal: map[string]int{"p1": 5, "p2": 2}, LeadingProposalID: "p1", TradeoffNote: "additive rollout is trivial to revert"},
+		},
+		AcceptedRecommendations:       []string{"p1"},
+		AcceptedRecommendationReasons: map[string]string{"p1": "highest reversibility and zero migration risk"},
+	}
+	clonedBrief := CloneDecisionBrief(origBrief)
+	if !reflect.DeepEqual(origBrief, clonedBrief) {
+		t.Fatalf("CloneDecisionBrief Phase 9 mismatch")
+	}
+	var decBrief DecisionBrief
+	assertRoundTrip(t, "DecisionBrief(Phase9)", *origBrief, &decBrief)
+	clonedBrief.JudgmentComparison[0].ScoresByProposal["p1"] = 1
+	clonedBrief.AcceptedRecommendationReasons["p1"] = "mutated"
+	if origBrief.JudgmentComparison[0].ScoresByProposal["p1"] != 5 ||
+		origBrief.AcceptedRecommendationReasons["p1"] != "highest reversibility and zero migration risk" {
+		t.Fatalf("mutating cloned DecisionBrief Phase 9 fields mutated original")
+	}
+}

@@ -234,6 +234,13 @@ func setupPhase4AuditAndTask(
 	}
 	auditID = origAudit.AuditID
 
+	if _, verr := svc.Findings(ctx, transport.FindingsRequest{
+		Action:  "validate",
+		AuditID: auditID,
+	}); verr != nil {
+		t.Fatalf("Findings(validate): %v", verr)
+	}
+
 	decResp, err := svc.Decide(ctx, transport.DecideRequest{
 		Action:     "record",
 		AuditID:    auditID,
@@ -685,6 +692,24 @@ func TestPhase4ConsequentialPatchBoundConfirmationAndOneByteInvalidation(t *test
 	if _, err := os.Stat(filepath.Join(ws, "obsolete.go")); err != nil {
 		t.Fatalf("plan unexpectedly deleted obsolete.go: %v", err)
 	}
+
+	// 2a. Phase 9 F-001: Execute targeting undeclared obsolete.go MUST first fail closed at Step 5
+	//     with AWAITING_APPROVAL (even without verify commands) before staging or Step 8 confirmation!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           planResp.Task.ID,
+		ExpectedRevision: planResp.Task.Revision,
+	}); err == nil || !strings.Contains(err.Error(), "AWAITING_APPROVAL") {
+		t.Fatalf("Tasks(execute undeclared obsolete.go without expanded approval) expected AWAITING_APPROVAL, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "obsolete.go")); err != nil {
+		t.Fatalf("rejected execute unexpectedly modified workspace: %v", err)
+	}
+
+	// Record operator expanded-scope approval covering [app.go, obsolete.go] so Step 5 passes
+	// and independent Step 8 patch-bound consequential confirmation is exercised below.
+	savePhase9TaskApproval(t, svc, ws, auditID, planResp.Task, planResp.Task.TaskOriginClass, false, []string{"app.go", "obsolete.go"})
 
 	// 2. Execute without confirmation stops at AWAITING_CONFIRMATION, releases lease, writes ZERO bytes!
 	awaitResp, err := svc.Tasks(ctx, transport.TasksRequest{
@@ -2203,14 +2228,36 @@ func TestPhase4EmptyAffectedFilesTriggersScopeExpansionConfirmation(t *testing.T
 	svc, _, _, ws, auditID, task, _ := setupPhase4AuditAndTask(
 		t, cfg, []string{"declared_only.go"}, nil, nil, types.TaskVerifyIndependentReviewOnly,
 	)
+	undeclaredEdits := []types.FileEditOp{
+		{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
+	}
+
+	// First: without expanded-scope operator approval, executing undeclared app.go MUST fail closed
+	// at Step 5 with AWAITING_APPROVAL and write ZERO bytes!
+	if _, err := svc.Tasks(ctx, transport.TasksRequest{
+		Action:           "execute",
+		AuditID:          auditID,
+		TaskID:           task.ID,
+		ExpectedRevision: task.Revision,
+		Edits:            undeclaredEdits,
+	}); err == nil || !strings.Contains(err.Error(), "AWAITING_APPROVAL") {
+		t.Fatalf("Tasks(execute undeclared file without expanded approval) expected AWAITING_APPROVAL, got %v", err)
+	}
+	origAppBeforeApproval, _ := os.ReadFile(filepath.Join(ws, "app.go"))
+	if !strings.Contains(string(origAppBeforeApproval), "bug_v1") {
+		t.Fatalf("execute modified workspace despite AWAITING_APPROVAL! got %q", string(origAppBeforeApproval))
+	}
+
+	// After recording operator expanded-scope approval covering app.go, Step 5 passes and
+	// execute MUST STILL stop at independent Step 8 AWAITING_CONFIRMATION with zero bytes written!
+	savePhase9TaskApproval(t, svc, ws, auditID, &task, task.TaskOriginClass, false, []string{"app.go"})
+
 	execResp, err := svc.Tasks(ctx, transport.TasksRequest{
 		Action:           "execute",
 		AuditID:          auditID,
 		TaskID:           task.ID,
 		ExpectedRevision: task.Revision,
-		Edits: []types.FileEditOp{
-			{Path: "app.go", Action: "modify", Content: "package app\nfunc Run() string { return \"fixed_v2\" }\n"},
-		},
+		Edits:            undeclaredEdits,
 	})
 	if err != nil {
 		t.Fatalf("Tasks(execute undeclared file): %v", err)
@@ -3929,6 +3976,7 @@ func TestPhase6CollaborativeRoutineEditsVsRestrictedPathsConfirmation(t *testing
 		t.Fatalf("Tasks(create restricted): resp=%+v err=%v", createRestricted, err)
 	}
 	restrictedTask := createRestricted.Task
+	saveTestTaskApproval(t, svc, ws, auditID, *restrictedTask)
 
 	// Execute restricted edit -> MUST pause in AWAITING_CONFIRMATION with restricted_actions!
 	pausedResp, err := svc.Tasks(ctx, transport.TasksRequest{
@@ -4006,6 +4054,7 @@ func TestPhase6CollaborativeRoutineEditsVsRestrictedPathsConfirmation(t *testing
 			t.Fatalf("Tasks(create wildcard restricted): resp=%+v err=%v", wcTaskResp, err)
 		}
 		wcTask := wcTaskResp.Task
+		saveTestTaskApproval(t, wcSvc, wcWS, wcAuditID, *wcTask)
 
 		wcPausedResp, err := wcSvc.Tasks(ctx, transport.TasksRequest{
 			Action:           "execute",

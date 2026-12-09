@@ -423,10 +423,21 @@ func buildDiscoveryReasoningMerge(
 			unkeyedModelPruned += oc.merged.ModelPrunedCount
 		}
 	}
-	finalRes.Summary = intel.BuildDiscoveryRankingSummary(
+	var filteredLists [][]types.FilteredOpportunityDecision
+	if dRes.Summary != nil && len(dRes.Summary.FilteredOpportunities) > 0 {
+		filteredLists = append(filteredLists, dRes.Summary.FilteredOpportunities)
+	}
+	for _, oc := range succeeded {
+		if oc.merged.Summary != nil && len(oc.merged.Summary.FilteredOpportunities) > 0 {
+			filteredLists = append(filteredLists, oc.merged.Summary.FilteredOpportunities)
+		}
+	}
+	mergedFiltered := intel.MergeFilteredOpportunityDecisions(filteredLists...)
+	finalRes.Summary = intel.BuildDiscoveryRankingSummaryWithFiltered(
 		finalRes.Opportunities,
 		finalRes.EvolutionRisks,
 		baseStaticPruned+len(uniquePrunedKeys)+unkeyedModelPruned,
+		mergedFiltered,
 	)
 
 	staticCount := 0

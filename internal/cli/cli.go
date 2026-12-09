@@ -168,7 +168,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "gc":
 		return runGC(rest, stdout, stderr)
 	case "eval":
-		return runEval(ctx, rest, stdout, stderr)
+		return runEval(ctx, rest, stdin, stdout, stderr)
 	default:
 		writeRedactedErrf(stderr, "unknown subcommand %q\n\n", sub)
 		printUsage(stderr)

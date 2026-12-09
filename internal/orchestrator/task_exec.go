@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -276,6 +277,335 @@ func detectConsequentialOperationsWithRestricted(
 	}
 
 	return reasons
+}
+
+// IsFindingVerifiedForTaskLineage reports whether a finding enrichment carries a server-owned
+// positive validation state (CONFIRMED or PARTIALLY_CONFIRMED, excluding PENDING, REJECTED,
+// UNKNOWN, and WITHDRAWN findings) qualifying it for verified_finding task lineage.
+func IsFindingVerifiedForTaskLineage(f *types.FindingEnrichment) bool {
+	if f == nil || f.Status == types.StatusWithdrawn {
+		return false
+	}
+	switch f.ValidationState {
+	case types.ValidationConfirmed, types.ValidationPartiallyConfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveFindingKeyInState(rawFID string, st *persistence.CollabState) (string, bool) {
+	fid := strings.TrimSpace(rawFID)
+	if fid == "" || st == nil || len(st.Enrichments) == 0 {
+		return "", false
+	}
+	if _, ok := st.Enrichments[fid]; ok {
+		return fid, true
+	}
+	if resolved, err := collab.ResolveFindingID(fid, st.Enrichments); err == nil {
+		if _, ok := st.Enrichments[resolved]; ok {
+			return resolved, true
+		}
+	}
+	return "", false
+}
+
+func isFindingVerifiedForTaskLineageInState(rawFID string, st *persistence.CollabState) bool {
+	cid, ok := resolveFindingKeyInState(rawFID, st)
+	if !ok {
+		return false
+	}
+	enr := st.Enrichments[cid]
+	if !IsFindingVerifiedForTaskLineage(&enr) {
+		return false
+	}
+	return collab.HasQualifyingServerEvidence(cid, st.Enrichments, st.Evidence)
+}
+
+// ResolveEffectiveTaskOriginClass returns the authoritative task provenance class for task.
+// Optional product/speculative classification is ALWAYS preserved independently of finding validation.
+// Tasks linking only unverified (PENDING/REJECTED/UNKNOWN) findings without a verified accepted
+// DecisionRecord fail safe to TaskOriginUnclassifiedAgent.
+func ResolveEffectiveTaskOriginClass(task types.ImprovementTask, st *persistence.CollabState) string {
+	if task.OptionalProductOpportunity ||
+		isOptionalRecommendationBucket(task.RecommendationBucket) ||
+		strings.EqualFold(strings.TrimSpace(task.TaskOriginClass), types.TaskOriginOptionalProductOpportunity) {
+		return types.TaskOriginOptionalProductOpportunity
+	}
+
+	persistedOrigin := strings.ToLower(strings.TrimSpace(task.TaskOriginClass))
+	switch persistedOrigin {
+	case types.TaskOriginOptionalProductOpportunity:
+		return types.TaskOriginOptionalProductOpportunity
+	case types.TaskOriginUnclassifiedAgent:
+		return types.TaskOriginUnclassifiedAgent
+	case types.TaskOriginVerifiedFinding:
+		if st == nil {
+			return types.TaskOriginVerifiedFinding
+		}
+	case types.TaskOriginAcceptedDecision:
+		if st == nil {
+			return types.TaskOriginAcceptedDecision
+		}
+	}
+
+	if st == nil {
+		return types.TaskOriginUnclassifiedAgent
+	}
+
+	decID := strings.TrimSpace(task.DecisionID)
+	var linkedDec *types.DecisionRecord
+	decisionVerifiedAccepted := false
+	var decisionScope []string
+	decisionOpt := false
+	if decID != "" {
+		linkedDec = findDecisionByID(st.Decisions, decID)
+		if linkedDec != nil {
+			var decScope []string
+			decScope, decisionOpt = extractDecisionScopeFiles(linkedDec, st)
+			if types.VerifyDecisionRecordDigest(*linkedDec) == nil &&
+				(linkedDec.Outcome == types.DecisionAccept || linkedDec.Outcome == types.DecisionPartialAccept) {
+				decisionVerifiedAccepted = true
+				decisionScope = decScope
+			}
+		}
+	}
+
+	resolvedFIDs := make([]string, 0, len(task.FindingIDs))
+	allFindingsVerified := len(task.FindingIDs) > 0
+	for _, rawFID := range task.FindingIDs {
+		cid, ok := resolveFindingKeyInState(rawFID, st)
+		if !ok {
+			allFindingsVerified = false
+			continue
+		}
+		resolvedFIDs = append(resolvedFIDs, cid)
+		if !isFindingVerifiedForTaskLineageInState(cid, st) {
+			allFindingsVerified = false
+		}
+	}
+	findingScope, findingOpt := extractFindingScopeFiles(resolvedFIDs, st)
+
+	// Optional product/speculative classification is ALWAYS preserved regardless of finding validation.
+	if findingOpt || decisionOpt {
+		return types.TaskOriginOptionalProductOpportunity
+	}
+
+	// Explicit invalid/rejected decision cannot be masked by other links.
+	if decID != "" && !decisionVerifiedAccepted {
+		return types.TaskOriginUnclassifiedAgent
+	}
+
+	if persistedOrigin == types.TaskOriginAcceptedDecision {
+		if decisionVerifiedAccepted {
+			combinedScope := unionSortedScopeFiles(decisionScope, task.OriginScopeFiles)
+			if affectedFilesWithinOriginScope(task.AffectedFiles, combinedScope) {
+				return types.TaskOriginAcceptedDecision
+			}
+		}
+		return types.TaskOriginUnclassifiedAgent
+	}
+
+	if len(task.FindingIDs) > 0 && allFindingsVerified {
+		combinedScope := unionSortedScopeFiles(findingScope, decisionScope, task.OriginScopeFiles)
+		if affectedFilesWithinOriginScope(task.AffectedFiles, combinedScope) {
+			return types.TaskOriginVerifiedFinding
+		}
+		return types.TaskOriginUnclassifiedAgent
+	}
+
+	if decisionVerifiedAccepted {
+		combinedScope := unionSortedScopeFiles(decisionScope, task.OriginScopeFiles)
+		if affectedFilesWithinOriginScope(task.AffectedFiles, combinedScope) {
+			return types.TaskOriginAcceptedDecision
+		}
+		return types.TaskOriginUnclassifiedAgent
+	}
+
+	return types.TaskOriginUnclassifiedAgent
+}
+
+func resolveEffectiveTaskOriginScopeFiles(task types.ImprovementTask, st *persistence.CollabState) []string {
+	if len(task.OriginScopeFiles) > 0 {
+		return unionSortedScopeFiles(task.OriginScopeFiles)
+	}
+	if st == nil {
+		return nil
+	}
+	var verifiedFIDs []string
+	for _, rawFID := range task.FindingIDs {
+		if cid, ok := resolveFindingKeyInState(rawFID, st); ok && isFindingVerifiedForTaskLineageInState(cid, st) {
+			verifiedFIDs = append(verifiedFIDs, cid)
+		}
+	}
+	findingScope, _ := extractFindingScopeFiles(verifiedFIDs, st)
+	var decisionScope []string
+	if decID := strings.TrimSpace(task.DecisionID); decID != "" {
+		if linkedDec := findDecisionByID(st.Decisions, decID); linkedDec != nil &&
+			types.VerifyDecisionRecordDigest(*linkedDec) == nil &&
+			(linkedDec.Outcome == types.DecisionAccept || linkedDec.Outcome == types.DecisionPartialAccept) {
+			decisionScope, _ = extractDecisionScopeFiles(linkedDec, st)
+		}
+	}
+	return unionSortedScopeFiles(findingScope, decisionScope)
+}
+
+func pathMatchesDeclaredScopeEntry(rawTarget, rawDeclared string) bool {
+	if isOutsideWorkspacePath(rawTarget) || isOutsideWorkspacePath(rawDeclared) {
+		return false
+	}
+	tp := normalizeRelSlash(rawTarget)
+	if tp == "" || tp == "." {
+		return false
+	}
+	trimmedDecl := strings.TrimSpace(rawDeclared)
+	if trimmedDecl == "" {
+		return false
+	}
+	slashedDecl := strings.ReplaceAll(trimmedDecl, "\\", "/")
+	explicitDir := strings.HasSuffix(slashedDecl, "/")
+	decl := normalizeRelSlash(slashedDecl)
+	if decl == "" || decl == "." {
+		return false
+	}
+	tpCmp := tp
+	declCmp := decl
+	if runtime.GOOS == "windows" {
+		tpCmp = strings.ToLower(tpCmp)
+		declCmp = strings.ToLower(declCmp)
+	}
+	if tpCmp == declCmp {
+		return true
+	}
+	if explicitDir || path.Ext(path.Base(decl)) == "" {
+		return strings.HasPrefix(tpCmp, declCmp+"/")
+	}
+	return false
+}
+
+// targetPathsWithinDeclaredAffectedFiles checks whether every target path matches an exact
+// normalized declared entry, or falls under a declared directory entry (explicit trailing '/'
+// or extensionless directory path). Unlike affectedFilesWithinOriginScope, it NEVER accepts
+// undeclared sibling files in the same directory when only a specific file is declared.
+func targetPathsWithinDeclaredAffectedFiles(targetPaths, declaredAffected []string) bool {
+	if len(targetPaths) == 0 {
+		return true
+	}
+	if len(declaredAffected) == 0 {
+		return false
+	}
+	for _, tp := range targetPaths {
+		matched := false
+		for _, decl := range declaredAffected {
+			if pathMatchesDeclaredScopeEntry(tp, decl) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func validateExpandedScopeApproval(
+	approval *types.TaskApprovalRecord,
+	expectedOrigin string,
+	targetPaths []string,
+) error {
+	if approval == nil {
+		return errors.New("missing valid operator task approval record covering expanded staged target paths")
+	}
+	if appOrigin := strings.TrimSpace(approval.TaskOriginClass); appOrigin != "" && !strings.EqualFold(appOrigin, expectedOrigin) {
+		return fmt.Errorf("operator task approval %s origin class %q does not match task origin %q", approval.ApprovalID, appOrigin, expectedOrigin)
+	}
+	normApprovalScope := normalizeApprovalScopeFiles(approval.ScopeFiles)
+	if len(normApprovalScope) == 0 {
+		return fmt.Errorf("operator task approval %s has empty scope_files and does not cover expanded staged target paths %v", approval.ApprovalID, targetPaths)
+	}
+	if !targetPathsWithinDeclaredAffectedFiles(targetPaths, approval.ScopeFiles) {
+		for _, tp := range targetPaths {
+			if !targetPathsWithinDeclaredAffectedFiles([]string{tp}, approval.ScopeFiles) {
+				return fmt.Errorf("staged target path %q exceeds operator-approved scope %v", tp, normApprovalScope)
+			}
+		}
+		return fmt.Errorf("staged target paths %v exceed operator-approved scope %v", targetPaths, normApprovalScope)
+	}
+	return nil
+}
+
+func normalizeApprovalScopeFiles(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		slash := strings.ReplaceAll(trimmed, "\\", "/")
+		cleaned := strings.TrimPrefix(path.Clean(slash), "./")
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func validateTaskApprovalRecord(
+	approval *types.TaskApprovalRecord,
+	expectedOrigin string,
+	taskAffected []string,
+	originScope []string,
+	targetPaths []string,
+	requireOptIn bool,
+) error {
+	if approval == nil {
+		return errors.New("missing valid operator task approval record")
+	}
+	if requireOptIn && !approval.OptInOptional {
+		return fmt.Errorf("operator task approval %s does not include --opt-in-optional authorization", approval.ApprovalID)
+	}
+	if appOrigin := strings.TrimSpace(approval.TaskOriginClass); appOrigin != "" && !strings.EqualFold(appOrigin, expectedOrigin) {
+		return fmt.Errorf("operator task approval %s origin class %q does not match task origin %q", approval.ApprovalID, appOrigin, expectedOrigin)
+	}
+	normAffected := normalizeApprovalScopeFiles(taskAffected)
+	normApprovalScope := normalizeApprovalScopeFiles(approval.ScopeFiles)
+	if len(normApprovalScope) > 0 && len(normAffected) > 0 && !targetPathsWithinDeclaredAffectedFiles(normAffected, approval.ScopeFiles) {
+		return fmt.Errorf("operator task approval %s scope_files %v do not cover task affected_files %v", approval.ApprovalID, normApprovalScope, normAffected)
+	}
+
+	// Enforce that staged target paths do not exceed operator-authorized scope.
+	if len(targetPaths) > 0 {
+		authorizedRaw := approval.ScopeFiles
+		authorizedDisplay := normApprovalScope
+		if len(normApprovalScope) == 0 {
+			authorizedRaw = taskAffected
+			authorizedDisplay = normAffected
+		}
+		if len(authorizedDisplay) > 0 {
+			if !targetPathsWithinDeclaredAffectedFiles(targetPaths, authorizedRaw) {
+				for _, tp := range targetPaths {
+					if !targetPathsWithinDeclaredAffectedFiles([]string{tp}, authorizedRaw) {
+						return fmt.Errorf("staged target path %q exceeds operator-approved scope %v", tp, authorizedDisplay)
+					}
+				}
+				return fmt.Errorf("staged target paths %v exceed operator-approved scope %v", targetPaths, authorizedDisplay)
+			}
+		} else if len(originScope) > 0 && !affectedFilesWithinOriginScope(targetPaths, originScope) {
+			return fmt.Errorf("staged target paths %v exceed authorized origin scope %v", targetPaths, originScope)
+		}
+	}
+	return nil
 }
 
 func isExecutableTaskStatus(status types.ImprovementTaskStatus) bool {

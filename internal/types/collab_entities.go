@@ -31,8 +31,8 @@ type DecisionContractSignature struct {
 	ExportedSignatureDigest string `json:"exported_signature_digest,omitempty"`
 }
 
-// AlternativeDimensionScores captures the 10-dimension structured engineering comparison
-// for a proposed alternative (1..5 scale where 0 = unset).
+// AlternativeDimensionScores captures the structured engineering comparison
+// for a proposed alternative (1..5 scale where 0 = unset, 5 = most favorable).
 type AlternativeDimensionScores struct {
 	FunctionalCompleteness  int `json:"functional_completeness,omitempty"`
 	UserExperience          int `json:"user_experience,omitempty"`
@@ -48,19 +48,28 @@ type AlternativeDimensionScores struct {
 	Simplicity              int `json:"simplicity,omitempty"`
 	OperationalCost         int `json:"operational_cost,omitempty"`
 	ImplementationEffort    int `json:"implementation_effort,omitempty"`
+	LongTermComplexity      int `json:"long_term_complexity,omitempty"`
+	UserImpact              int `json:"user_impact,omitempty"`
+	MigrationRequirements   int `json:"migration_requirements,omitempty"`
+	Reversibility           int `json:"reversibility,omitempty"`
+	EvidenceQuality         int `json:"evidence_quality,omitempty"`
 }
 
 // AlternativeEvaluation structures the evidence, trade-offs, hidden dependencies, long-term
-// consequences, and uncertainties of an engineering alternative (Phase 7 Sec 5).
+// consequences, and uncertainties of an engineering alternative (Phase 7 Sec 5 / Phase 9).
 type AlternativeEvaluation struct {
-	Dimensions              AlternativeDimensionScores `json:"dimensions,omitempty"`
-	SupportingEvidence      []string                   `json:"supporting_evidence,omitempty"`
-	Advantages              []string                   `json:"advantages,omitempty"`
-	Disadvantages           []string                   `json:"disadvantages,omitempty"`
-	HiddenDependencies      []string                   `json:"hidden_dependencies,omitempty"`
-	LongTermConsequences    []string                   `json:"long_term_consequences,omitempty"`
-	Confidence              float64                    `json:"confidence,omitempty"`
-	UnresolvedUncertainties []string                   `json:"unresolved_uncertainties,omitempty"`
+	Dimensions                     AlternativeDimensionScores `json:"dimensions,omitempty"`
+	SupportingEvidence             []string                   `json:"supporting_evidence,omitempty"`
+	Advantages                     []string                   `json:"advantages,omitempty"`
+	Disadvantages                  []string                   `json:"disadvantages,omitempty"`
+	HiddenDependencies             []string                   `json:"hidden_dependencies,omitempty"`
+	LongTermConsequences           []string                   `json:"long_term_consequences,omitempty"`
+	Confidence                     float64                    `json:"confidence,omitempty"`
+	UnresolvedUncertainties        []string                   `json:"unresolved_uncertainties,omitempty"`
+	ExistingAlternativesConsidered []string                   `json:"existing_alternatives_considered,omitempty"`
+	MigrationPlan                  string                     `json:"migration_plan,omitempty"`
+	ReversibilityNotes             string                     `json:"reversibility_notes,omitempty"`
+	EvidenceUncertaintySummary     string                     `json:"evidence_uncertainty_summary,omitempty"`
 }
 
 // AlternativeComparisonRow summarizes one evaluated alternative in a DecisionBrief matrix.
@@ -80,25 +89,27 @@ type DimensionComparisonRow struct {
 	TradeoffNote      string         `json:"tradeoff_note,omitempty"`
 }
 
-// DecisionBrief assembles the 8-part engineering decision summary while explicitly keeping
+// DecisionBrief assembles the engineering decision summary while explicitly keeping
 // final decision authority with the host agent or human developer.
 type DecisionBrief struct {
-	DecisionAuthority          string                     `json:"decision_authority"` // host_or_human_only
-	DecisionID                 string                     `json:"decision_id,omitempty"`
-	Outcome                    DecisionOutcome            `json:"outcome,omitempty"`
-	AlternativesEvaluated      []AlternativeComparisonRow `json:"alternatives_evaluated,omitempty"`
-	TradeoffComparison         []DimensionComparisonRow   `json:"tradeoff_comparison,omitempty"`
-	SupportingEvidence         []string                   `json:"supporting_evidence,omitempty"`
-	Advantages                 []string                   `json:"advantages,omitempty"`
-	Disadvantages              []string                   `json:"disadvantages,omitempty"`
-	HiddenDependencies         []string                   `json:"hidden_dependencies,omitempty"`
-	LongTermConsequences       []string                   `json:"long_term_consequences,omitempty"`
-	AcceptedRecommendations    []string                   `json:"accepted_recommendations,omitempty"`
-	RejectedAlternatives       []string                   `json:"rejected_alternatives,omitempty"`
-	RejectedAlternativeReasons map[string]string          `json:"rejected_alternative_reasons,omitempty"`
-	Confidence                 float64                    `json:"confidence,omitempty"`
-	UnresolvedUncertainties    []string                   `json:"unresolved_uncertainties,omitempty"`
-	ProposalDispositionsUsed   map[string]string          `json:"proposal_dispositions_used,omitempty"`
+	DecisionAuthority             string                     `json:"decision_authority"` // host_or_human_only
+	DecisionID                    string                     `json:"decision_id,omitempty"`
+	Outcome                       DecisionOutcome            `json:"outcome,omitempty"`
+	AlternativesEvaluated         []AlternativeComparisonRow `json:"alternatives_evaluated,omitempty"`
+	TradeoffComparison            []DimensionComparisonRow   `json:"tradeoff_comparison,omitempty"`
+	JudgmentComparison            []DimensionComparisonRow   `json:"judgment_comparison,omitempty"`
+	SupportingEvidence            []string                   `json:"supporting_evidence,omitempty"`
+	Advantages                    []string                   `json:"advantages,omitempty"`
+	Disadvantages                 []string                   `json:"disadvantages,omitempty"`
+	HiddenDependencies            []string                   `json:"hidden_dependencies,omitempty"`
+	LongTermConsequences          []string                   `json:"long_term_consequences,omitempty"`
+	AcceptedRecommendations       []string                   `json:"accepted_recommendations,omitempty"`
+	AcceptedRecommendationReasons map[string]string          `json:"accepted_recommendation_reasons,omitempty"`
+	RejectedAlternatives          []string                   `json:"rejected_alternatives,omitempty"`
+	RejectedAlternativeReasons    map[string]string          `json:"rejected_alternative_reasons,omitempty"`
+	Confidence                    float64                    `json:"confidence,omitempty"`
+	UnresolvedUncertainties       []string                   `json:"unresolved_uncertainties,omitempty"`
+	ProposalDispositionsUsed      map[string]string          `json:"proposal_dispositions_used,omitempty"`
 }
 
 // DecisionFreshnessStatus describes comparable live-code freshness for one DecisionRecord.
@@ -313,43 +324,59 @@ type TaskWorkflowCoordination struct {
 	PerTaskGuidance  map[string]TaskActionGuidance `json:"per_task_guidance,omitempty"`
 }
 
+// TaskOriginClass constants classify the provenance of an ImprovementTask (Phase 9).
+const (
+	TaskOriginVerifiedFinding            = "verified_finding"
+	TaskOriginAcceptedDecision           = "accepted_decision"
+	TaskOriginOptionalProductOpportunity = "optional_product_opportunity"
+	TaskOriginUnclassifiedAgent          = "unclassified_agent"
+)
+
 // ImprovementTask represents an actionable engineering task derived from an accepted DecisionRecord (Phase 6).
 type ImprovementTask struct {
-	ID                        string                      `json:"id"`
-	AuditID                   string                      `json:"audit_id"`
-	Revision                  uint64                      `json:"revision"`
-	Title                     string                      `json:"title"`
-	Description               string                      `json:"description,omitempty"`
-	DecisionID                string                      `json:"decision_id,omitempty"`
-	FindingIDs                []string                    `json:"finding_ids,omitempty"`
-	DependsOnTaskIDs          []string                    `json:"depends_on_task_ids,omitempty"`
-	AffectedFiles             []string                    `json:"affected_files,omitempty"`
-	AcceptedSolutionKeys      []string                    `json:"accepted_solution_keys,omitempty"`
-	VerificationMode          TaskVerificationMode        `json:"verification_mode"`
-	VerifyCommandIDs          []string                    `json:"verify_command_ids,omitempty"`
-	BaselineSnapshotSHA       string                      `json:"baseline_snapshot_sha,omitempty"`
-	BaselineSnapshotFormat    string                      `json:"baseline_snapshot_format,omitempty"`
-	BaselineFileHashes        map[string]string           `json:"baseline_file_hashes,omitempty"`
-	BaselineMetadataHashes    map[string]string           `json:"baseline_metadata_hashes,omitempty"`
-	ImplementedSnapshotSHA    string                      `json:"implemented_snapshot_sha,omitempty"`
-	ImplementedSnapshotFormat string                      `json:"implemented_snapshot_format,omitempty"`
-	ImplementedFileHashes     map[string]string           `json:"implemented_file_hashes,omitempty"`
-	ImplementedMetadataHashes map[string]string           `json:"implemented_metadata_hashes,omitempty"`
-	ReReviewAuditID           string                      `json:"re_review_audit_id,omitempty"`
-	ReReviewRound             int                         `json:"re_review_round,omitempty"`
-	ReReviewEffectiveModel    string                      `json:"re_review_effective_model,omitempty"`
-	Status                    ImprovementTaskStatus       `json:"status"`
-	HostLifecycleStatus       string                      `json:"host_lifecycle_status,omitempty"` // "" | "active" | "paused" | "cancelled"
-	HostLifecycleReason       string                      `json:"host_lifecycle_reason,omitempty"`
-	Milestones                *TaskVerificationMilestones `json:"milestones,omitempty"`
-	DriftDetected             bool                        `json:"drift_detected,omitempty"`
-	DriftReason               string                      `json:"drift_reason,omitempty"`
-	VerificationProofs        []TaskVerificationProof     `json:"verification_proofs,omitempty"`
-	History                   []TaskTransition            `json:"history,omitempty"`
-	ActiveExecution           *TaskExecutionAttempt       `json:"active_execution,omitempty"`
-	ExecutionHistory          []TaskExecutionAttempt      `json:"execution_history,omitempty"`
-	CreatedAt                 time.Time                   `json:"created_at"`
-	UpdatedAt                 time.Time                   `json:"updated_at"`
+	ID                               string                      `json:"id"`
+	AuditID                          string                      `json:"audit_id"`
+	Revision                         uint64                      `json:"revision"`
+	Title                            string                      `json:"title"`
+	Description                      string                      `json:"description,omitempty"`
+	DecisionID                       string                      `json:"decision_id,omitempty"`
+	FindingIDs                       []string                    `json:"finding_ids,omitempty"`
+	DependsOnTaskIDs                 []string                    `json:"depends_on_task_ids,omitempty"`
+	AffectedFiles                    []string                    `json:"affected_files,omitempty"`
+	AcceptedSolutionKeys             []string                    `json:"accepted_solution_keys,omitempty"`
+	TaskOriginClass                  string                      `json:"task_origin_class,omitempty"` // "verified_finding" | "accepted_decision" | "optional_product_opportunity" | "unclassified_agent"
+	SourceOpportunityID              string                      `json:"source_opportunity_id,omitempty"`
+	RecommendationBucket             RecommendationBucket        `json:"recommendation_bucket,omitempty"`
+	OptionalProductOpportunity       bool                        `json:"optional_product_opportunity,omitempty"`
+	OptionalOpportunityOptInVerified bool                        `json:"optional_opportunity_opt_in_verified,omitempty"`
+	OptionalOpportunityOptInDigest   string                      `json:"optional_opportunity_opt_in_digest,omitempty"`
+	OptionalOpportunityOptInAt       string                      `json:"optional_opportunity_opt_in_at,omitempty"`
+	OriginScopeFiles                 []string                    `json:"origin_scope_files,omitempty"`
+	VerificationMode                 TaskVerificationMode        `json:"verification_mode"`
+	VerifyCommandIDs                 []string                    `json:"verify_command_ids,omitempty"`
+	BaselineSnapshotSHA              string                      `json:"baseline_snapshot_sha,omitempty"`
+	BaselineSnapshotFormat           string                      `json:"baseline_snapshot_format,omitempty"`
+	BaselineFileHashes               map[string]string           `json:"baseline_file_hashes,omitempty"`
+	BaselineMetadataHashes           map[string]string           `json:"baseline_metadata_hashes,omitempty"`
+	ImplementedSnapshotSHA           string                      `json:"implemented_snapshot_sha,omitempty"`
+	ImplementedSnapshotFormat        string                      `json:"implemented_snapshot_format,omitempty"`
+	ImplementedFileHashes            map[string]string           `json:"implemented_file_hashes,omitempty"`
+	ImplementedMetadataHashes        map[string]string           `json:"implemented_metadata_hashes,omitempty"`
+	ReReviewAuditID                  string                      `json:"re_review_audit_id,omitempty"`
+	ReReviewRound                    int                         `json:"re_review_round,omitempty"`
+	ReReviewEffectiveModel           string                      `json:"re_review_effective_model,omitempty"`
+	Status                           ImprovementTaskStatus       `json:"status"`
+	HostLifecycleStatus              string                      `json:"host_lifecycle_status,omitempty"` // "" | "active" | "paused" | "cancelled"
+	HostLifecycleReason              string                      `json:"host_lifecycle_reason,omitempty"`
+	Milestones                       *TaskVerificationMilestones `json:"milestones,omitempty"`
+	DriftDetected                    bool                        `json:"drift_detected,omitempty"`
+	DriftReason                      string                      `json:"drift_reason,omitempty"`
+	VerificationProofs               []TaskVerificationProof     `json:"verification_proofs,omitempty"`
+	History                          []TaskTransition            `json:"history,omitempty"`
+	ActiveExecution                  *TaskExecutionAttempt       `json:"active_execution,omitempty"`
+	ExecutionHistory                 []TaskExecutionAttempt      `json:"execution_history,omitempty"`
+	CreatedAt                        time.Time                   `json:"created_at"`
+	UpdatedAt                        time.Time                   `json:"updated_at"`
 }
 
 // TaskExecutionStatus tracks the staged autonomous execution lifecycle of a task attempt (Phase 4).
@@ -443,6 +470,9 @@ type TaskApprovalRecord struct {
 	TaskID              string    `json:"task_id"`
 	TaskRevision        int       `json:"task_revision"`
 	AffectedFilesDigest string    `json:"affected_files_digest"`
+	OptInOptional       bool      `json:"opt_in_optional,omitempty"`
+	TaskOriginClass     string    `json:"task_origin_class,omitempty"`
+	ScopeFiles          []string  `json:"scope_files,omitempty"`
 	ApprovedBy          string    `json:"approved_by"`
 	Reason              string    `json:"reason"`
 	ApprovedAt          time.Time `json:"approved_at"`

@@ -135,6 +135,13 @@ func TestPhase5SustainedMultiSessionEngineeringIntelligenceStress(t *testing.T) 
 		}
 		taskAuditIDs[i] = stTask.AuditID
 
+		if _, verr := svc.Findings(ctx, transport.FindingsRequest{
+			Action:  "validate",
+			AuditID: stTask.AuditID,
+		}); verr != nil {
+			t.Fatalf("initial task Findings(validate) shard %d: %v", i, verr)
+		}
+
 		if _, err := svc.Decide(ctx, transport.DecideRequest{
 			Action:     "record",
 			AuditID:    stDec.AuditID,
@@ -417,6 +424,7 @@ func TestPhase5SustainedMultiSessionEngineeringIntelligenceStress(t *testing.T) 
 					Action:           "create",
 					AuditID:          aid,
 					Title:            fmt.Sprintf("Stress task shard=%d iter=%d", shard, iter),
+					FindingIDs:       []string{"F-001"},
 					AffectedFiles:    []string{"helper.go"},
 					VerificationMode: types.TaskVerifyIndependentReviewOnly,
 					IdempotencyKey:   fmt.Sprintf("stress-tsk-create-%d-%d", shard, iter),

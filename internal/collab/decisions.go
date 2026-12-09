@@ -59,10 +59,11 @@ type DecisionInput struct {
 	ProposalDispositions        map[string]string
 	Outcome                     types.DecisionOutcome
 	Rationale                   string
-	AcceptedRisks               []string
-	AcceptedRecommendations     []string
-	RejectedAlternatives        []string
-	RejectedAlternativeReasons  map[string]string
+	AcceptedRisks                 []string
+	AcceptedRecommendations       []string
+	AcceptedRecommendationReasons map[string]string
+	RejectedAlternatives          []string
+	RejectedAlternativeReasons    map[string]string
 	SnapshotSHA                 string
 	SnapshotFormat              string
 	ContractBaseline            []types.DecisionContractSignature
@@ -141,24 +142,29 @@ func BuildDecisionRecord(in DecisionInput, existing []types.DecisionRecord) (typ
 	if derr != nil {
 		return types.DecisionRecord{}, derr
 	}
+	acceptedReasonsCopy, aerr := types.NormalizeStringMapTrimmed(in.AcceptedRecommendationReasons, "accepted_recommendation_reasons")
+	if aerr != nil {
+		return types.DecisionRecord{}, aerr
+	}
 	rejectedReasonsCopy, rerr := types.NormalizeStringMapTrimmed(in.RejectedAlternativeReasons, "rejected_alternative_reasons")
 	if rerr != nil {
 		return types.DecisionRecord{}, rerr
 	}
 
 	rec := types.DecisionRecord{
-		ID:                          decID,
-		AuditID:                     auditID,
-		ThreadID:                    strings.TrimSpace(in.ThreadID),
-		FindingIDs:                  normalizeInputStringList(in.FindingIDs),
-		ProposalIDs:                 normalizeInputStringList(in.ProposalIDs),
-		ProposalDispositions:        dispCopy,
-		Outcome:                     in.Outcome,
-		Rationale:                   rationale,
-		AcceptedRisks:               normalizeInputStringList(in.AcceptedRisks),
-		AcceptedRecommendations:     types.NormalizeStringSliceTrimmedUnique(in.AcceptedRecommendations),
-		RejectedAlternatives:        normalizeInputStringList(in.RejectedAlternatives),
-		RejectedAlternativeReasons:  rejectedReasonsCopy,
+		ID:                            decID,
+		AuditID:                       auditID,
+		ThreadID:                      strings.TrimSpace(in.ThreadID),
+		FindingIDs:                    normalizeInputStringList(in.FindingIDs),
+		ProposalIDs:                   normalizeInputStringList(in.ProposalIDs),
+		ProposalDispositions:          dispCopy,
+		Outcome:                       in.Outcome,
+		Rationale:                     rationale,
+		AcceptedRisks:                 normalizeInputStringList(in.AcceptedRisks),
+		AcceptedRecommendations:       types.NormalizeStringSliceTrimmedUnique(in.AcceptedRecommendations),
+		AcceptedRecommendationReasons: acceptedReasonsCopy,
+		RejectedAlternatives:          normalizeInputStringList(in.RejectedAlternatives),
+		RejectedAlternativeReasons:    rejectedReasonsCopy,
 		SnapshotSHA:                 strings.TrimSpace(in.SnapshotSHA),
 		SnapshotFormat:              strings.TrimSpace(in.SnapshotFormat),
 		ContractBaseline:            baselineCopy,

@@ -283,7 +283,7 @@ func (bc *baselineCoordinator) createBaselineInner(
 		}
 	}
 
-	disableCommands := isEffectiveReadOnlyAutonomy(bc.cfg, sess)
+	disableCommands := isEffectiveReadOnlyAutonomy(bc.cfg, sess) || suiteDisableReviewerCommandsFromContext(ctx)
 	sb, _, warnings, err := buildWorkspaceSandboxWithOptions(normWS, "", bc.cfg, disableCommands)
 	if err != nil {
 		return nil, err
@@ -386,23 +386,29 @@ func (bc *baselineCoordinator) createBaselineInner(
 		roundAuditID = "bsl-preaudit"
 	}
 
+	suiteLedger := suiteCostLedgerFromContext(ctx)
+	if suiteLedger != nil && suiteLedger.Scope() == "" {
+		suiteLedger.SetScope(engine.BudgetScopeSuite)
+	}
+
 	out, rerr := eng.RunRound(ctx, engine.RoundRequest{
-		AuditID:          roundAuditID,
-		AttemptID:        attemptID,
-		Round:            1,
-		ReviewerAlias:    "baseline",
-		Target:           targetModel,
-		FallbackTargets:  fallbacks,
-		AllowFailover:    len(req.Models) == 0,
-		Sandbox:          sb,
-		SystemPrompt:     sysPrompt,
-		UserPrompt:       userPrompt,
-		ColdStart:        true,
-		MaxTurns:         maxTurns,
-		SoftContextBytes: bc.cfg.Defaults.SoftContextBytes,
-		HardContextBytes: bc.cfg.Defaults.HardContextBytes,
-		EgressPolicy:     egressPolicy,
-		CostLedger:       costLedger,
+		AuditID:             roundAuditID,
+		AttemptID:           attemptID,
+		Round:               1,
+		ReviewerAlias:       "baseline",
+		Target:              targetModel,
+		FallbackTargets:     fallbacks,
+		AllowFailover:       len(req.Models) == 0,
+		Sandbox:             sb,
+		SystemPrompt:        sysPrompt,
+		UserPrompt:          userPrompt,
+		ColdStart:           true,
+		MaxTurns:            maxTurns,
+		SoftContextBytes:    bc.cfg.Defaults.SoftContextBytes,
+		HardContextBytes:    bc.cfg.Defaults.HardContextBytes,
+		EgressPolicy:        egressPolicy,
+		CostLedger:          costLedger,
+		SecondaryCostLedger: suiteLedger,
 		Validator: func(in engine.TurnValidationInput) engine.TurnValidationResult {
 			parsed, perr := collab.ParseBaselineOutput(in.RawAssistantText)
 			if perr != nil {
@@ -916,7 +922,7 @@ func (bc *baselineCoordinator) compareBaseline(ctx context.Context, req transpor
 		return nil, fmt.Errorf("baseline %q workspace %q does not match workspace %q", target.ID, target.NormalizedWorkspacePath, normWS)
 	}
 
-	disableCommands := isEffectiveReadOnlyAutonomy(bc.cfg, sess)
+	disableCommands := isEffectiveReadOnlyAutonomy(bc.cfg, sess) || suiteDisableReviewerCommandsFromContext(ctx)
 	sb, _, warnings, err := buildWorkspaceSandboxWithOptions(normWS, "", bc.cfg, disableCommands)
 	if err != nil {
 		return nil, err

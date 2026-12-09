@@ -549,28 +549,43 @@ type ProposalAdjudication struct {
 
 // ImprovementItem describes one prioritized, strictly advisory continuous-improvement finding.
 type ImprovementItem struct {
-	ID                       string               `json:"id"`
-	Category                 string               `json:"category"` // repeated_defect | regressed_or_rolled_back_task | unfinished_task | architectural_degradation | missing_tests | stale_decision | simplification | recent_change_gap
-	Title                    string               `json:"title"`
-	ActionTier               DiscoveryActionTier  `json:"action_tier"`
-	Bucket                   RecommendationBucket `json:"recommendation_bucket,omitempty"`
-	SourceKind               string               `json:"source_kind,omitempty"`
-	EpistemicTier            EpistemicTier        `json:"epistemic_tier"`
-	Summary                  string               `json:"summary"`
-	Problem                  string               `json:"problem,omitempty"`
-	ImpactScope              string               `json:"impact_scope,omitempty"`
-	WhyWorthHandling         string               `json:"why_worth_handling,omitempty"`
-	EvidenceRefs             []string             `json:"evidence_refs,omitempty"`
-	RecommendedAction        string               `json:"recommended_action,omitempty"`
-	Alternatives             []string             `json:"alternatives,omitempty"`
-	ImplementationCost       int                  `json:"implementation_cost,omitempty"`
-	EstimatedCost            string               `json:"estimated_cost,omitempty"`
-	PotentialSideEffects     []string             `json:"potential_side_effects,omitempty"`
-	VerificationMethod       string               `json:"verification_method,omitempty"`
-	RelatedIDs               []string             `json:"related_ids,omitempty"`
-	PriorityScore            float64              `json:"priority_score"`
-	ReconsiderationJustified bool                 `json:"reconsideration_justified,omitempty"`
-	ReconsiderationReason    string               `json:"reconsideration_reason,omitempty"`
+	ID                        string               `json:"id"`
+	Category                  string               `json:"category"` // repeated_defect | regressed_or_rolled_back_task | unfinished_task | architectural_degradation | missing_tests | stale_decision | simplification | recent_change_gap
+	Title                     string               `json:"title"`
+	ActionTier                DiscoveryActionTier  `json:"action_tier"`
+	Bucket                    RecommendationBucket `json:"recommendation_bucket,omitempty"`
+	SourceKind                string               `json:"source_kind,omitempty"`
+	EpistemicTier             EpistemicTier        `json:"epistemic_tier"`
+	Summary                   string               `json:"summary"`
+	Problem                   string               `json:"problem,omitempty"`
+	ImpactScope               string               `json:"impact_scope,omitempty"`
+	WhyWorthHandling          string               `json:"why_worth_handling,omitempty"`
+	EvidenceRefs              []string             `json:"evidence_refs,omitempty"`
+	RecommendedAction         string               `json:"recommended_action,omitempty"`
+	Alternatives              []string             `json:"alternatives,omitempty"`
+	UserValue                 int                  `json:"user_value,omitempty"`
+	EngineeringImpact         int                  `json:"engineering_impact,omitempty"`
+	ImplementationCost        int                  `json:"implementation_cost,omitempty"`
+	TechnicalRisk             int                  `json:"technical_risk,omitempty"`
+	DependencyImpact          int                  `json:"dependency_impact,omitempty"`
+	Confidence                float64              `json:"confidence,omitempty"`
+	FunctionalImpact          int                  `json:"functional_impact,omitempty"`
+	MaintenanceCost           int                  `json:"maintenance_cost,omitempty"`
+	ExistingCapabilityOverlap string               `json:"existing_capability_overlap,omitempty"` // "none" | "partial" | "duplicate"
+	OverlappingCapabilityRefs []string             `json:"overlapping_capability_refs,omitempty"`
+	TimingUrgency             string               `json:"timing_urgency,omitempty"` // "now" | "next_milestone" | "defer_until_needed"
+	UrgencyRationale          string               `json:"urgency_rationale,omitempty"`
+	SimplerAlternative        string               `json:"simpler_alternative,omitempty"`
+	JudgmentFlags             []string             `json:"judgment_flags,omitempty"`
+	Disposition               string               `json:"disposition,omitempty"` // "recommended" | "deferred" | "rejected"
+	DispositionReason         string               `json:"disposition_reason,omitempty"`
+	EstimatedCost             string               `json:"estimated_cost,omitempty"`
+	PotentialSideEffects      []string             `json:"potential_side_effects,omitempty"`
+	VerificationMethod        string               `json:"verification_method,omitempty"`
+	RelatedIDs                []string             `json:"related_ids,omitempty"`
+	PriorityScore             float64              `json:"priority_score"`
+	ReconsiderationJustified  bool                 `json:"reconsideration_justified,omitempty"`
+	ReconsiderationReason     string               `json:"reconsideration_reason,omitempty"`
 }
 
 // SuggestedImprovementTask is an optional, developer-controlled task DAG candidate produced by
@@ -591,20 +606,25 @@ type SuggestedImprovementTask struct {
 // ImprovementReport is returned by verify_project(action="improve") and CLI `crossverify project improve`.
 // It is strictly read-only and advisory (INV-1) and never modifies workspace files automatically.
 type ImprovementReport struct {
-	WorkspaceHash             string                     `json:"workspace_hash"`
-	ReadOnly                  bool                       `json:"read_only"`
-	AdvisoryOnly              bool                       `json:"advisory_only"`
-	Items                     []ImprovementItem          `json:"items,omitempty"`
-	RankingSummary            *DiscoveryRankingSummary   `json:"ranking_summary,omitempty"`
-	DeepModeExecuted          bool                       `json:"deep_mode_executed,omitempty"`
-	DeepModeStages            []DeepImproveStageStatus   `json:"deep_mode_stages,omitempty"`
-	ModelDisagreements        []ModelDisagreement        `json:"model_disagreements,omitempty"`
-	PrimaryAdjudications      []ProposalAdjudication     `json:"primary_adjudications,omitempty"`
-	SuppressedRecommendations []SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
-	SuggestedTasks            []SuggestedImprovementTask `json:"suggested_tasks,omitempty"`
-	KnowledgeQuality          KnowledgeQualityReport     `json:"knowledge_quality"`
-	Warnings                  []string                   `json:"warnings,omitempty"`
-	GeneratedAt               time.Time                  `json:"generated_at"`
+	WorkspaceHash              string                        `json:"workspace_hash"`
+	ReadOnly                   bool                          `json:"read_only"`
+	AdvisoryOnly               bool                          `json:"advisory_only"`
+	Items                      []ImprovementItem             `json:"items,omitempty"`
+	RankingSummary             *DiscoveryRankingSummary      `json:"ranking_summary,omitempty"`
+	FilteredOpportunities      []FilteredOpportunityDecision `json:"filtered_opportunities,omitempty"`
+	DeepModeExecuted           bool                          `json:"deep_mode_executed,omitempty"`
+	DeepModeStages             []DeepImproveStageStatus      `json:"deep_mode_stages,omitempty"`
+	ModelDisagreements         []ModelDisagreement           `json:"model_disagreements,omitempty"`
+	PrimaryAdjudications       []ProposalAdjudication        `json:"primary_adjudications,omitempty"`
+	SuppressedRecommendations  []SuppressedRecommendation    `json:"suppressed_recommendations,omitempty"`
+	SuggestedTasks             []SuggestedImprovementTask    `json:"suggested_tasks,omitempty"`
+	KnowledgeQuality           KnowledgeQualityReport        `json:"knowledge_quality"`
+	ReasoningStatus            ReasoningExecutionStatus      `json:"reasoning_status,omitempty"`
+	ReasoningStatusLabel       string                        `json:"reasoning_status_label,omitempty"`
+	ReasoningStatusExplanation string                        `json:"reasoning_status_explanation,omitempty"`
+	DeeperReasoningHint        string                        `json:"deeper_reasoning_hint,omitempty"`
+	Warnings                   []string                      `json:"warnings,omitempty"`
+	GeneratedAt                time.Time                     `json:"generated_at"`
 }
 
 // GraphQueryKind identifies one of the 7 structured queries supported by ProjectKnowledgeGraph.
@@ -802,27 +822,32 @@ type BusinessWorkflowGap struct {
 // WorkflowScanCoverage transparently reports file scanning, exclusion counts, parse failures,
 // unresolved/dynamic/async/external boundaries, and detector abstention reasons.
 type WorkflowScanCoverage struct {
-	TotalCandidateFiles          int               `json:"total_candidate_files"`
-	ScannedFileCount             int               `json:"scanned_file_count"`
-	ScannedByLanguage            map[string]int    `json:"scanned_by_language,omitempty"`
-	UnsupportedLanguageFileCount int               `json:"unsupported_language_file_count"`
-	SkippedTestOrGeneratedCount  int               `json:"skipped_test_or_generated_count"`
-	SkippedByBudgetCount         int               `json:"skipped_by_budget_count"`
-	SkippedBySizeCount           int               `json:"skipped_by_size_count"`
-	SkippedByDenyCount           int               `json:"skipped_by_deny_count"` // observed exclusions; lower bound when DeniedSubtreePruned is true
-	DeniedSubtreePruned          bool              `json:"denied_subtree_pruned,omitempty"`
-	SkippedUnreadableCount       int               `json:"skipped_unreadable_count"`
-	StaleFileCount               int               `json:"stale_file_count"`
-	ParseFailuresTotal           int               `json:"parse_failures_total"`
-	ParseFailuresByLanguage      map[string]int    `json:"parse_failures_by_language,omitempty"`
-	UnresolvedCallSiteCount      int               `json:"unresolved_call_site_count"`
-	InterfaceCallCount           int               `json:"interface_call_count"`
-	DynamicCallCount             int               `json:"dynamic_call_count"`
-	AsyncBoundaryCount           int               `json:"async_boundary_count"`
-	ExternalServiceCallCount     int               `json:"external_service_call_count"`
-	TruncatedChainCount          int               `json:"truncated_chain_count"`
-	OutputTruncated              bool              `json:"output_truncated,omitempty"`
-	AbstainedByDetector          map[string]string `json:"abstained_by_detector,omitempty"`
+	TotalCandidateFiles            int               `json:"total_candidate_files"`
+	ScannedFileCount               int               `json:"scanned_file_count"`
+	ScannedByLanguage              map[string]int    `json:"scanned_by_language,omitempty"`
+	UnsupportedLanguageFileCount   int               `json:"unsupported_language_file_count"`
+	SkippedTestOrGeneratedCount    int               `json:"skipped_test_or_generated_count"`
+	SkippedByBudgetCount           int               `json:"skipped_by_budget_count"`
+	SkippedBySizeCount             int               `json:"skipped_by_size_count"`
+	SkippedByDenyCount             int               `json:"skipped_by_deny_count"` // observed exclusions; lower bound when DeniedSubtreePruned is true
+	DeniedSubtreePruned            bool              `json:"denied_subtree_pruned,omitempty"`
+	SkippedUnreadableCount         int               `json:"skipped_unreadable_count"`
+	StaleFileCount                 int               `json:"stale_file_count"`
+	ParseFailuresTotal             int               `json:"parse_failures_total"`
+	ParseFailuresByLanguage        map[string]int    `json:"parse_failures_by_language,omitempty"`
+	UnresolvedCallSiteCount        int               `json:"unresolved_call_site_count"`
+	InterfaceCallCount             int               `json:"interface_call_count"`
+	DynamicCallCount               int               `json:"dynamic_call_count"`
+	AsyncBoundaryCount             int               `json:"async_boundary_count"`
+	ExternalServiceCallCount       int               `json:"external_service_call_count"`
+	TruncatedChainCount            int               `json:"truncated_chain_count"`
+	OutputTruncated                bool              `json:"output_truncated,omitempty"`
+	AbstainedByDetector            map[string]string `json:"abstained_by_detector,omitempty"`
+	SchemaOrInfraFileCount         int               `json:"schema_or_infra_file_count,omitempty"`
+	SchemaOrInfraPaths             []string          `json:"schema_or_infra_paths,omitempty"`
+	HasUninspectedSchemaOrInfra    bool              `json:"has_uninspected_schema_or_infra,omitempty"`
+	SchemaOrInfraMayAffectWorkflow bool              `json:"schema_or_infra_may_affect_workflow,omitempty"`
+	FocusInvalidOrEmpty            bool              `json:"focus_invalid_or_empty,omitempty"`
 }
 
 // BusinessWorkflowMap aggregates extracted entities, transitions, workflows, and workflow gaps.
@@ -1100,15 +1125,29 @@ func NormalizeRecommendationBucket(raw string) RecommendationBucket {
 	}
 }
 
+// FilteredOpportunityDecision records an opportunity that was explicitly deferred or rejected
+// by opportunity-judgment rules (e.g. duplicate overlap, low priority, or simpler alternative).
+type FilteredOpportunityDecision struct {
+	ID                 string               `json:"id"`
+	Title              string               `json:"title"`
+	Bucket             RecommendationBucket `json:"bucket,omitempty"`
+	Disposition        string               `json:"disposition"` // "deferred" | "rejected"
+	ReasonCodes        []string             `json:"reason_codes,omitempty"`
+	Rationale          string               `json:"rationale,omitempty"`
+	SimplerAlternative string               `json:"simpler_alternative,omitempty"`
+	OverlappingRefs    []string             `json:"overlapping_refs,omitempty"`
+}
+
 // DiscoveryRankingSummary summarizes opportunity tier counts and low-value noise pruning.
 // OptionalImprovements == ValuableImprovements + ProductOpportunities for 100% legacy compatibility.
 type DiscoveryRankingSummary struct {
-	MandatoryCorrections int `json:"mandatory_corrections"`
-	OptionalImprovements int `json:"optional_improvements"`
-	ValuableImprovements int `json:"valuable_improvements"`
-	ProductOpportunities int `json:"product_opportunities"`
-	SpeculativeIdeas     int `json:"speculative_ideas"`
-	PrunedLowValueCount  int `json:"pruned_low_value_count,omitempty"`
+	MandatoryCorrections  int                           `json:"mandatory_corrections"`
+	OptionalImprovements  int                           `json:"optional_improvements"`
+	ValuableImprovements  int                           `json:"valuable_improvements"`
+	ProductOpportunities  int                           `json:"product_opportunities"`
+	SpeculativeIdeas      int                           `json:"speculative_ideas"`
+	PrunedLowValueCount   int                           `json:"pruned_low_value_count,omitempty"`
+	FilteredOpportunities []FilteredOpportunityDecision `json:"filtered_opportunities,omitempty"`
 }
 
 // DiscoveryOpportunity describes a prioritized missing capability, quality gap, or evolution risk.
@@ -1143,10 +1182,85 @@ type DiscoveryOpportunity struct {
 	TechnicalRisk              int                     `json:"technical_risk"`
 	DependencyImpact           int                     `json:"dependency_impact,omitempty"`
 	LongTermMaintenanceBenefit int                     `json:"long_term_maintenance_benefit,omitempty"`
+	FunctionalImpact           int                     `json:"functional_impact,omitempty"`
+	MaintenanceCost            int                     `json:"maintenance_cost,omitempty"`
+	ExistingCapabilityOverlap  string                  `json:"existing_capability_overlap,omitempty"` // "none" | "partial" | "duplicate"
+	OverlappingCapabilityRefs  []string                `json:"overlapping_capability_refs,omitempty"`
+	TimingUrgency              string                  `json:"timing_urgency,omitempty"` // "now" | "next_milestone" | "defer_until_needed"
+	UrgencyRationale           string                  `json:"urgency_rationale,omitempty"`
+	SimplerAlternative         string                  `json:"simpler_alternative,omitempty"`
+	JudgmentFlags              []string                `json:"judgment_flags,omitempty"`
+	Disposition                string                  `json:"disposition,omitempty"` // "recommended" | "deferred" | "rejected"
+	DispositionReason          string                  `json:"disposition_reason,omitempty"`
 	Confidence                 float64                 `json:"confidence"`
 	PriorityScore              float64                 `json:"priority_score"`
 	ReconsiderationJustified   bool                    `json:"reconsideration_justified,omitempty"`
 	ReconsiderationReason      string                  `json:"reconsideration_reason,omitempty"`
+}
+
+// ReasoningExecutionStatus classifies the honest runtime reasoning execution state across
+// project intelligence operations (Phase 9).
+type ReasoningExecutionStatus string
+
+const (
+	ReasoningStatusStaticOnly          ReasoningExecutionStatus = "static_only"
+	ReasoningStatusSingleModel         ReasoningExecutionStatus = "single_model"
+	ReasoningStatusMultiModel          ReasoningExecutionStatus = "multi_model"
+	ReasoningStatusDeepImprovement     ReasoningExecutionStatus = "deep_improvement"
+	ReasoningStatusDegraded            ReasoningExecutionStatus = "degraded"
+	ReasoningStatusProviderUnavailable ReasoningExecutionStatus = "provider_unavailable"
+	ReasoningStatusBudgetExhausted     ReasoningExecutionStatus = "budget_exhausted"
+)
+
+// AllReasoningExecutionStatuses returns all 7 supported ReasoningExecutionStatus values in canonical order.
+func AllReasoningExecutionStatuses() []ReasoningExecutionStatus {
+	return []ReasoningExecutionStatus{
+		ReasoningStatusStaticOnly,
+		ReasoningStatusSingleModel,
+		ReasoningStatusMultiModel,
+		ReasoningStatusDeepImprovement,
+		ReasoningStatusDegraded,
+		ReasoningStatusProviderUnavailable,
+		ReasoningStatusBudgetExhausted,
+	}
+}
+
+// IsValid reports whether s is a recognized ReasoningExecutionStatus.
+func (s ReasoningExecutionStatus) IsValid() bool {
+	switch s {
+	case ReasoningStatusStaticOnly,
+		ReasoningStatusSingleModel,
+		ReasoningStatusMultiModel,
+		ReasoningStatusDeepImprovement,
+		ReasoningStatusDegraded,
+		ReasoningStatusProviderUnavailable,
+		ReasoningStatusBudgetExhausted:
+		return true
+	default:
+		return false
+	}
+}
+
+// Label returns the canonical user-facing label for s, or "" for an unrecognized status.
+func (s ReasoningExecutionStatus) Label() string {
+	switch s {
+	case ReasoningStatusStaticOnly:
+		return "Static Only"
+	case ReasoningStatusSingleModel:
+		return "Single Model"
+	case ReasoningStatusMultiModel:
+		return "Multi-Model"
+	case ReasoningStatusDeepImprovement:
+		return "Deep Improvement"
+	case ReasoningStatusDegraded:
+		return "Degraded"
+	case ReasoningStatusProviderUnavailable:
+		return "Provider Unavailable"
+	case ReasoningStatusBudgetExhausted:
+		return "Budget Exhausted"
+	default:
+		return ""
+	}
 }
 
 // ModelIndependentAnalysis summarizes one model's independent tool-free engineering reasoning pass.
@@ -1195,45 +1309,53 @@ type ActionableRecommendation struct {
 // discovered, recommended, which models contributed, what is verified vs uncertain,
 // and concrete optional next executable tasks.
 type EngineeringSummary struct {
-	Understood             string                     `json:"understood"`
-	Discovered             []string                   `json:"discovered,omitempty"`
-	Recommendations        []ActionableRecommendation `json:"recommendations,omitempty"`
-	ContributingModels     []string                   `json:"contributing_models,omitempty"`
-	VerifiedCount          int                        `json:"verified_count"`
-	StronglySupportedCount int                        `json:"strongly_supported_count,omitempty"`
-	InferredCount          int                        `json:"inferred_count"`
-	SpeculativeCount       int                        `json:"speculative_count,omitempty"`
-	DisagreementHighlights []string                   `json:"disagreement_highlights,omitempty"`
-	AdjudicationHighlights []string                   `json:"adjudication_highlights,omitempty"`
-	Uncertainties          []string                   `json:"uncertainties,omitempty"`
-	NextExecutableTasks    []string                   `json:"next_executable_tasks,omitempty"`
+	Understood                 string                     `json:"understood"`
+	Discovered                 []string                   `json:"discovered,omitempty"`
+	Recommendations            []ActionableRecommendation `json:"recommendations,omitempty"`
+	ContributingModels         []string                   `json:"contributing_models,omitempty"`
+	VerifiedCount              int                        `json:"verified_count"`
+	StronglySupportedCount     int                        `json:"strongly_supported_count,omitempty"`
+	InferredCount              int                        `json:"inferred_count"`
+	SpeculativeCount           int                        `json:"speculative_count,omitempty"`
+	DisagreementHighlights     []string                   `json:"disagreement_highlights,omitempty"`
+	AdjudicationHighlights     []string                   `json:"adjudication_highlights,omitempty"`
+	Uncertainties              []string                   `json:"uncertainties,omitempty"`
+	NextExecutableTasks        []string                   `json:"next_executable_tasks,omitempty"`
+	ReasoningStatus            ReasoningExecutionStatus   `json:"reasoning_status,omitempty"`
+	ReasoningStatusLabel       string                     `json:"reasoning_status_label,omitempty"`
+	ReasoningStatusExplanation string                     `json:"reasoning_status_explanation,omitempty"`
+	DeeperReasoningHint        string                     `json:"deeper_reasoning_hint,omitempty"`
 }
 
 // ModelReasoningSummary separates deterministic static facts from model-assisted inference,
 // cross-model rebuttals, novelty caching, executed layers, degradation state, and synthesis guidance.
 type ModelReasoningSummary struct {
-	Mode                   string                     `json:"mode"` // single_model | independent_multi_model | same_family_multi_model | static_only_degraded
-	TriggerMode            string                     `json:"trigger_mode,omitempty"` // explicit_model | adaptive | static_only
-	TaskType               TaskType                   `json:"task_type,omitempty"`
-	HostFamily             string                     `json:"host_family,omitempty"`
-	ReasoningDepth         string                     `json:"reasoning_depth,omitempty"`
-	NoveltyKey             string                     `json:"novelty_key,omitempty"`
-	ReusedCachedSynthesis  bool                       `json:"reused_cached_synthesis,omitempty"`
-	Degraded               bool                       `json:"degraded,omitempty"`
-	DegradedReason         string                     `json:"degraded_reason,omitempty"`
-	CallsUsed              int                        `json:"calls_used,omitempty"`
-	MaxModelCalls          int                        `json:"max_model_calls,omitempty"`
-	StaticConfirmedCount   int                        `json:"static_confirmed_count"`
-	StaticFactCount        int                        `json:"static_fact_count,omitempty"`
-	StaticInferredCount    int                        `json:"static_inferred_count,omitempty"`
-	ModelInferredCount     int                        `json:"model_inferred_count"`
-	IndependentAnalyses    []ModelIndependentAnalysis `json:"independent_analyses,omitempty"`
-	Rebuttals              []ModelRebuttalNote        `json:"rebuttals,omitempty"`
-	Disagreements          []ModelDisagreement        `json:"disagreements,omitempty"`
-	Adjudications          []ProposalAdjudication     `json:"adjudications,omitempty"`
-	RebuttalStoppedNoNovel bool                       `json:"rebuttal_stopped_no_novelty,omitempty"`
-	ExecutedLayers         []ReasoningLayerRecord     `json:"executed_layers,omitempty"`
-	SynthesisGuidance      string                     `json:"synthesis_guidance,omitempty"`
+	Mode                       string                     `json:"mode"` // single_model | independent_multi_model | same_family_multi_model | static_only_degraded
+	TriggerMode                string                     `json:"trigger_mode,omitempty"` // explicit_model | adaptive | static_only
+	TaskType                   TaskType                   `json:"task_type,omitempty"`
+	HostFamily                 string                     `json:"host_family,omitempty"`
+	ReasoningDepth             string                     `json:"reasoning_depth,omitempty"`
+	NoveltyKey                 string                     `json:"novelty_key,omitempty"`
+	ReusedCachedSynthesis      bool                       `json:"reused_cached_synthesis,omitempty"`
+	Degraded                   bool                       `json:"degraded,omitempty"`
+	DegradedReason             string                     `json:"degraded_reason,omitempty"`
+	CallsUsed                  int                        `json:"calls_used,omitempty"`
+	MaxModelCalls              int                        `json:"max_model_calls,omitempty"`
+	StaticConfirmedCount       int                        `json:"static_confirmed_count"`
+	StaticFactCount            int                        `json:"static_fact_count,omitempty"`
+	StaticInferredCount        int                        `json:"static_inferred_count,omitempty"`
+	ModelInferredCount         int                        `json:"model_inferred_count"`
+	IndependentAnalyses        []ModelIndependentAnalysis `json:"independent_analyses,omitempty"`
+	Rebuttals                  []ModelRebuttalNote        `json:"rebuttals,omitempty"`
+	Disagreements              []ModelDisagreement        `json:"disagreements,omitempty"`
+	Adjudications              []ProposalAdjudication     `json:"adjudications,omitempty"`
+	RebuttalStoppedNoNovel     bool                       `json:"rebuttal_stopped_no_novelty,omitempty"`
+	ExecutedLayers             []ReasoningLayerRecord     `json:"executed_layers,omitempty"`
+	SynthesisGuidance          string                     `json:"synthesis_guidance,omitempty"`
+	ReasoningStatus            ReasoningExecutionStatus   `json:"reasoning_status,omitempty"`
+	ReasoningStatusLabel       string                     `json:"reasoning_status_label,omitempty"`
+	ReasoningStatusExplanation string                     `json:"reasoning_status_explanation,omitempty"`
+	DeeperReasoningHint        string                     `json:"deeper_reasoning_hint,omitempty"`
 }
 
 // ImpactDimensionDetail captures blast-radius impact along one of the 9 impact dimensions.

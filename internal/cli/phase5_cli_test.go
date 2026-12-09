@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"net/http"
@@ -1071,6 +1072,17 @@ models:
 func TestPhase8CLIEvalHumanWorkflowCodingAndThreeArms(t *testing.T) {
 	ctx := context.Background()
 	tmpRoot := t.TempDir()
+	opStateDir := filepath.Join(tmpRoot, "trusted_op_state")
+	opCfgPath := filepath.Join(tmpRoot, "operator_config.yaml")
+	if err := os.WriteFile(opCfgPath, []byte(fmt.Sprintf("defaults:\n  human_eval_operator_state_dir: %q\n", opStateDir)), 0o600); err != nil {
+		t.Fatalf("write operator config: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_CONFIG", opCfgPath)
+
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	defer func() { isInteractiveTerminalHook = prevTTY }()
+
 	indDir := filepath.Join(tmpRoot, "ind")
 	orcDir := filepath.Join(tmpRoot, "ind_oracles")
 	pDir := filepath.Join(indDir, "p1_cli_p8", "pkg")
@@ -1174,7 +1186,7 @@ func TestPhase8CLIEvalHumanWorkflowCodingAndThreeArms(t *testing.T) {
 	}
 	// Even after attesting, evaluator_type=llm MUST fail closed.
 	var attBadOut, attBadErr bytes.Buffer
-	if attCode := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer", "--json"}, strings.NewReader(""), &attBadOut, &attBadErr); attCode != 0 {
+	if attCode := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer", "--json"}, strings.NewReader("yes\n"), &attBadOut, &attBadErr); attCode != 0 {
 		t.Fatalf("eval human attest failed: code=%d stdout=%q stderr=%q", attCode, attBadOut.String(), attBadErr.String())
 	}
 	var impBadOut, impBadErr bytes.Buffer
@@ -1201,7 +1213,7 @@ func TestPhase8CLIEvalHumanWorkflowCodingAndThreeArms(t *testing.T) {
 		t.Fatalf("write raw_tmpl.json: %v", err)
 	}
 	var attTmplOut, attTmplErr bytes.Buffer
-	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer"}, strings.NewReader(""), &attTmplOut, &attTmplErr); code != 0 {
+	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer"}, strings.NewReader("yes\n"), &attTmplOut, &attTmplErr); code != 0 {
 		t.Fatalf("attest raw_tmpl failed: code=%d stderr=%q", code, attTmplErr.String())
 	}
 	var impTmplOut, impTmplErr bytes.Buffer
@@ -1219,8 +1231,15 @@ func TestPhase8CLIEvalHumanWorkflowCodingAndThreeArms(t *testing.T) {
 		t.Fatalf("write bob submission: %v", err)
 	}
 	var attOKOut, attOKErr bytes.Buffer
-	if attCode := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer", "--evaluators", "eng_alice,eng_bob", "--json"}, strings.NewReader(""), &attOKOut, &attOKErr); attCode != 0 {
+	if attCode := Run(ctx, []string{"eval", "human", "attest", "--dir", humanOutDir, "--by", "ops-reviewer", "--evaluators", "eng_alice,eng_bob", "--json"}, strings.NewReader("ATTEST\n"), &attOKOut, &attOKErr); attCode != 0 {
 		t.Fatalf("eval human attest (valid) exit %d, want 0 (stdout=%q stderr=%q)", attCode, attOKOut.String(), attOKErr.String())
+	}
+	var attParsed eval.HumanEvalOperatorAttestation
+	if err := json.Unmarshal(attOKOut.Bytes(), &attParsed); err != nil {
+		t.Fatalf("eval human attest --json must emit pure valid JSON on stdout: %v\nstdout=%q", err, attOKOut.String())
+	}
+	if attParsed.BundleID == "" || attParsed.ManifestSHA256 == "" || attParsed.ReceiptSHA256 == "" {
+		t.Fatalf("expected bundle_id/manifest_sha256/receipt_sha256 on attestation JSON, got %+v", attParsed)
 	}
 
 	var impOKOut, impOKErr bytes.Buffer
@@ -1258,7 +1277,9 @@ func TestPhase8CLIEvalHumanWorkflowCodingAndThreeArms(t *testing.T) {
 	defer srv.Close()
 
 	cfgPath := filepath.Join(tmpRoot, "p8_live_config.yaml")
-	cfgYAML := fmt.Sprintf(`providers:
+	cfgYAML := fmt.Sprintf(`defaults:
+  human_eval_operator_state_dir: %q
+providers:
   mocka:
     type: openai_compat
     base_url: %q
@@ -1284,7 +1305,7 @@ models:
       input_per_1m: 0.5
       output_per_1m: 0.5
       fixed_per_call_usd: 0.001
-`, srv.URL, srv.URL)
+`, opStateDir, srv.URL, srv.URL)
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatalf("write live config: %v", err)
 	}
@@ -1314,7 +1335,183 @@ models:
 	if liveRep.HumanEvaluation == nil || !liveRep.HumanEvaluation.Executed || liveRep.HumanEvaluation.Status != "completed" || liveRep.HumanEvaluation.UniqueEvaluators != 2 || liveRep.HumanEvaluation.ProvenanceMode != eval.HumanEvalProvenanceModeOperatorAttested {
 		t.Fatalf("expected merged operator-attested HumanEvaluation Status=completed UniqueEvaluators=2, got %+v", liveRep.HumanEvaluation)
 	}
+	if liveRep.ProvenanceBreakdown == nil || liveRep.ProvenanceBreakdown.Pooled || !liveRep.ProvenanceBreakdown.SelfGeneratedFixtures.Executed || !liveRep.ProvenanceBreakdown.LiveModelResults.Executed || !liveRep.ProvenanceBreakdown.IndependentHumanEvaluations.Executed || !liveRep.ProvenanceBreakdown.IndependentHumanEvaluations.TrustedAttestation {
+		t.Fatalf("expected 3-way unpooled ProvenanceBreakdown with TrustedAttestation=true, got %+v", liveRep.ProvenanceBreakdown)
+	}
 	if calls.Load() < 3 {
 		t.Fatalf("expected >= 3 live provider calls across SingleModel + MultiModel arms, got %d", calls.Load())
+	}
+}
+
+func TestPhase9CLIEvalHumanAttestTTYGateAndTrustedStateRoot(t *testing.T) {
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+	trustedStateDir := filepath.Join(tmpRoot, "trusted_state")
+	siblingStateDir := filepath.Join(tmpRoot, "untrusted_sibling_state")
+	cfgPath := filepath.Join(tmpRoot, "op_cfg.yaml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("defaults:\n  human_eval_operator_state_dir: %q\n", trustedStateDir)), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+
+	indDir := filepath.Join(tmpRoot, "ind")
+	orcDir := filepath.Join(tmpRoot, "ind_oracles")
+	pDir := filepath.Join(indDir, "p1_p9_tty", "pkg")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatalf("mkdir pDir: %v", err)
+	}
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(indDir, "p1_p9_tty", "go.mod"), []byte("module example.com/p9tty\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\n// TODO: add check\nfunc Run() error { return nil }\n"), 0o600); err != nil {
+		t.Fatalf("write svc.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orcDir, "p1_p9_tty.json"), []byte(`{"project_id":"p1_p9_tty","language":"go","description":"Phase 9 TTY fixture"}`), 0o600); err != nil {
+		t.Fatalf("write oracle: %v", err)
+	}
+
+	humanDir := filepath.Join(tmpRoot, "human_bundle")
+
+	// Export with untrusted sibling --operator-state-dir MUST fail closed.
+	var badExpOut, badExpErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "export", "--out", humanDir, "--benchmarks-dir", indDir, "--operator-state-dir", siblingStateDir}, strings.NewReader(""), &badExpOut, &badExpErr); code != 1 || !strings.Contains(strings.ToLower(badExpErr.String()), "does not match trusted operator state root") {
+		t.Fatalf("expected export with untrusted sibling --operator-state-dir to fail closed, got code=%d stderr=%q", code, badExpErr.String())
+	}
+
+	// Valid export writes manifest into trustedStateDir.
+	var expOut, expErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "export", "--out", humanDir, "--benchmarks-dir", indDir, "--json"}, strings.NewReader(""), &expOut, &expErr); code != 0 {
+		t.Fatalf("export failed: code=%d stderr=%q", code, expErr.String())
+	}
+	var expSum eval.HumanEvalExportSummary
+	if err := json.Unmarshal(expOut.Bytes(), &expSum); err != nil {
+		t.Fatalf("unmarshal export summary: %v", err)
+	}
+	if expSum.BundleID == "" || !strings.HasPrefix(filepath.Clean(expSum.ExportManifestPath), filepath.Clean(trustedStateDir)) {
+		t.Fatalf("expected export manifest under trustedStateDir=%q, got %+v", trustedStateDir, expSum)
+	}
+
+	// Write one valid submission.
+	pktBytes, err := os.ReadFile(filepath.Join(humanDir, "packets", "pkt_p1_p9_tty.json"))
+	if err != nil {
+		t.Fatalf("read packet: %v", err)
+	}
+	var pkt eval.HumanEvalPacket
+	if err := json.Unmarshal(pktBytes, &pkt); err != nil {
+		t.Fatalf("unmarshal packet: %v", err)
+	}
+	accTrue := true
+	sub := eval.HumanEvalSubmission{
+		SchemaVersion:            eval.HumanEvalPacketSchemaVersion,
+		PacketID:                 pkt.PacketID,
+		PacketSHA256:             pkt.PacketSHA256,
+		BlindArmID:               pkt.Arms[0].BlindArmID,
+		EvaluatorType:            "human",
+		EvaluatorID:              "eng_tty_alice",
+		EvaluatedAt:              "2026-12-08T12:00:00Z",
+		CheckedRequirementsTotal: 4,
+		MissedRequirementsCount:  1,
+		Scores: map[string]any{
+			"requirement_omission_relevance": 4,
+			"architecture_tradeoff_quality":  5,
+		},
+		ItemRatings: []eval.HumanEvalItemRating{
+			{
+				ItemRef:       pkt.Arms[0].Items[0].ItemRef,
+				Verdict:       "valid_useful",
+				Useful:        true,
+				Actionable:    true,
+				EvidenceValid: true,
+				Accepted:      &accTrue,
+			},
+		},
+	}
+	subBytes, _ := json.MarshalIndent(sub, "", "  ")
+	if err := os.WriteFile(filepath.Join(humanDir, "submissions", "alice.json"), subBytes, 0o600); err != nil {
+		t.Fatalf("write submission: %v", err)
+	}
+
+	// 1. Non-TTY stdin MUST fail closed immediately and write neither attestation.json nor external receipt.
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return false }
+	defer func() { isInteractiveTerminalHook = prevTTY }()
+
+	var nonTTYOut, nonTTYErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanDir, "--by", "ops-lead"}, strings.NewReader("yes\n"), &nonTTYOut, &nonTTYErr); code != 1 || !strings.Contains(nonTTYErr.String(), "TTY required") {
+		t.Fatalf("expected non-TTY eval human attest to fail closed with TTY required, got code=%d stdout=%q stderr=%q", code, nonTTYOut.String(), nonTTYErr.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(humanDir, "attestation.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("non-TTY attest must NOT write bundle attestation.json")
+	}
+	receiptPath := filepath.Join(trustedStateDir, "human_eval_receipts", expSum.BundleID+".receipt.json")
+	if _, statErr := os.Stat(receiptPath); !os.IsNotExist(statErr) {
+		t.Fatalf("non-TTY attest must NOT write external operator receipt")
+	}
+
+	// 2. TTY stdin with declined confirmation ("no") MUST cancel and write nothing.
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	var declOut, declErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanDir, "--by", "ops-lead"}, strings.NewReader("no\n"), &declOut, &declErr); code != 1 || !strings.Contains(declErr.String(), "cancelled") {
+		t.Fatalf("expected declined TTY attest to cancel with exit 1, got code=%d stderr=%q", code, declErr.String())
+	}
+	if _, statErr := os.Stat(receiptPath); !os.IsNotExist(statErr) {
+		t.Fatalf("declined attest must NOT write external operator receipt")
+	}
+
+	// 3. TTY stdin with untrusted sibling --operator-state-dir MUST fail closed.
+	var badAttOut, badAttErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanDir, "--by", "ops-lead", "--operator-state-dir", siblingStateDir}, strings.NewReader("yes\n"), &badAttOut, &badAttErr); code != 1 || !strings.Contains(strings.ToLower(badAttErr.String()), "does not match trusted operator state root") {
+		t.Fatalf("expected attest with untrusted sibling --operator-state-dir to fail closed, got code=%d stderr=%q", code, badAttErr.String())
+	}
+
+	// 4. Valid TTY confirmation writes BOTH attestation.json and external receipt.
+	var okAttOut, okAttErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanDir, "--by", "ops-lead", "--json"}, strings.NewReader("yes\n"), &okAttOut, &okAttErr); code != 0 {
+		t.Fatalf("valid TTY attest failed: code=%d stdout=%q stderr=%q", code, okAttOut.String(), okAttErr.String())
+	}
+	if _, statErr := os.Stat(receiptPath); statErr != nil {
+		t.Fatalf("expected external operator receipt at %s: %v", receiptPath, statErr)
+	}
+
+	// 5. Import with untrusted sibling --operator-state-dir MUST fail closed.
+	var badImpOut, badImpErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "import", "--dir", humanDir, "--operator-state-dir", siblingStateDir, "--json"}, strings.NewReader(""), &badImpOut, &badImpErr); code != 1 || !strings.Contains(strings.ToLower(badImpErr.String()), "does not match trusted operator state root") {
+		t.Fatalf("expected import with untrusted sibling --operator-state-dir to fail closed, got code=%d stderr=%q", code, badImpErr.String())
+	}
+
+	// 6. Valid import returns all 7 metrics accurately!
+	var okImpOut, okImpErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "import", "--dir", humanDir, "--json"}, strings.NewReader(""), &okImpOut, &okImpErr); code != 0 {
+		t.Fatalf("valid import failed: code=%d stdout=%q stderr=%q", code, okImpOut.String(), okImpErr.String())
+	}
+	var he eval.HumanEvaluationReport
+	if err := json.Unmarshal(okImpOut.Bytes(), &he); err != nil {
+		t.Fatalf("unmarshal HumanEvaluationReport: %v", err)
+	}
+	if !he.UsefulRecommendationPrecisionApplicable || math.Abs(he.UsefulRecommendationPrecision-1.0) > 1e-9 ||
+		!he.MissedRequirementRateApplicable || math.Abs(he.MissedRequirementRate-0.25) > 1e-9 ||
+		!he.ArchitectureInsightQualityApplicable || math.Abs(he.ArchitectureInsightQuality-5.0) > 1e-9 ||
+		!he.FunctionalImprovementValueApplicable || math.Abs(he.FunctionalImprovementValue-4.0) > 1e-9 ||
+		!he.FalsePositiveRateApplicable || math.Abs(he.FalsePositiveRate-0.0) > 1e-9 ||
+		!he.DeveloperAcceptanceRateApplicable || math.Abs(he.DeveloperAcceptanceRate-1.0) > 1e-9 ||
+		he.InterRaterAgreementApplicable {
+		t.Fatalf("unexpected 7-metric CLI import report: %+v", he)
+	}
+
+	// 7. Phase 5 `--human-eval-dir` caller ALSO fails closed on untrusted sibling `--operator-state-dir`
+	//    and on missing external operator receipt (single shared validator)!
+	var badP5SibOut, badP5SibErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "--benchmarks-dir", indDir, "--human-eval-dir", humanDir, "--operator-state-dir", siblingStateDir}, strings.NewReader(""), &badP5SibOut, &badP5SibErr); code != 1 || !strings.Contains(strings.ToLower(badP5SibErr.String()), "does not match trusted operator state root") {
+		t.Fatalf("expected Phase 5 --human-eval-dir with untrusted sibling --operator-state-dir to fail closed, got code=%d stderr=%q", code, badP5SibErr.String())
+	}
+	if err := os.Remove(receiptPath); err != nil {
+		t.Fatalf("remove external receipt: %v", err)
+	}
+	var badP5RecOut, badP5RecErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "--benchmarks-dir", indDir, "--human-eval-dir", humanDir}, strings.NewReader(""), &badP5RecOut, &badP5RecErr); code != 1 || !strings.Contains(strings.ToLower(badP5RecErr.String()), "missing trusted external operator attestation receipt") {
+		t.Fatalf("expected Phase 5 --human-eval-dir with missing external receipt to fail closed, got code=%d stderr=%q", code, badP5RecErr.String())
 	}
 }

@@ -198,7 +198,9 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 	if err != nil {
 		return "", nil, nil, err
 	}
-	disableCommands := effAutonomy == config.AutonomyModeAdvisory
+	disableSuiteCmds := suiteDisableReviewerCommandsFromContext(ctx)
+	suiteCostLedger := suiteCostLedgerFromContext(ctx)
+	disableCommands := effAutonomy == config.AutonomyModeAdvisory || disableSuiteCmds
 	graphEnabled := strings.TrimSpace(sess.GraphContextDenyPolicyDigest) != "" || (sess.Request.UseKnowledgeGraph != nil && *sess.Request.UseKnowledgeGraph)
 	var (
 		sb             *sandbox.Sandbox
@@ -462,6 +464,8 @@ func (rc *roundCoordinator) Reverify(ctx context.Context, req transport.Reverify
 		expectedDenyPolicyDigest: liveDenyDigest,
 		egressPolicyOverride:     egressOverride,
 		coldStartBy:              prepRes.coldStartBy,
+		suiteCostLedger:          suiteCostLedger,
+		disableReviewerCommands:  disableSuiteCmds,
 		attemptID:                attemptID,
 		attemptStart:             attemptStart,
 	}

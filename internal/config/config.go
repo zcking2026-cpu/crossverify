@@ -50,6 +50,8 @@ type DefaultsConfig struct {
 	AllowSameFamily                bool                `yaml:"allow_same_family"`
 	AdaptiveProjectReasoning       *bool               `yaml:"adaptive_project_reasoning,omitempty"`
 	ProjectReasoningBudgetUSD      float64             `yaml:"project_reasoning_budget_usd,omitempty"`
+	DeepImproveDefault             bool                `yaml:"deep_improve_default,omitempty" json:"deep_improve_default,omitempty"`
+	HumanEvalOperatorStateDir      string              `yaml:"human_eval_operator_state_dir,omitempty" json:"human_eval_operator_state_dir,omitempty"`
 }
 
 // BoolPtr returns a newly allocated pointer to v for tri-state YAML config fields.
@@ -321,6 +323,7 @@ func applyDefaults(cfg *Config) []string {
 		// Normalize -0.0 to positive zero so serialization remains clean.
 		cfg.Defaults.ProjectReasoningBudgetUSD = 0
 	}
+	cfg.Defaults.HumanEvalOperatorStateDir = strings.TrimSpace(expandEnvString(cfg.Defaults.HumanEvalOperatorStateDir))
 	for i := range cfg.Models {
 		if cfg.Models[i].Provider == "" {
 			if cfg.Models[i].Engine == "" || cfg.Models[i].Engine == "magpie-api" || cfg.Models[i].Engine == ProviderTypeMagpie {

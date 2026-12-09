@@ -33,6 +33,9 @@ type ConfinedExecOptions struct {
 	Wrapper              []string
 	AllowUnconfined      bool
 	RequireExecutionSafe bool
+	// RawOutputObserver, if non-nil, receives the complete secret-redacted command
+	// output before VerifyExecResult.Output is capped to MaxOutputBytes.
+	RawOutputObserver func(rawOutput string)
 }
 
 type lockedBuffer struct {
@@ -227,7 +230,7 @@ func (s *Sandbox) RunVerifyCommand(ctx context.Context, commandID string) (Verif
 			Reason:    fmt.Sprintf("command_id %q is not in this workspace's trusted allowlist (available: %v)", commandID, s.TrustedCommandIDs()),
 		}, nil
 	}
-	return executeVerifyArgv(ctx, commandID, spec.Cmd, s.root, SanitizeVerifyEnv(os.Environ()), spec.TimeoutSeconds)
+	return executeVerifyArgv(ctx, commandID, spec.Cmd, s.root, SanitizeVerifyEnv(os.Environ()), spec.TimeoutSeconds, nil)
 }
 
 // RunVerifyCommandConfined executes a trusted command inside an isolated staging directory with
@@ -284,7 +287,7 @@ func (s *Sandbox) RunVerifyCommandConfined(ctx context.Context, commandID string
 		argv = slices.Clone(spec.Cmd)
 	}
 
-	res, execErr := executeVerifyArgv(ctx, commandID, argv, stagingDir, env, spec.TimeoutSeconds)
+	res, execErr := executeVerifyArgv(ctx, commandID, argv, stagingDir, env, spec.TimeoutSeconds, opts.RawOutputObserver)
 	if execErr != nil {
 		return VerifyExecResult{}, nil, execErr
 	}
@@ -294,7 +297,7 @@ func (s *Sandbox) RunVerifyCommandConfined(ctx context.Context, commandID string
 	return res, warnings, nil
 }
 
-func executeVerifyArgv(ctx context.Context, commandID string, argv []string, workDir string, env []string, timeoutSeconds int) (VerifyExecResult, error) {
+func executeVerifyArgv(ctx context.Context, commandID string, argv []string, workDir string, env []string, timeoutSeconds int, rawObserver func(string)) (VerifyExecResult, error) {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 		return VerifyExecResult{
 			CommandID: commandID,
@@ -357,6 +360,9 @@ func executeVerifyArgv(ctx context.Context, commandID string, argv []string, wor
 	}
 
 	redactedOut, _ := RedactSecrets(outBuf.String())
+	if rawObserver != nil {
+		rawObserver(redactedOut)
+	}
 	capped, _ := capText(redactedOut, MaxOutputBytes, "output truncated to 32KB head+tail")
 	if timedOut {
 		reason := fmt.Sprintf("command %q timed out after %ds", commandID, timeoutSeconds)

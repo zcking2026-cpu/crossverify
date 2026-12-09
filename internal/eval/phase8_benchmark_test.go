@@ -493,6 +493,10 @@ func TestPhase8ThreeArmComparisonStrictQualificationAndIntersections(t *testing.
 }
 
 func TestPhase8AntiFabricationHumanEvaluationHarness(t *testing.T) {
+	opHome := t.TempDir()
+	t.Setenv("APPDATA", opHome)
+	t.Setenv("HOME", opHome)
+	t.Setenv("USERPROFILE", opHome)
 	// Build a minimal realistic IndependentIntelligenceReport with 3 arms so blinding shuffle can be verified.
 	sampleReport := &IndependentIntelligenceReport{
 		EvaluationMode: EvaluationModeIndependentLiveModelAssisted,

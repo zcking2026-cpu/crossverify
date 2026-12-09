@@ -13,6 +13,7 @@ import (
 
 	"crossverify/internal/collab"
 	"crossverify/internal/config"
+	"crossverify/internal/engine"
 	"crossverify/internal/intel"
 	"crossverify/internal/persistence"
 	"crossverify/internal/prompts"
@@ -171,6 +172,8 @@ type roundLaunchOptions struct {
 	expectedDenyPolicyDigest string
 	egressPolicyOverride     *config.EgressPolicy
 	coldStartBy              map[string]bool
+	suiteCostLedger          *engine.CostLedger
+	disableReviewerCommands  bool
 	attemptID                string
 	attemptStart             time.Time
 }
@@ -475,7 +478,9 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		egressOverride  *config.EgressPolicy
 		graphDenyDigest string
 	)
-	disableCommands := wfPlan.EffectiveAutonomyMode == config.AutonomyModeAdvisory
+	disableSuiteCmds := suiteDisableReviewerCommandsFromContext(ctx)
+	suiteCostLedger := suiteCostLedgerFromContext(ctx)
+	disableCommands := wfPlan.EffectiveAutonomyMode == config.AutonomyModeAdvisory || disableSuiteCmds
 	if useGraph {
 		sb, strictPol, trustedCmds, trustWarnings, err = buildStrictWorkspaceSandboxWithOptions(normWS, req.AuditType, rc.cfg, disableCommands)
 		if err != nil {
@@ -931,6 +936,8 @@ func (rc *roundCoordinator) StartAudit(ctx context.Context, req transport.StartA
 		codeRevHash:              codeRevHash,
 		expectedDenyPolicyDigest: graphDenyDigest,
 		egressPolicyOverride:     egressOverride,
+		suiteCostLedger:          suiteCostLedger,
+		disableReviewerCommands:  disableSuiteCmds,
 		attemptID:                attemptID,
 		attemptStart:             now,
 	}

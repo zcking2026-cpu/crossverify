@@ -1,9 +1,11 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -47,9 +50,52 @@ type intelCoordinator struct {
 
 	hookMu                        sync.RWMutex
 	onAfterInitialBackfillCollect func()
+	onAfterOpportunityIndexRead   func()
 
 	cacheMu        sync.Mutex
 	reasoningCache map[string]cachedReasoningEntry
+
+	oppIndexLocks      session.KeyedMutex
+	oppIndexStoreMu    sync.Mutex
+	oppIndexLockStores map[string]*session.Store
+}
+
+func (ic *intelCoordinator) setOnAfterOpportunityIndexRead(fn func()) {
+	if ic == nil {
+		return
+	}
+	ic.hookMu.Lock()
+	ic.onAfterOpportunityIndexRead = fn
+	ic.hookMu.Unlock()
+}
+
+func (ic *intelCoordinator) runOnAfterOpportunityIndexRead() {
+	if ic == nil {
+		return
+	}
+	ic.hookMu.RLock()
+	fn := ic.onAfterOpportunityIndexRead
+	ic.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (ic *intelCoordinator) opportunityIndexLockStore(dir string) *session.Store {
+	if ic == nil {
+		return session.NewStoreLazy(dir)
+	}
+	ic.oppIndexStoreMu.Lock()
+	defer ic.oppIndexStoreMu.Unlock()
+	if ic.oppIndexLockStores == nil {
+		ic.oppIndexLockStores = map[string]*session.Store{}
+	}
+	if s, ok := ic.oppIndexLockStores[dir]; ok && s != nil {
+		return s
+	}
+	s := session.NewStoreLazy(dir)
+	ic.oppIndexLockStores[dir] = s
+	return s
 }
 
 func (ic *intelCoordinator) setOnAfterInitialBackfillCollect(fn func()) {
@@ -174,13 +220,36 @@ func (ic *intelCoordinator) ProjectWithHost(
 		return nil, err
 	}
 
+	// 4b. Single-point invalid/empty focus boundary guard BEFORE adaptive planning, graph
+	// sync/enrichment, or model dispatch so explicit empty or all-filtered focus_paths NEVER
+	// silently broaden to full-workspace scanning or trigger model calls (Phase 9).
+	var boundaryWarnings []string
+	if normReq.FocusSpecified {
+		switch normReq.Action {
+		case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact, transport.ProjectActionImprove:
+			safeFocus, hadSensitiveFocus := resolveProjectFocusPathsAtBoundary(sb, normReq.FocusPaths)
+			if normReq.ExplicitEmptyFocus || len(safeFocus) == 0 {
+				resp := buildInvalidFocusProjectResponse(pol, normReq, hadSensitiveFocus)
+				applyReasoningExecutionStatus(resp, normReq, true)
+				if normReq.Detail == "compact" {
+					resp = CompactProjectResponse(resp)
+				}
+				return resp, nil
+			}
+			if hadSensitiveFocus {
+				boundaryWarnings = appendUniqueWarnings(boundaryWarnings, "some focus_paths were excluded by sensitive file denylist")
+			}
+			normReq.FocusPaths = safeFocus
+		}
+	}
+
 	// 5. Derive adaptive workflow plan when task_type or objective is provided on analysis actions.
 	var adaptivePlan *types.EffectiveWorkflowPlan
 	switch normReq.Action {
 	case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact:
 		if normReq.TaskType != "" || normReq.Objective != "" {
 			focusPaths := normReq.FocusPaths
-			if len(focusPaths) == 0 {
+			if !normReq.FocusSpecified && len(focusPaths) == 0 {
 				focusPaths = normReq.TargetPaths
 			}
 			opAutonomy := ""
@@ -252,6 +321,9 @@ func (ic *intelCoordinator) ProjectWithHost(
 		resp.WorkflowPlan = &planCopy
 	}
 	if resp != nil {
+		if len(boundaryWarnings) > 0 {
+			resp.Warnings = appendUniqueWarnings(resp.Warnings, boundaryWarnings...)
+		}
 		switch normReq.Action {
 		case transport.ProjectActionUnderstand, transport.ProjectActionDiscover, transport.ProjectActionImpact, transport.ProjectActionImprove:
 			resp.DeveloperSummary = buildProjectDeveloperSummary(resp)
@@ -259,11 +331,189 @@ func (ic *intelCoordinator) ProjectWithHost(
 				applyUnderstandingTallyToDeveloperSummary(resp.DeveloperSummary, tallyUnderstandingClaims(*resp.Understanding))
 			}
 		}
+		applyReasoningExecutionStatus(resp, normReq, false)
 	}
 	if normReq.Detail == "compact" {
 		resp = CompactProjectResponse(resp)
 	}
 	return resp, nil
+}
+
+// ImproveModeResolution summarizes how Deep Improvement Mode was resolved for action="improve"
+// using conflict-first precedence shared by both orchestrator and CLI progress reporting.
+type ImproveModeResolution struct {
+	Enabled      bool
+	TriggerMode  string // "explicit_model" | "adaptive" | "operator_default" | "static_only"
+	SkipReason   string // non-empty when !Enabled
+	ExplicitDeep bool   // true when enabled via deep_mode=true or operator defaults.deep_improve_default=true
+}
+
+// ResolveImproveMode resolves Deep Improvement execution mode for action="improve" with exact
+// conflict-first precedence:
+//  1. Conflicting flags (deep_mode=true + disable_model=true, or use_model=true + disable_model=true) return an error.
+//  2. Explicit caller disable (disable_model=true, use_model=false, or adaptive_reasoning=false) forces Static Only, overriding defaults.deep_improve_default=true.
+//  3. Explicit deep_mode=false (req.IsDeepModeExplicitFalse()) forces Static Only, overriding defaults.deep_improve_default=true.
+//  4. Explicit deep_mode=true enables Deep Improvement.
+//  5. Preserved affirmative aliases when deep_mode is omitted (!req.DeepModeSet): use_model=true or adaptive_reasoning=true.
+//  6. Operator opt-in cfg.Defaults.DeepImproveDefault=true enables Deep Improvement.
+//  7. Default: $0 Static Only (static_continuous_improvement_scan).
+func ResolveImproveMode(req transport.ProjectRequest, cfg *config.Config) (ImproveModeResolution, error) {
+	if req.UseModel && req.DisableModel {
+		return ImproveModeResolution{}, errors.New("use_model=true and disable_model=true cannot both be set")
+	}
+	if req.DeepMode && req.DisableModel {
+		return ImproveModeResolution{}, errors.New("deep_mode=true and disable_model=true cannot both be set")
+	}
+	if req.DisableModel || req.IsUseModelExplicitFalse() || (req.AdaptiveReasoning != nil && !*req.AdaptiveReasoning) {
+		return ImproveModeResolution{
+			Enabled:     false,
+			TriggerMode: "static_only",
+			SkipReason:  "disabled_by_caller",
+		}, nil
+	}
+	if req.IsDeepModeExplicitFalse() {
+		return ImproveModeResolution{
+			Enabled:     false,
+			TriggerMode: "static_only",
+			SkipReason:  "deep_mode_disabled",
+		}, nil
+	}
+	if req.DeepMode {
+		return ImproveModeResolution{
+			Enabled:      true,
+			TriggerMode:  "explicit_model",
+			ExplicitDeep: true,
+		}, nil
+	}
+	if !req.DeepModeSet {
+		if req.UseModel {
+			return ImproveModeResolution{
+				Enabled:     true,
+				TriggerMode: "explicit_model",
+			}, nil
+		}
+		if req.AdaptiveReasoning != nil && *req.AdaptiveReasoning {
+			return ImproveModeResolution{
+				Enabled:     true,
+				TriggerMode: "adaptive",
+			}, nil
+		}
+	}
+	if cfg != nil && cfg.Defaults.DeepImproveDefault {
+		return ImproveModeResolution{
+			Enabled:      true,
+			TriggerMode:  "operator_default",
+			ExplicitDeep: true,
+		}, nil
+	}
+	return ImproveModeResolution{
+		Enabled:     false,
+		TriggerMode: "static_only",
+		SkipReason:  "static_continuous_improvement_scan",
+	}, nil
+}
+
+func resolveProjectFocusPathsAtBoundary(sb *sandbox.Sandbox, rawPaths []string) (safePaths []string, hadSensitive bool) {
+	if len(rawPaths) == 0 {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(rawPaths))
+	for _, raw := range rawPaths {
+		cand := intel.ParseCitationPath(raw)
+		if cand == "" {
+			continue
+		}
+		var norm string
+		if sb != nil {
+			_, relSlash, _, err := pathutil.ResolveWorkspacePath(cand, sb.Root(), true)
+			if err != nil {
+				continue
+			}
+			norm = strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(relSlash), "\\", "/")), "./")
+			if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+				continue
+			}
+			if sb.IsSensitivePath(norm) {
+				hadSensitive = true
+				continue
+			}
+		} else {
+			norm = strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(cand), "\\", "/")), "./")
+			if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+				continue
+			}
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		safePaths = append(safePaths, norm)
+	}
+	sort.Strings(safePaths)
+	return safePaths, hadSensitive
+}
+
+func buildInvalidFocusProjectResponse(
+	pol *config.ResolvedWorkspacePolicy,
+	req transport.ProjectRequest,
+	hadSensitive bool,
+) *transport.ProjectResponse {
+	now := time.Now().UTC()
+	warn := "focus_paths was explicitly empty or filtered out by workspace/deny policy; skipped workspace broadening and model calls"
+	if req.ExplicitEmptyFocus {
+		warn = "explicit empty focus_paths provided; skipped workspace broadening and model calls"
+	} else if hadSensitive {
+		warn = "all specified focus_paths were filtered out by sensitive/deny policy; skipped workspace broadening and model calls"
+	}
+	trace := []types.ReasoningLayerRecord{
+		{Layer: "static_graph", Status: "skipped", Reason: "focus_invalid_or_empty"},
+		{Layer: "model_reasoning", Status: "skipped", Reason: "focus_invalid_or_empty"},
+	}
+	resp := &transport.ProjectResponse{
+		Action:         req.Action,
+		WorkspaceHash:  pol.WorkspaceHash,
+		ReasoningTrace: trace,
+		Warnings:       []string{warn},
+		NextAction:     "Provide valid in-workspace, non-denied paths in focus_paths (or omit focus_paths for full-workspace analysis).",
+	}
+	switch req.Action {
+	case transport.ProjectActionUnderstand:
+		resp.Understanding = &types.ProjectUnderstanding{
+			WorkspaceHash:  pol.WorkspaceHash,
+			PurposeSummary: "Focus scope was explicitly empty or filtered out; no workspace files were scanned.",
+			BusinessWorkflows: &types.BusinessWorkflowMap{
+				CoverageIncomplete: true,
+				ScannedFileCount:   0,
+				ScanCoverage: &types.WorkflowScanCoverage{
+					FocusInvalidOrEmpty: true,
+				},
+				Warnings: []string{warn},
+			},
+			Warnings:    []string{warn},
+			GeneratedAt: now,
+		}
+	case transport.ProjectActionDiscover:
+		resp.DiscoverySummary = &types.DiscoveryRankingSummary{}
+	case transport.ProjectActionImpact:
+		resp.Impact = &types.SystemImpactReport{
+			WorkspaceHash:  pol.WorkspaceHash,
+			ProposedChange: req.ProposedChange,
+			Warnings:       []string{warn},
+			GeneratedAt:    now,
+		}
+	case transport.ProjectActionImprove:
+		resp.Improvement = &types.ImprovementReport{
+			WorkspaceHash:    pol.WorkspaceHash,
+			ReadOnly:         true,
+			AdvisoryOnly:     true,
+			RankingSummary:   &types.DiscoveryRankingSummary{},
+			DeepModeExecuted: false,
+			Warnings:         []string{warn},
+			GeneratedAt:      now,
+		}
+	}
+	resp.DeveloperSummary = buildProjectDeveloperSummary(resp)
+	return resp
 }
 
 func (ic *intelCoordinator) syncGraphInMemory(
@@ -1002,6 +1252,9 @@ func (ic *intelCoordinator) projectDiscover(
 	_, _, highBlast := intel.EstimateStaticScopeBlastRadius(sb, graph, req.FocusPaths)
 	policy := ic.resolveReasoningPolicy(req, explicitReasoningDepth, adaptivePlan, highBlast)
 	if !policy.ShouldUseModel {
+		if perr := ic.persistDiscoveryOpportunityIndex(pol, sb, dRes); perr != nil {
+			resp.Warnings = appendUniqueWarnings(resp.Warnings, fmt.Sprintf("persist static opportunity classification index failed: %v", perr))
+		}
 		resp.ReasoningTrace = []types.ReasoningLayerRecord{
 			{Layer: "static_graph", Status: "executed", DurationMs: staticDurMs},
 			{Layer: "model_reasoning", Status: "skipped", Reason: policy.SkipReason},
@@ -1015,6 +1268,9 @@ func (ic *intelCoordinator) projectDiscover(
 		if !policy.AllowDegrade || ctx.Err() != nil {
 			return nil, merr
 		}
+		if perr := ic.persistDiscoveryOpportunityIndex(pol, sb, dRes); perr != nil {
+			resp.Warnings = appendUniqueWarnings(resp.Warnings, fmt.Sprintf("persist static opportunity classification index failed: %v", perr))
+		}
 		staticCount := len(dRes.Opportunities) + len(dRes.EvolutionRisks)
 		degSummary, degLayers, degWarn := buildAdaptiveDegradedSummary(req, policy, staticDurMs, staticCount, limiter.Used(), merr)
 		resp.ModelReasoning = degSummary
@@ -1027,6 +1283,12 @@ func (ic *intelCoordinator) projectDiscover(
 	if mSummary != nil {
 		mSummary.ExecutedLayers = prependStaticReasoningLayer(staticDurMs, mSummary.ExecutedLayers)
 		resp.ReasoningTrace = types.CloneReasoningLayerRecords(mSummary.ExecutedLayers)
+	}
+	if perr := ic.persistDiscoveryOpportunityIndex(pol, sb, merged); perr != nil {
+		if hasNonStaticDiscoveryOpportunityIDs(dRes, merged) {
+			return nil, fmt.Errorf("persist discovery opportunity classification index: %w", perr)
+		}
+		resp.Warnings = appendUniqueWarnings(resp.Warnings, fmt.Sprintf("persist discovery opportunity classification index failed: %v", perr))
 	}
 	resp.Opportunities = merged.Opportunities
 	resp.EvolutionRisks = merged.EvolutionRisks
@@ -1160,18 +1422,33 @@ func (ic *intelCoordinator) projectImprove(
 		rep.KnowledgeQuality.UnimplementedBaselineRequirements = types.CloneStringSlice(csi.unimplementedBaselineReqs)
 		rep = mergeAndFinalizeImprovementItems(sb, rep, csi.baselineDriftItems, opts)
 	}
+	applyDecisionFeedbackToDirectImproveItems(&rep, csi.rejectionMemory, csi.acceptedMemory)
 	staticDurMs := time.Since(staticStart).Milliseconds()
 	warnings = appendUniqueWarnings(warnings, rep.Warnings...)
 
-	explicitDisabled := req.DisableModel || req.IsUseModelExplicitFalse() || (req.AdaptiveReasoning != nil && !*req.AdaptiveReasoning)
-	explicitOptIn := req.DeepMode || req.UseModel || (req.AdaptiveReasoning != nil && *req.AdaptiveReasoning)
-	if explicitOptIn && !explicitDisabled {
-		return ic.runDeepImprovementMode(ctx, pol, sb, graph, csi, rep, req, hostClientName, staticDurMs, warnings, onProgress)
+	modeRes, merr := ResolveImproveMode(req, ic.cfg)
+	if merr != nil {
+		return nil, merr
+	}
+	if modeRes.Enabled {
+		deepResp, derr := ic.runDeepImprovementMode(ctx, pol, sb, graph, csi, rep, req, modeRes, hostClientName, staticDurMs, warnings, onProgress)
+		if derr != nil {
+			return nil, derr
+		}
+		if deepResp != nil && deepResp.Improvement != nil && deepResp.Improvement.DeepModeExecuted {
+			if perr := ic.persistImprovementOpportunityIndex(pol, sb, *deepResp.Improvement, nil); perr != nil {
+				if hasNonStaticImprovementOpportunityIDs(rep, *deepResp.Improvement) {
+					return nil, fmt.Errorf("persist deep improvement opportunity classification index: %w", perr)
+				}
+				deepResp.Warnings = appendUniqueWarnings(deepResp.Warnings, fmt.Sprintf("persist deep improvement opportunity classification index failed: %v", perr))
+			}
+		}
+		return deepResp, nil
 	}
 
-	skipReason := "static_continuous_improvement_scan"
-	if explicitDisabled {
-		skipReason = "disabled_by_caller"
+	skipReason := modeRes.SkipReason
+	if skipReason == "" {
+		skipReason = "static_continuous_improvement_scan"
 	}
 	rep.DeepModeExecuted = false
 	summary := intel.SummarizeGraph(graph)
@@ -3545,7 +3822,29 @@ func CompactProjectResponse(resp *transport.ProjectResponse) *transport.ProjectR
 		} else if imp.SuppressedRecommendations != nil {
 			imp.SuppressedRecommendations = append([]types.SuppressedRecommendation(nil), imp.SuppressedRecommendations...)
 		}
+		if len(imp.FilteredOpportunities) > 8 {
+			imp.FilteredOpportunities = types.CloneFilteredOpportunityDecisions(imp.FilteredOpportunities[:8])
+			truncated = true
+		} else if imp.FilteredOpportunities != nil {
+			imp.FilteredOpportunities = types.CloneFilteredOpportunityDecisions(imp.FilteredOpportunities)
+		}
+		if imp.RankingSummary != nil {
+			rs := types.CloneDiscoveryRankingSummary(imp.RankingSummary)
+			if len(rs.FilteredOpportunities) > 8 {
+				rs.FilteredOpportunities = rs.FilteredOpportunities[:8]
+				truncated = true
+			}
+			imp.RankingSummary = rs
+		}
 		out.Improvement = &imp
+	}
+	if out.DiscoverySummary != nil {
+		ds := types.CloneDiscoveryRankingSummary(out.DiscoverySummary)
+		if len(ds.FilteredOpportunities) > 8 {
+			ds.FilteredOpportunities = ds.FilteredOpportunities[:8]
+			truncated = true
+		}
+		out.DiscoverySummary = ds
 	}
 	if resp.DeveloperSummary != nil {
 		ds := types.CloneEngineeringSummary(resp.DeveloperSummary)
@@ -4539,4 +4838,637 @@ func collectPurgedDeniedPaths(sb *sandbox.Sandbox, g *types.ProjectKnowledgeGrap
 	}
 	sort.Strings(out)
 	return out
+}
+
+const (
+	opportunityIndexDirName    = "opportunity_index"
+	opportunityIndexSchemaVer  = 1
+	opportunityIndexMaxEntries = 500
+)
+
+// opportunityClassificationEntry stores strictly structured, server-owned opportunity
+// classification metadata without unverified free-text prose (Phase 9 F-003, INV-10).
+type opportunityClassificationEntry struct {
+	ID            string                     `json:"id"`
+	CanonicalID   string                     `json:"canonical_id"`
+	Bucket        types.RecommendationBucket `json:"bucket"`
+	EvidenceFiles []string                   `json:"evidence_files,omitempty"`
+	UpdatedAt     time.Time                  `json:"updated_at"`
+}
+
+type opportunityClassificationIndex struct {
+	SchemaVersion int                                       `json:"schema_version"`
+	WorkspaceHash string                                    `json:"workspace_hash"`
+	Entries       map[string]opportunityClassificationEntry `json:"entries"`
+	UpdatedAt     time.Time                                 `json:"updated_at"`
+}
+
+func isWindowsTransientOpportunityFileErr(err error) bool {
+	if runtime.GOOS != "windows" || err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	// Win32 ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32) during concurrent atomic replace.
+	return errno == 5 || errno == 32
+}
+
+func readOpportunityIndexFileArtifactFree(target string) ([]byte, error) {
+	const maxAttempts = 16
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		raw, err := os.ReadFile(target)
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+		if !isWindowsTransientOpportunityFileErr(err) || attempt == maxAttempts-1 {
+			break
+		}
+		delay := time.Duration(attempt+1) * 4 * time.Millisecond
+		if delay > 25*time.Millisecond {
+			delay = 25 * time.Millisecond
+		}
+		time.Sleep(delay)
+	}
+	return nil, lastErr
+}
+
+func opportunityIndexFilePath(sessionsDir, wsHash string) (string, string, error) {
+	sessionsDir = strings.TrimSpace(sessionsDir)
+	wsHash = strings.TrimSpace(wsHash)
+	if sessionsDir == "" {
+		return "", "", errors.New("sessions directory is empty")
+	}
+	if err := session.ValidateWorkspaceHash(wsHash); err != nil {
+		return "", "", err
+	}
+	dir := filepath.Join(sessionsDir, opportunityIndexDirName)
+	return dir, filepath.Join(dir, wsHash+".json"), nil
+}
+
+func sanitizeOpportunityEvidenceFiles(sb *sandbox.Sandbox, refs []string) []string {
+	norm := extractNormalizedCitationPaths(refs)
+	if len(norm) == 0 || sb == nil {
+		return norm
+	}
+	out := make([]string, 0, len(norm))
+	for _, p := range norm {
+		if sb.IsSensitivePath(p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func resolveDiscoveryOpportunityBucket(opp types.DiscoveryOpportunity) types.RecommendationBucket {
+	if b := types.NormalizeRecommendationBucket(string(opp.Bucket)); b != "" {
+		return b
+	}
+	if opp.EvolutionCategory != "" || opp.ActionTier == types.ActionTierSpeculativeIdea {
+		return types.BucketSpeculativeIdea
+	}
+	if opp.Perspective == types.PerspectiveProductOpportunities {
+		return types.BucketProductOpportunity
+	}
+	if opp.ActionTier == types.ActionTierMandatoryCorrection {
+		return types.BucketMandatoryCorrection
+	}
+	return types.BucketValuableImprovement
+}
+
+func stricterRecommendationBucket(a, b types.RecommendationBucket) types.RecommendationBucket {
+	na := types.NormalizeRecommendationBucket(string(a))
+	nb := types.NormalizeRecommendationBucket(string(b))
+	if na == "" {
+		return nb
+	}
+	if nb == "" {
+		return na
+	}
+	aOpt := isOptionalRecommendationBucket(na)
+	bOpt := isOptionalRecommendationBucket(nb)
+	if aOpt && !bOpt {
+		return na
+	}
+	if bOpt && !aOpt {
+		return nb
+	}
+	if aOpt && bOpt {
+		if na == types.BucketProductOpportunity {
+			return na
+		}
+		return nb
+	}
+	return nb
+}
+
+func mergeOpportunityIndexEntries(existing, incoming opportunityClassificationEntry) opportunityClassificationEntry {
+	id := strings.TrimSpace(incoming.ID)
+	if id == "" {
+		id = strings.TrimSpace(existing.ID)
+	}
+	canon := strings.TrimSpace(incoming.CanonicalID)
+	if canon == "" {
+		canon = canonicalOpportunityID(id)
+	}
+	bucket := stricterRecommendationBucket(existing.Bucket, incoming.Bucket)
+	files := unionSortedScopeFiles(existing.EvidenceFiles, incoming.EvidenceFiles)
+	updatedAt := incoming.UpdatedAt
+	if updatedAt.IsZero() || existing.UpdatedAt.After(updatedAt) {
+		updatedAt = existing.UpdatedAt
+	}
+	return opportunityClassificationEntry{
+		ID:            id,
+		CanonicalID:   canon,
+		Bucket:        bucket,
+		EvidenceFiles: files,
+		UpdatedAt:     updatedAt,
+	}
+}
+
+func persistWorkspaceOpportunityIndexLocked(
+	inProcLocks *session.KeyedMutex,
+	lockStore *session.Store,
+	onAfterRead func(),
+	sessionsDir string,
+	wsHash string,
+	entries []opportunityClassificationEntry,
+) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	validEntries := make([]opportunityClassificationEntry, 0, len(entries))
+	for _, e := range entries {
+		e.ID = strings.TrimSpace(e.ID)
+		e.CanonicalID = canonicalOpportunityID(e.ID)
+		e.Bucket = types.NormalizeRecommendationBucket(string(e.Bucket))
+		if e.ID == "" || e.CanonicalID == "" || e.Bucket == "" {
+			continue
+		}
+		if e.UpdatedAt.IsZero() {
+			e.UpdatedAt = now
+		}
+		validEntries = append(validEntries, e)
+	}
+	if len(validEntries) == 0 {
+		return nil
+	}
+	dir, target, err := opportunityIndexFilePath(sessionsDir, wsHash)
+	if err != nil {
+		return err
+	}
+
+	if inProcLocks != nil {
+		unlock := inProcLocks.Lock(target)
+		defer unlock()
+	}
+
+	if fi, lerr := os.Lstat(dir); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink opportunity index directory %s", dir)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("opportunity index path %s is not a directory", dir)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return fmt.Errorf("stat opportunity index directory %s: %w", dir, lerr)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create opportunity index directory %s: %w", dir, err)
+	}
+	if fi, lerr := os.Lstat(dir); lerr != nil {
+		return fmt.Errorf("verify opportunity index directory %s: %w", dir, lerr)
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("opportunity index path %s is invalid", dir)
+	}
+
+	lockPath := filepath.Join(dir, wsHash+".lock")
+	if fi, lerr := os.Lstat(lockPath); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink opportunity index lock file %s", lockPath)
+	}
+	if fi, lerr := os.Lstat(target); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink opportunity index file %s", target)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("opportunity index file %s is a directory", target)
+		}
+	} else if errors.Is(lerr, os.ErrNotExist) {
+		// Atomically seed an empty index file so session.Store.WithAuditLock can
+		// acquire the OS cross-process file lock on <dir>/<wsHash>.lock cleanly.
+		seedFile, serr := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if serr != nil && !errors.Is(serr, os.ErrExist) {
+			return fmt.Errorf("seed opportunity index file %s: %w", target, serr)
+		}
+		if serr == nil {
+			if cerr := seedFile.Close(); cerr != nil {
+				return fmt.Errorf("close seeded opportunity index file %s: %w", target, cerr)
+			}
+		}
+	} else {
+		return fmt.Errorf("stat opportunity index file %s: %w", target, lerr)
+	}
+
+	if lockStore == nil {
+		lockStore = session.NewStoreLazy(dir)
+	}
+	return lockStore.WithAuditLock(wsHash, func() error {
+		if fi, lerr := os.Lstat(target); lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing symlink opportunity index file %s", target)
+			}
+			if fi.IsDir() {
+				return fmt.Errorf("opportunity index file %s is a directory", target)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("stat opportunity index file %s: %w", target, lerr)
+		}
+
+		idx := opportunityClassificationIndex{
+			SchemaVersion: opportunityIndexSchemaVer,
+			WorkspaceHash: wsHash,
+			Entries:       map[string]opportunityClassificationEntry{},
+			UpdatedAt:     now,
+		}
+		raw, rerr := readOpportunityIndexFileArtifactFree(target)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("read opportunity index %s: %w", target, rerr)
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			var prev opportunityClassificationIndex
+			if uerr := json.Unmarshal(raw, &prev); uerr != nil {
+				return fmt.Errorf("parse opportunity index %s: %w", target, uerr)
+			}
+			if prev.SchemaVersion != opportunityIndexSchemaVer {
+				return fmt.Errorf("unsupported opportunity index schema_version %d (want %d)", prev.SchemaVersion, opportunityIndexSchemaVer)
+			}
+			if prev.WorkspaceHash != wsHash {
+				return fmt.Errorf("opportunity index workspace_hash mismatch: got %q, want %q", prev.WorkspaceHash, wsHash)
+			}
+			if len(prev.Entries) > 0 {
+				idx.Entries = prev.Entries
+			}
+		}
+		if onAfterRead != nil {
+			onAfterRead()
+		}
+
+		for _, e := range validEntries {
+			if prev, ok := idx.Entries[e.CanonicalID]; ok {
+				idx.Entries[e.CanonicalID] = mergeOpportunityIndexEntries(prev, e)
+			} else {
+				idx.Entries[e.CanonicalID] = e
+			}
+		}
+
+		// Retain optional product/speculative classifications permanently so bounded eviction
+		// can never discard an already-issued optional opportunity's opt-in requirement (F-003).
+		type keyTime struct {
+			key string
+			ts  time.Time
+		}
+		nonOptional := make([]keyTime, 0, len(idx.Entries))
+		for k, v := range idx.Entries {
+			if isOptionalRecommendationBucket(v.Bucket) {
+				continue
+			}
+			nonOptional = append(nonOptional, keyTime{key: k, ts: v.UpdatedAt})
+		}
+		if len(nonOptional) > opportunityIndexMaxEntries {
+			sort.Slice(nonOptional, func(i, j int) bool {
+				if !nonOptional[i].ts.Equal(nonOptional[j].ts) {
+					return nonOptional[i].ts.Before(nonOptional[j].ts)
+				}
+				return nonOptional[i].key < nonOptional[j].key
+			})
+			evictCount := len(nonOptional) - opportunityIndexMaxEntries
+			for i := 0; i < evictCount; i++ {
+				delete(idx.Entries, nonOptional[i].key)
+			}
+		}
+
+		idx.UpdatedAt = time.Now().UTC()
+		payload, merr := json.Marshal(idx)
+		if merr != nil {
+			return fmt.Errorf("marshal opportunity index %s: %w", wsHash, merr)
+		}
+		tmp, cerr := os.CreateTemp(dir, wsHash+".*.tmp")
+		if cerr != nil {
+			return fmt.Errorf("create temp opportunity index file: %w", cerr)
+		}
+		tmpName := tmp.Name()
+		if err := tmp.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("chmod temp opportunity index file: %w", err)
+		}
+		if _, werr := tmp.Write(payload); werr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("write temp opportunity index file: %w", werr)
+		}
+		if serr := tmp.Sync(); serr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("sync temp opportunity index file: %w", serr)
+		}
+		if cerr := tmp.Close(); cerr != nil {
+			_ = os.Remove(tmpName)
+			return fmt.Errorf("close temp opportunity index file: %w", cerr)
+		}
+		var renameErr error
+		for attempt := 0; attempt < 20; attempt++ {
+			renameErr = os.Rename(tmpName, target)
+			if renameErr == nil {
+				return nil
+			}
+			if runtime.GOOS != "windows" {
+				break
+			}
+			delay := time.Duration(attempt+1) * 5 * time.Millisecond
+			if delay > 25*time.Millisecond {
+				delay = 25 * time.Millisecond
+			}
+			time.Sleep(delay)
+		}
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replace opportunity index %s: %w", target, renameErr)
+	})
+}
+
+func persistWorkspaceOpportunityIndex(
+	sessionsDir string,
+	wsHash string,
+	entries []opportunityClassificationEntry,
+) error {
+	return persistWorkspaceOpportunityIndexLocked(nil, nil, nil, sessionsDir, wsHash, entries)
+}
+
+func (ic *intelCoordinator) persistWorkspaceOpportunityIndex(
+	wsHash string,
+	entries []opportunityClassificationEntry,
+) error {
+	sessionsDir := ic.effectiveSessionsDir()
+	dir, _, err := opportunityIndexFilePath(sessionsDir, wsHash)
+	if err != nil {
+		return err
+	}
+	var inProcLocks *session.KeyedMutex
+	var onAfterRead func()
+	if ic != nil {
+		inProcLocks = &ic.oppIndexLocks
+		onAfterRead = ic.runOnAfterOpportunityIndexRead
+	}
+	return persistWorkspaceOpportunityIndexLocked(
+		inProcLocks,
+		ic.opportunityIndexLockStore(dir),
+		onAfterRead,
+		sessionsDir,
+		wsHash,
+		entries,
+	)
+}
+
+func loadOpportunityClassificationEntry(
+	sessionsDir string,
+	wsHash string,
+	sourceOppID string,
+	sb *sandbox.Sandbox,
+) resolvedOpportunitySource {
+	sourceOppID = strings.TrimSpace(sourceOppID)
+	if sourceOppID == "" {
+		return resolvedOpportunitySource{}
+	}
+	dir, target, err := opportunityIndexFilePath(sessionsDir, wsHash)
+	if err != nil {
+		return resolvedOpportunitySource{}
+	}
+
+	if fi, lerr := os.Lstat(dir); lerr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return resolvedOpportunitySource{}
+	}
+	if fi, lerr := os.Lstat(target); lerr != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return resolvedOpportunitySource{}
+	}
+	raw, rerr := readOpportunityIndexFileArtifactFree(target)
+	if rerr != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return resolvedOpportunitySource{}
+	}
+	var idx opportunityClassificationIndex
+	if json.Unmarshal(raw, &idx) != nil ||
+		idx.SchemaVersion != opportunityIndexSchemaVer ||
+		idx.WorkspaceHash != wsHash ||
+		len(idx.Entries) == 0 {
+		return resolvedOpportunitySource{}
+	}
+
+	canon := canonicalOpportunityID(sourceOppID)
+	if entry, ok := idx.Entries[canon]; ok {
+		if b := types.NormalizeRecommendationBucket(string(entry.Bucket)); b != "" {
+			return resolvedOpportunitySource{
+				Found:       true,
+				CanonicalID: entry.ID,
+				Bucket:      b,
+				ScopeFiles:  sanitizeOpportunityEvidenceFiles(sb, entry.EvidenceFiles),
+			}
+		}
+	}
+	for _, entry := range idx.Entries {
+		if opportunityIDsMatch(entry.ID, sourceOppID) || opportunityIDsMatch(entry.CanonicalID, sourceOppID) {
+			if b := types.NormalizeRecommendationBucket(string(entry.Bucket)); b != "" {
+				return resolvedOpportunitySource{
+					Found:       true,
+					CanonicalID: entry.ID,
+					Bucket:      b,
+					ScopeFiles:  sanitizeOpportunityEvidenceFiles(sb, entry.EvidenceFiles),
+				}
+			}
+		}
+	}
+	return resolvedOpportunitySource{}
+}
+
+func collectDiscoveryBucketsByCanonID(res intel.DiscoverResult) map[string]types.RecommendationBucket {
+	out := map[string]types.RecommendationBucket{}
+	add := func(id string, b types.RecommendationBucket) {
+		canon := canonicalOpportunityID(id)
+		if canon == "" {
+			return
+		}
+		out[canon] = stricterRecommendationBucket(out[canon], b)
+	}
+	for _, list := range [][]types.DiscoveryOpportunity{
+		res.Opportunities,
+		res.PreCapOpportunities,
+		res.EvolutionRisks,
+		res.PreCapEvolutionRisks,
+	} {
+		for _, opp := range list {
+			add(opp.ID, resolveDiscoveryOpportunityBucket(opp))
+		}
+	}
+	if res.Summary != nil {
+		for _, dec := range res.Summary.FilteredOpportunities {
+			add(dec.ID, inferFilteredOpportunityBucket(dec))
+		}
+	}
+	return out
+}
+
+func hasNonStaticDiscoveryOpportunityIDs(staticRes, mergedRes intel.DiscoverResult) bool {
+	staticMap := collectDiscoveryBucketsByCanonID(staticRes)
+	mergedMap := collectDiscoveryBucketsByCanonID(mergedRes)
+	for canon, mb := range mergedMap {
+		sb, ok := staticMap[canon]
+		if !ok {
+			return true
+		}
+		if isOptionalRecommendationBucket(mb) && !isOptionalRecommendationBucket(sb) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectImprovementBucketsByCanonID(rep types.ImprovementReport) map[string]types.RecommendationBucket {
+	out := map[string]types.RecommendationBucket{}
+	add := func(id string, b types.RecommendationBucket) {
+		canon := canonicalOpportunityID(id)
+		if canon == "" {
+			return
+		}
+		out[canon] = stricterRecommendationBucket(out[canon], b)
+	}
+	for _, it := range rep.Items {
+		add(it.ID, effectiveImprovementBucket(it))
+	}
+	for _, dec := range rep.FilteredOpportunities {
+		add(dec.ID, inferFilteredOpportunityBucket(dec))
+	}
+	if rep.RankingSummary != nil {
+		for _, dec := range rep.RankingSummary.FilteredOpportunities {
+			add(dec.ID, inferFilteredOpportunityBucket(dec))
+		}
+	}
+	return out
+}
+
+func hasNonStaticImprovementOpportunityIDs(staticRep, finalRep types.ImprovementReport) bool {
+	staticMap := collectImprovementBucketsByCanonID(staticRep)
+	finalMap := collectImprovementBucketsByCanonID(finalRep)
+	for canon, fb := range finalMap {
+		sb, ok := staticMap[canon]
+		if !ok {
+			return true
+		}
+		if isOptionalRecommendationBucket(fb) && !isOptionalRecommendationBucket(sb) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ic *intelCoordinator) persistDiscoveryOpportunityIndex(
+	pol *config.ResolvedWorkspacePolicy,
+	sb *sandbox.Sandbox,
+	res intel.DiscoverResult,
+) error {
+	if ic == nil || pol == nil || strings.TrimSpace(pol.WorkspaceHash) == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	var entries []opportunityClassificationEntry
+	for _, list := range [][]types.DiscoveryOpportunity{
+		res.Opportunities,
+		res.PreCapOpportunities,
+		res.EvolutionRisks,
+		res.PreCapEvolutionRisks,
+	} {
+		for _, opp := range list {
+			id := strings.TrimSpace(opp.ID)
+			if id == "" {
+				continue
+			}
+			entries = append(entries, opportunityClassificationEntry{
+				ID:            id,
+				CanonicalID:   canonicalOpportunityID(id),
+				Bucket:        resolveDiscoveryOpportunityBucket(opp),
+				EvidenceFiles: sanitizeOpportunityEvidenceFiles(sb, opp.EvidenceRefs),
+				UpdatedAt:     now,
+			})
+		}
+	}
+	if res.Summary != nil {
+		for _, dec := range res.Summary.FilteredOpportunities {
+			id := strings.TrimSpace(dec.ID)
+			if id == "" {
+				continue
+			}
+			entries = append(entries, opportunityClassificationEntry{
+				ID:            id,
+				CanonicalID:   canonicalOpportunityID(id),
+				Bucket:        inferFilteredOpportunityBucket(dec),
+				EvidenceFiles: sanitizeOpportunityEvidenceFiles(sb, dec.OverlappingRefs),
+				UpdatedAt:     now,
+			})
+		}
+	}
+	return ic.persistWorkspaceOpportunityIndex(pol.WorkspaceHash, entries)
+}
+
+func (ic *intelCoordinator) persistImprovementOpportunityIndex(
+	pol *config.ResolvedWorkspacePolicy,
+	sb *sandbox.Sandbox,
+	rep types.ImprovementReport,
+	knownProposals map[string]types.DiscoveryOpportunity,
+) error {
+	if ic == nil || pol == nil || strings.TrimSpace(pol.WorkspaceHash) == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	var entries []opportunityClassificationEntry
+	for _, it := range rep.Items {
+		id := strings.TrimSpace(it.ID)
+		if id == "" {
+			continue
+		}
+		entries = append(entries, opportunityClassificationEntry{
+			ID:            id,
+			CanonicalID:   canonicalOpportunityID(id),
+			Bucket:        effectiveImprovementBucket(it),
+			EvidenceFiles: sanitizeOpportunityEvidenceFiles(sb, it.EvidenceRefs),
+			UpdatedAt:     now,
+		})
+	}
+	addFiltered := func(list []types.FilteredOpportunityDecision) {
+		for _, dec := range list {
+			id := strings.TrimSpace(dec.ID)
+			if id == "" {
+				continue
+			}
+			refs := slices.Clone(dec.OverlappingRefs)
+			if len(refs) == 0 && knownProposals != nil {
+				if prop, ok := knownProposals[id]; ok {
+					refs = append(refs, prop.EvidenceRefs...)
+				}
+			}
+			entries = append(entries, opportunityClassificationEntry{
+				ID:            id,
+				CanonicalID:   canonicalOpportunityID(id),
+				Bucket:        inferFilteredOpportunityBucket(dec),
+				EvidenceFiles: sanitizeOpportunityEvidenceFiles(sb, refs),
+				UpdatedAt:     now,
+			})
+		}
+	}
+	addFiltered(rep.FilteredOpportunities)
+	if rep.RankingSummary != nil {
+		addFiltered(rep.RankingSummary.FilteredOpportunities)
+	}
+	return ic.persistWorkspaceOpportunityIndex(pol.WorkspaceHash, entries)
 }

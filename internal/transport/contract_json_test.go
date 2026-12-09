@@ -505,8 +505,10 @@ func TestContractJSONProjectRequestAndResponseRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(rawFullReq, &decodedReq); err != nil {
 		t.Fatalf("unmarshal full ProjectRequest: %v", err)
 	}
-	if !reflect.DeepEqual(decodedReq, fullReq) {
-		t.Fatalf("ProjectRequest round-trip mismatch:\n got:  %+v\n want: %+v", decodedReq, fullReq)
+	wantFullReq := fullReq
+	wantFullReq.FocusSpecified = true
+	if !reflect.DeepEqual(decodedReq, wantFullReq) {
+		t.Fatalf("ProjectRequest round-trip mismatch:\n got:  %+v\n want: %+v", decodedReq, wantFullReq)
 	}
 
 	// 3. Minimal ProjectResponse emits only "action".
@@ -1353,7 +1355,103 @@ func TestContractJSONPhase8CollabAndProjectDTOs(t *testing.T) {
 	if err := json.Unmarshal(rawDeep, &decDeep); err != nil {
 		t.Fatalf("unmarshal ProjectRequest(deep_mode): %v", err)
 	}
-	if !reflect.DeepEqual(decDeep, deepReq) {
-		t.Fatalf("ProjectRequest(deep_mode) round-trip mismatch:\n got:  %+v\n want: %+v", decDeep, deepReq)
+	wantDeep := deepReq
+	wantDeep.DeepModeSet = true
+	if !reflect.DeepEqual(decDeep, wantDeep) {
+		t.Fatalf("ProjectRequest(deep_mode) round-trip mismatch:\n got:  %+v\n want: %+v", decDeep, wantDeep)
+	}
+}
+
+func TestContractJSONPhase9ProjectResponseAndTasksRequest(t *testing.T) {
+	// 1. ProjectResponse with Phase 9 top-level 7-state reasoning status fields round-trips with exact keys.
+	resp := ProjectResponse{
+		Action:                     ProjectActionSync,
+		WorkspaceHash:              "ws_p9",
+		ReasoningStatus:            types.ReasoningStatusStaticOnly,
+		ReasoningStatusLabel:       types.ReasoningStatusStaticOnly.Label(),
+		ReasoningStatusExplanation: "sync is strictly static ($0) and runs no model calls.",
+		DeeperReasoningHint:        "Run understand, discover, or improve with use_model=true for model reasoning.",
+	}
+	rawResp, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal Phase 9 ProjectResponse: %v", err)
+	}
+	assertExactObjectKeys(t, "ProjectResponse(phase9)", rawResp, []string{
+		"action", "workspace_hash", "reasoning_status", "reasoning_status_label",
+		"reasoning_status_explanation", "deeper_reasoning_hint",
+	})
+	var decResp ProjectResponse
+	if err := json.Unmarshal(rawResp, &decResp); err != nil {
+		t.Fatalf("unmarshal Phase 9 ProjectResponse: %v", err)
+	}
+	if !reflect.DeepEqual(decResp, resp) {
+		t.Fatalf("ProjectResponse(phase9) round-trip mismatch:\n got:  %+v\n want: %+v", decResp, resp)
+	}
+
+	// 2. TasksRequest with Phase 9 opportunity provenance fields round-trips with exact keys.
+	req := TasksRequest{
+		Action:                     "create",
+		AuditID:                    "aud_p9",
+		Title:                      "Add CSV export",
+		SourceOpportunityID:        "opp_prod_1",
+		RecommendationBucket:       types.BucketProductOpportunity,
+		OptionalProductOpportunity: true,
+	}
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal Phase 9 TasksRequest: %v", err)
+	}
+	assertExactObjectKeys(t, "TasksRequest(phase9)", rawReq, []string{
+		"action", "audit_id", "title", "source_opportunity_id",
+		"recommendation_bucket", "optional_product_opportunity",
+	})
+	var decReq TasksRequest
+	if err := json.Unmarshal(rawReq, &decReq); err != nil {
+		t.Fatalf("unmarshal Phase 9 TasksRequest: %v", err)
+	}
+	if !reflect.DeepEqual(decReq, req) {
+		t.Fatalf("TasksRequest(phase9) round-trip mismatch:\n got:  %+v\n want: %+v", decReq, req)
+	}
+
+	// 3. TasksRequest.Normalize() trims strings, normalizes bucket aliases, preserves unknown bucket trimmed, and handles nil safely.
+	var nilReq *TasksRequest
+	nilReq.Normalize()
+
+	normReq := TasksRequest{
+		Action:               "  CREATE ",
+		AuditID:              " aud_p9 ",
+		Title:                "  Add export  ",
+		SourceOpportunityID:  "  opp_123  ",
+		RecommendationBucket: "  PRODUCT-OPPORTUNITY ",
+		Detail:               " COMPACT ",
+		AutonomyMode:         " COLLABORATIVE ",
+	}
+	normReq.Normalize()
+	if normReq.Action != "create" ||
+		normReq.AuditID != "aud_p9" ||
+		normReq.Title != "Add export" ||
+		normReq.SourceOpportunityID != "opp_123" ||
+		normReq.RecommendationBucket != types.BucketProductOpportunity ||
+		normReq.Detail != "compact" ||
+		normReq.AutonomyMode != "collaborative" {
+		t.Fatalf("TasksRequest.Normalize() unexpected result: %+v", normReq)
+	}
+
+	aliasReq := TasksRequest{RecommendationBucket: "  optional_improvement "}
+	aliasReq.Normalize()
+	if aliasReq.RecommendationBucket != types.BucketValuableImprovement {
+		t.Fatalf("alias bucket normalized to %q, want %q", aliasReq.RecommendationBucket, types.BucketValuableImprovement)
+	}
+
+	blankBucketReq := TasksRequest{RecommendationBucket: "   "}
+	blankBucketReq.Normalize()
+	if blankBucketReq.RecommendationBucket != "" {
+		t.Fatalf("blank bucket normalized to %q, want empty", blankBucketReq.RecommendationBucket)
+	}
+
+	unknownBucketReq := TasksRequest{RecommendationBucket: "  bogus_bucket  "}
+	unknownBucketReq.Normalize()
+	if unknownBucketReq.RecommendationBucket != "bogus_bucket" {
+		t.Fatalf("unknown bucket should stay trimmed for fail-closed validation, got %q", unknownBucketReq.RecommendationBucket)
 	}
 }

@@ -1,6 +1,10 @@
 package transport
 
-import "crossverify/internal/types"
+import (
+	"strings"
+
+	"crossverify/internal/types"
+)
 
 // DiscussProposalInput carries a technical proposal submitted via verify_discuss.
 type DiscussProposalInput struct {
@@ -145,30 +149,64 @@ type FindingsResponse struct {
 
 // TasksRequest is the wire DTO for the additive MCP tool `verify_tasks` (Phase 6, F-010).
 type TasksRequest struct {
-	Action                 string                      `json:"action"` // create | list | get | update | verify | plan | execute | pause | resume | cancel | rollback
-	AuditID                string                      `json:"audit_id"`
-	TaskID                 string                      `json:"task_id,omitempty"`
-	ExpectedRevision       uint64                      `json:"expected_revision,omitempty"`
-	Title                  string                      `json:"title,omitempty"`
-	Description            string                      `json:"description,omitempty"`
-	DecisionID             string                      `json:"decision_id,omitempty"`
-	FindingIDs             []string                    `json:"finding_ids,omitempty"`
-	DependsOnTaskIDs       []string                    `json:"depends_on_task_ids,omitempty"`
-	AffectedFiles          []string                    `json:"affected_files,omitempty"`
-	AcceptedSolutionKeys   []string                    `json:"accepted_solution_keys,omitempty"`
-	VerificationMode       types.TaskVerificationMode  `json:"verification_mode,omitempty"`
-	VerifyCommandIDs       []string                    `json:"verify_command_ids,omitempty"`
-	Status                 types.ImprovementTaskStatus `json:"status,omitempty"`
-	Reason                 string                      `json:"reason,omitempty"`
-	ReReviewAuditID        string                      `json:"re_review_audit_id,omitempty"`
-	ReReviewRound          int                         `json:"re_review_round,omitempty"`
-	Detail                 string                      `json:"detail,omitempty"` // compact | full
-	IdempotencyKey         string                      `json:"idempotency_key,omitempty"`
-	Edits                  []types.FileEditOp          `json:"edits,omitempty"`
-	AttemptID              string                      `json:"attempt_id,omitempty"`
-	Reconcile              bool                        `json:"reconcile,omitempty"`
-	MaxDiagnosisIterations int                         `json:"max_diagnosis_iterations,omitempty"`
-	AutonomyMode           string                      `json:"autonomy_mode,omitempty"`
+	Action                     string                      `json:"action"` // create | list | get | update | verify | plan | execute | pause | resume | cancel | rollback
+	AuditID                    string                      `json:"audit_id"`
+	TaskID                     string                      `json:"task_id,omitempty"`
+	ExpectedRevision           uint64                      `json:"expected_revision,omitempty"`
+	Title                      string                      `json:"title,omitempty"`
+	Description                string                      `json:"description,omitempty"`
+	DecisionID                 string                      `json:"decision_id,omitempty"`
+	FindingIDs                 []string                    `json:"finding_ids,omitempty"`
+	DependsOnTaskIDs           []string                    `json:"depends_on_task_ids,omitempty"`
+	AffectedFiles              []string                    `json:"affected_files,omitempty"`
+	AcceptedSolutionKeys       []string                    `json:"accepted_solution_keys,omitempty"`
+	SourceOpportunityID        string                      `json:"source_opportunity_id,omitempty"`
+	RecommendationBucket       types.RecommendationBucket  `json:"recommendation_bucket,omitempty"`
+	OptionalProductOpportunity bool                        `json:"optional_product_opportunity,omitempty"`
+	VerificationMode           types.TaskVerificationMode  `json:"verification_mode,omitempty"`
+	VerifyCommandIDs           []string                    `json:"verify_command_ids,omitempty"`
+	Status                     types.ImprovementTaskStatus `json:"status,omitempty"`
+	Reason                     string                      `json:"reason,omitempty"`
+	ReReviewAuditID            string                      `json:"re_review_audit_id,omitempty"`
+	ReReviewRound              int                         `json:"re_review_round,omitempty"`
+	Detail                     string                      `json:"detail,omitempty"` // compact | full
+	IdempotencyKey             string                      `json:"idempotency_key,omitempty"`
+	Edits                      []types.FileEditOp          `json:"edits,omitempty"`
+	AttemptID                  string                      `json:"attempt_id,omitempty"`
+	Reconcile                  bool                        `json:"reconcile,omitempty"`
+	MaxDiagnosisIterations     int                         `json:"max_diagnosis_iterations,omitempty"`
+	AutonomyMode               string                      `json:"autonomy_mode,omitempty"`
+}
+
+// Normalize trims whitespace on scalar fields and normalizes RecommendationBucket in-place.
+// Unrecognized non-empty RecommendationBucket values are trimmed and preserved so callers can
+// fail closed during validation rather than silently dropping invalid input.
+func (r *TasksRequest) Normalize() {
+	if r == nil {
+		return
+	}
+	r.Action = strings.ToLower(strings.TrimSpace(r.Action))
+	r.AuditID = strings.TrimSpace(r.AuditID)
+	r.TaskID = strings.TrimSpace(r.TaskID)
+	r.Title = strings.TrimSpace(r.Title)
+	r.Description = strings.TrimSpace(r.Description)
+	r.DecisionID = strings.TrimSpace(r.DecisionID)
+	r.SourceOpportunityID = strings.TrimSpace(r.SourceOpportunityID)
+	if rawBucket := strings.TrimSpace(string(r.RecommendationBucket)); rawBucket != "" {
+		if norm := types.NormalizeRecommendationBucket(rawBucket); norm != "" {
+			r.RecommendationBucket = norm
+		} else {
+			r.RecommendationBucket = types.RecommendationBucket(rawBucket)
+		}
+	} else {
+		r.RecommendationBucket = ""
+	}
+	r.Reason = strings.TrimSpace(r.Reason)
+	r.ReReviewAuditID = strings.TrimSpace(r.ReReviewAuditID)
+	r.Detail = strings.ToLower(strings.TrimSpace(r.Detail))
+	r.IdempotencyKey = strings.TrimSpace(r.IdempotencyKey)
+	r.AttemptID = strings.TrimSpace(r.AttemptID)
+	r.AutonomyMode = strings.ToLower(strings.TrimSpace(r.AutonomyMode))
 }
 
 // TasksResponse is returned by `verify_tasks`.

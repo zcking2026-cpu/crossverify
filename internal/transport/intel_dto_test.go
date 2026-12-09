@@ -456,3 +456,278 @@ func TestProjectRequestReasoningPrecedenceTruthTable(t *testing.T) {
 		}
 	})
 }
+
+func TestProjectRequestPhase9DeepModeSetAndFocusPresence(t *testing.T) {
+	t.Run("deep_mode_omitted_vs_null_vs_explicit_false_vs_explicit_true", func(t *testing.T) {
+		var reqOmitted, reqNull, reqFalse, reqTrue ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"improve","workspace_path":"."}`), &reqOmitted); err != nil {
+			t.Fatalf("unmarshal omitted: %v", err)
+		}
+		if reqOmitted.DeepMode || reqOmitted.DeepModeSet || reqOmitted.IsDeepModeExplicitFalse() {
+			t.Fatalf("omitted deep_mode unexpected: %+v", reqOmitted)
+		}
+
+		if err := json.Unmarshal([]byte(`{"action":"improve","workspace_path":".","deep_mode":null}`), &reqNull); err != nil {
+			t.Fatalf("unmarshal null: %v", err)
+		}
+		if reqNull.DeepMode || reqNull.DeepModeSet || reqNull.IsDeepModeExplicitFalse() {
+			t.Fatalf("null deep_mode unexpected: %+v", reqNull)
+		}
+
+		if err := json.Unmarshal([]byte(`{"action":"improve","workspace_path":".","deep_mode":false}`), &reqFalse); err != nil {
+			t.Fatalf("unmarshal explicit false: %v", err)
+		}
+		if reqFalse.DeepMode || !reqFalse.DeepModeSet || !reqFalse.IsDeepModeExplicitFalse() {
+			t.Fatalf("explicit deep_mode=false unexpected: %+v", reqFalse)
+		}
+		rawFalse, err := json.Marshal(reqFalse)
+		if err != nil {
+			t.Fatalf("marshal explicit deep_mode=false: %v", err)
+		}
+		m := assertExactObjectKeys(t, "ProjectRequest(deep_mode=false)", rawFalse, []string{
+			"action", "workspace_path", "deep_mode",
+		})
+		if v, ok := m["deep_mode"].(bool); !ok || v != false {
+			t.Fatalf("marshaled deep_mode = %#v (ok=%v), want false", m["deep_mode"], ok)
+		}
+		var roundTripFalse ProjectRequest
+		if err := json.Unmarshal(rawFalse, &roundTripFalse); err != nil {
+			t.Fatalf("re-unmarshal explicit deep_mode=false: %v", err)
+		}
+		if !reflect.DeepEqual(roundTripFalse, reqFalse) {
+			t.Fatalf("explicit deep_mode=false round-trip mismatch:\n got:  %+v\n want: %+v", roundTripFalse, reqFalse)
+		}
+
+		normFalse, err := NormalizeAndValidateProjectRequest(reqFalse)
+		if err != nil {
+			t.Fatalf("normalize explicit deep_mode=false: %v", err)
+		}
+		if normFalse.DeepMode || !normFalse.DeepModeSet || !normFalse.IsDeepModeExplicitFalse() {
+			t.Fatalf("normalize lost explicit deep_mode=false: %+v", normFalse)
+		}
+
+		if err := json.Unmarshal([]byte(`{"action":"improve","workspace_path":".","deep_mode":true}`), &reqTrue); err != nil {
+			t.Fatalf("unmarshal explicit true: %v", err)
+		}
+		if !reqTrue.DeepMode || !reqTrue.DeepModeSet || reqTrue.IsDeepModeExplicitFalse() {
+			t.Fatalf("explicit deep_mode=true unexpected: %+v", reqTrue)
+		}
+		rawTrue, err := json.Marshal(reqTrue)
+		if err != nil {
+			t.Fatalf("marshal explicit deep_mode=true: %v", err)
+		}
+		var roundTripTrue ProjectRequest
+		if err := json.Unmarshal(rawTrue, &roundTripTrue); err != nil {
+			t.Fatalf("re-unmarshal explicit deep_mode=true: %v", err)
+		}
+		if !reflect.DeepEqual(roundTripTrue, reqTrue) {
+			t.Fatalf("explicit deep_mode=true round-trip mismatch:\n got:  %+v\n want: %+v", roundTripTrue, reqTrue)
+		}
+
+		// SetDeepMode helper mirrors JSON presence semantics.
+		helperReq := ProjectRequest{Action: ProjectActionImprove, WorkspacePath: "."}
+		helperReq.SetDeepMode(false)
+		if helperReq.DeepMode || !helperReq.DeepModeSet || !helperReq.IsDeepModeExplicitFalse() {
+			t.Fatalf("SetDeepMode(false) unexpected: %+v", helperReq)
+		}
+		helperReq.SetDeepMode(true)
+		if !helperReq.DeepMode || !helperReq.DeepModeSet || helperReq.IsDeepModeExplicitFalse() {
+			t.Fatalf("SetDeepMode(true) unexpected: %+v", helperReq)
+		}
+	})
+
+	t.Run("focus_paths_omitted_and_null_vs_explicit_empty_and_blank_entries", func(t *testing.T) {
+		// Omitted and JSON null -> FocusSpecified=false, ExplicitEmptyFocus=false, FocusPaths=nil.
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{"omitted", `{"action":"understand","workspace_path":"."}`},
+			{"json_null", `{"action":"understand","workspace_path":".","focus_paths":null}`},
+		} {
+			var req ProjectRequest
+			if err := json.Unmarshal([]byte(tc.payload), &req); err != nil {
+				t.Fatalf("%s unmarshal: %v", tc.name, err)
+			}
+			if req.FocusSpecified || req.ExplicitEmptyFocus || req.FocusPaths != nil {
+				t.Fatalf("%s after unmarshal: FocusSpecified=%v ExplicitEmptyFocus=%v FocusPaths=%#v, want false/false/nil",
+					tc.name, req.FocusSpecified, req.ExplicitEmptyFocus, req.FocusPaths)
+			}
+			norm, err := NormalizeAndValidateProjectRequest(req)
+			if err != nil {
+				t.Fatalf("%s normalize: %v", tc.name, err)
+			}
+			if norm.FocusSpecified || norm.ExplicitEmptyFocus || norm.FocusPaths != nil {
+				t.Fatalf("%s after normalize: FocusSpecified=%v ExplicitEmptyFocus=%v FocusPaths=%#v, want false/false/nil",
+					tc.name, norm.FocusSpecified, norm.ExplicitEmptyFocus, norm.FocusPaths)
+			}
+		}
+
+		// Explicit [], [""], ["   ", "\t"] -> FocusSpecified=true, ExplicitEmptyFocus=true, FocusPaths non-nil empty slice.
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{"empty_array", `{"action":"understand","workspace_path":".","focus_paths":[]}`},
+			{"single_empty_string", `{"action":"understand","workspace_path":".","focus_paths":[""]}`},
+			{"whitespace_only_entries", `{"action":"understand","workspace_path":".","focus_paths":["  ", "\t"]}`},
+		} {
+			var req ProjectRequest
+			if err := json.Unmarshal([]byte(tc.payload), &req); err != nil {
+				t.Fatalf("%s unmarshal: %v", tc.name, err)
+			}
+			if !req.FocusSpecified || !req.ExplicitEmptyFocus || req.FocusPaths == nil || len(req.FocusPaths) != 0 {
+				t.Fatalf("%s after unmarshal: FocusSpecified=%v ExplicitEmptyFocus=%v FocusPaths=%#v, want true/true/[]string{}",
+					tc.name, req.FocusSpecified, req.ExplicitEmptyFocus, req.FocusPaths)
+			}
+
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatalf("%s marshal: %v", tc.name, err)
+			}
+			assertExactObjectKeys(t, "ProjectRequest("+tc.name+")", raw, []string{
+				"action", "workspace_path", "focus_paths",
+			})
+			if !bytes.Contains(raw, []byte(`"focus_paths":[]`)) {
+				t.Fatalf("%s expected \"focus_paths\":[] in %s", tc.name, raw)
+			}
+			var roundTrip ProjectRequest
+			if err := json.Unmarshal(raw, &roundTrip); err != nil {
+				t.Fatalf("%s re-unmarshal: %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(roundTrip, req) {
+				t.Fatalf("%s round-trip mismatch:\n got:  %+v\n want: %+v", tc.name, roundTrip, req)
+			}
+
+			norm, err := NormalizeAndValidateProjectRequest(req)
+			if err != nil {
+				t.Fatalf("%s normalize: %v", tc.name, err)
+			}
+			if !norm.FocusSpecified || !norm.ExplicitEmptyFocus || norm.FocusPaths == nil || len(norm.FocusPaths) != 0 {
+				t.Fatalf("%s after normalize: FocusSpecified=%v ExplicitEmptyFocus=%v FocusPaths=%#v, want true/true/[]string{}",
+					tc.name, norm.FocusSpecified, norm.ExplicitEmptyFocus, norm.FocusPaths)
+			}
+		}
+
+		// Non-empty focus_paths with surrounding whitespace & blank item -> FocusSpecified=true, ExplicitEmptyFocus=false.
+		var reqNonEmpty ProjectRequest
+		if err := json.Unmarshal([]byte(`{"action":"understand","workspace_path":".","focus_paths":[" internal/types ", ""]}`), &reqNonEmpty); err != nil {
+			t.Fatalf("unmarshal non-empty focus_paths: %v", err)
+		}
+		if !reqNonEmpty.FocusSpecified || reqNonEmpty.ExplicitEmptyFocus {
+			t.Fatalf("non-empty focus_paths after unmarshal: FocusSpecified=%v ExplicitEmptyFocus=%v, want true/false",
+				reqNonEmpty.FocusSpecified, reqNonEmpty.ExplicitEmptyFocus)
+		}
+		normNonEmpty, err := NormalizeAndValidateProjectRequest(reqNonEmpty)
+		if err != nil {
+			t.Fatalf("normalize non-empty focus_paths: %v", err)
+		}
+		if !normNonEmpty.FocusSpecified || normNonEmpty.ExplicitEmptyFocus || !reflect.DeepEqual(normNonEmpty.FocusPaths, []string{"internal/types"}) {
+			t.Fatalf("non-empty focus_paths after normalize unexpected: %+v", normNonEmpty)
+		}
+
+		// Go-constructed non-nil empty slice and blank-only slice preserve ExplicitEmptyFocus in NormalizeAndValidateProjectRequest.
+		for _, rawSlice := range [][]string{{}, {"", "   "}} {
+			got, err := NormalizeAndValidateProjectRequest(ProjectRequest{
+				Action:        ProjectActionDiscover,
+				WorkspacePath: ".",
+				FocusPaths:    rawSlice,
+			})
+			if err != nil {
+				t.Fatalf("normalize Go slice %#v: %v", rawSlice, err)
+			}
+			if !got.FocusSpecified || !got.ExplicitEmptyFocus || got.FocusPaths == nil || len(got.FocusPaths) != 0 {
+				t.Fatalf("Go slice %#v -> FocusSpecified=%v ExplicitEmptyFocus=%v FocusPaths=%#v, want true/true/[]string{}",
+					rawSlice, got.FocusSpecified, got.ExplicitEmptyFocus, got.FocusPaths)
+			}
+		}
+
+		// Go-constructed explicit empty slice with default flags (FocusSpecified=false, ExplicitEmptyFocus=false)
+		// must emit "focus_paths":[] on MarshalJSON and round-trip cleanly through UnmarshalJSON.
+		goEmptyReq := ProjectRequest{
+			Action:     ProjectActionUnderstand,
+			FocusPaths: []string{},
+		}
+		rawGoVal, err := json.Marshal(goEmptyReq)
+		if err != nil {
+			t.Fatalf("marshal Go struct empty FocusPaths (value): %v", err)
+		}
+		rawGoPtr, err := json.Marshal(&goEmptyReq)
+		if err != nil {
+			t.Fatalf("marshal Go struct empty FocusPaths (ptr): %v", err)
+		}
+		if !bytes.Equal(rawGoVal, rawGoPtr) {
+			t.Fatalf("value vs pointer marshal mismatch for Go empty FocusPaths:\n val: %s\n ptr: %s", rawGoVal, rawGoPtr)
+		}
+		assertExactObjectKeys(t, "ProjectRequest(go_struct_empty_focus)", rawGoVal, []string{
+			"action", "workspace_path", "focus_paths",
+		})
+		if !bytes.Contains(rawGoVal, []byte(`"focus_paths":[]`)) {
+			t.Fatalf("expected \"focus_paths\":[] in %s", rawGoVal)
+		}
+		var goRoundTrip ProjectRequest
+		if err := json.Unmarshal(rawGoVal, &goRoundTrip); err != nil {
+			t.Fatalf("unmarshal Go struct empty FocusPaths round-trip: %v", err)
+		}
+		if !goRoundTrip.FocusSpecified || !goRoundTrip.ExplicitEmptyFocus || goRoundTrip.FocusPaths == nil || len(goRoundTrip.FocusPaths) != 0 {
+			t.Fatalf("Go struct empty FocusPaths round-trip: FocusSpecified=%v ExplicitEmptyFocus=%v FocusPaths=%#v, want true/true/[]string{}",
+				goRoundTrip.FocusSpecified, goRoundTrip.ExplicitEmptyFocus, goRoundTrip.FocusPaths)
+		}
+
+		// Go-constructed nil FocusPaths with default flags must still omit "focus_paths".
+		goNilReq := ProjectRequest{
+			Action: ProjectActionUnderstand,
+		}
+		rawGoNil, err := json.Marshal(goNilReq)
+		if err != nil {
+			t.Fatalf("marshal Go struct nil FocusPaths: %v", err)
+		}
+		assertExactObjectKeys(t, "ProjectRequest(go_struct_nil_focus)", rawGoNil, []string{
+			"action", "workspace_path",
+		})
+		if bytes.Contains(rawGoNil, []byte(`"focus_paths"`)) {
+			t.Fatalf("expected focus_paths omitted for nil slice with default flags, got %s", rawGoNil)
+		}
+		var goNilRoundTrip ProjectRequest
+		if err := json.Unmarshal(rawGoNil, &goNilRoundTrip); err != nil {
+			t.Fatalf("unmarshal Go struct nil FocusPaths round-trip: %v", err)
+		}
+		if goNilRoundTrip.FocusSpecified || goNilRoundTrip.ExplicitEmptyFocus || goNilRoundTrip.FocusPaths != nil {
+			t.Fatalf("Go struct nil FocusPaths round-trip: FocusSpecified=%v ExplicitEmptyFocus=%v FocusPaths=%#v, want false/false/nil",
+				goNilRoundTrip.FocusSpecified, goNilRoundTrip.ExplicitEmptyFocus, goNilRoundTrip.FocusPaths)
+		}
+	})
+
+	t.Run("combined_explicit_false_and_empty_focus_round_trip_and_reuse_reset", func(t *testing.T) {
+		input := []byte(`{"action":"improve","workspace_path":".","use_model":false,"deep_mode":false,"focus_paths":[]}`)
+		var req ProjectRequest
+		if err := json.Unmarshal(input, &req); err != nil {
+			t.Fatalf("unmarshal combined: %v", err)
+		}
+		if !req.IsUseModelExplicitFalse() || !req.IsDeepModeExplicitFalse() || !req.FocusSpecified || !req.ExplicitEmptyFocus {
+			t.Fatalf("combined flags not set: %+v", req)
+		}
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal combined: %v", err)
+		}
+		assertExactObjectKeys(t, "ProjectRequest(combined)", raw, []string{
+			"action", "workspace_path", "use_model", "deep_mode", "focus_paths",
+		})
+		var rt ProjectRequest
+		if err := json.Unmarshal(raw, &rt); err != nil {
+			t.Fatalf("re-unmarshal combined: %v", err)
+		}
+		if !reflect.DeepEqual(rt, req) {
+			t.Fatalf("combined round-trip mismatch:\n got:  %+v\n want: %+v", rt, req)
+		}
+
+		// Re-unmarshaling a minimal payload into the same variable must reset all presence flags.
+		if err := json.Unmarshal([]byte(`{"action":"improve","workspace_path":"."}`), &req); err != nil {
+			t.Fatalf("re-unmarshal minimal into reused var: %v", err)
+		}
+		if req.IsUseModelExplicitFalse() || req.DeepModeSet || req.FocusSpecified || req.ExplicitEmptyFocus || req.FocusPaths != nil {
+			t.Fatalf("re-unmarshal did not reset stale presence flags: %+v", req)
+		}
+	})
+}

@@ -652,6 +652,10 @@ func (tc *tasksCoordinator) createTask(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	req.Normalize()
+	if req.RecommendationBucket != "" && !req.RecommendationBucket.IsValid() {
+		return nil, fmt.Errorf("invalid recommendation_bucket %q (expected mandatory_correction|valuable_improvement|product_opportunity|speculative_idea)", req.RecommendationBucket)
+	}
 
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -686,7 +690,7 @@ func (tc *tasksCoordinator) createTask(
 		return nil, errors.New("decision_id is required when accepted_solution_keys are specified")
 	}
 
-	sb, _, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(normWS, tc.cfg)
+	sb, pol, trustedCmds, warnings, err := buildStrictWorkspaceSandboxForTasks(normWS, tc.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -713,6 +717,11 @@ func (tc *tasksCoordinator) createTask(
 		} else {
 			baselineSnapSHA = strings.TrimSpace(sess.VerifiedHeadSHA)
 			warnings = appendUniqueWarnings(warnings, fmt.Sprintf("workspace snapshot capture fell back cleanly: %v", snapErr))
+		}
+
+		var oppSource resolvedOpportunitySource
+		if req.SourceOpportunityID != "" {
+			oppSource = tc.resolveSourceOpportunityLineage(ctx, sb, pol, req.SourceOpportunityID)
 		}
 
 		var (
@@ -748,9 +757,9 @@ func (tc *tasksCoordinator) createTask(
 			}
 
 			decID := strings.TrimSpace(req.DecisionID)
+			var linkedDec *types.DecisionRecord
 			var taskSolutionKeys []string
 			if decID != "" {
-				var linkedDec *types.DecisionRecord
 				for i := range st.Decisions {
 					if st.Decisions[i].ID == decID {
 						linkedDec = &st.Decisions[i]
@@ -811,6 +820,7 @@ func (tc *tasksCoordinator) createTask(
 			if ferr != nil {
 				return ferr
 			}
+			lineage := resolveTaskOriginLineage(req, normAffected, resolvedFindingIDs, linkedDec, oppSource, st)
 
 			taskID := collab.NewTaskID()
 			for findTaskIdxByID(st.Tasks, taskID) >= 0 {
@@ -818,17 +828,22 @@ func (tc *tasksCoordinator) createTask(
 			}
 
 			candidate := types.ImprovementTask{
-				ID:                     taskID,
-				AuditID:                auditID,
-				Revision:               1,
-				Title:                  title,
-				Description:            strings.TrimSpace(req.Description),
-				DecisionID:             decID,
-				FindingIDs:             resolvedFindingIDs,
-				DependsOnTaskIDs:       deps,
-				AffectedFiles:          slices.Clone(normAffected),
-				AcceptedSolutionKeys:   slices.Clone(taskSolutionKeys),
-				VerificationMode:       mode,
+				ID:                         taskID,
+				AuditID:                    auditID,
+				Revision:                   1,
+				Title:                      title,
+				Description:                strings.TrimSpace(req.Description),
+				DecisionID:                 decID,
+				FindingIDs:                 resolvedFindingIDs,
+				DependsOnTaskIDs:           deps,
+				AffectedFiles:              slices.Clone(normAffected),
+				AcceptedSolutionKeys:       slices.Clone(taskSolutionKeys),
+				TaskOriginClass:            lineage.TaskOriginClass,
+				SourceOpportunityID:        req.SourceOpportunityID,
+				RecommendationBucket:       lineage.RecommendationBucket,
+				OptionalProductOpportunity: lineage.OptionalProductOpportunity,
+				OriginScopeFiles:           slices.Clone(lineage.OriginScopeFiles),
+				VerificationMode:           mode,
 				VerifyCommandIDs:       slices.Clone(verifyCmdIDs),
 				BaselineSnapshotSHA:    baselineSnapSHA,
 				BaselineSnapshotFormat: baselineSnapFormat,
@@ -4949,31 +4964,519 @@ func computeTasksRequestFingerprint(req transport.TasksRequest) string {
 	if len(req.Edits) > 0 {
 		edits = types.CloneFileEditOps(req.Edits)
 	}
+	var normBucket types.RecommendationBucket
+	if rawBucket := strings.TrimSpace(string(req.RecommendationBucket)); rawBucket != "" {
+		if b := types.NormalizeRecommendationBucket(rawBucket); b != "" {
+			normBucket = b
+		} else {
+			normBucket = types.RecommendationBucket(rawBucket)
+		}
+	}
 	canonical := transport.TasksRequest{
-		Action:                 strings.ToLower(strings.TrimSpace(req.Action)),
-		AuditID:                strings.TrimSpace(req.AuditID),
-		TaskID:                 strings.TrimSpace(req.TaskID),
-		ExpectedRevision:       req.ExpectedRevision,
-		Title:                  strings.TrimSpace(req.Title),
-		Description:            strings.TrimSpace(req.Description),
-		DecisionID:             strings.TrimSpace(req.DecisionID),
-		FindingIDs:             emptyToNil(req.FindingIDs),
-		DependsOnTaskIDs:       emptyToNil(req.DependsOnTaskIDs),
-		AffectedFiles:          emptyToNil(req.AffectedFiles),
-		AcceptedSolutionKeys:   types.NormalizeStringSliceTrimmedUnique(req.AcceptedSolutionKeys),
-		VerificationMode:       types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(req.VerificationMode)))),
-		VerifyCommandIDs:       emptyToNil(req.VerifyCommandIDs),
-		Status:                 types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status)))),
-		Reason:                 strings.TrimSpace(req.Reason),
-		ReReviewAuditID:        strings.TrimSpace(req.ReReviewAuditID),
-		ReReviewRound:          req.ReReviewRound,
-		Edits:                  edits,
-		AttemptID:              strings.TrimSpace(req.AttemptID),
-		Reconcile:              req.Reconcile,
-		MaxDiagnosisIterations: req.MaxDiagnosisIterations,
-		AutonomyMode:           strings.ToLower(strings.TrimSpace(req.AutonomyMode)),
+		Action:                     strings.ToLower(strings.TrimSpace(req.Action)),
+		AuditID:                    strings.TrimSpace(req.AuditID),
+		TaskID:                     strings.TrimSpace(req.TaskID),
+		ExpectedRevision:           req.ExpectedRevision,
+		Title:                      strings.TrimSpace(req.Title),
+		Description:                strings.TrimSpace(req.Description),
+		DecisionID:                 strings.TrimSpace(req.DecisionID),
+		FindingIDs:                 emptyToNil(req.FindingIDs),
+		DependsOnTaskIDs:           emptyToNil(req.DependsOnTaskIDs),
+		AffectedFiles:              emptyToNil(req.AffectedFiles),
+		AcceptedSolutionKeys:       types.NormalizeStringSliceTrimmedUnique(req.AcceptedSolutionKeys),
+		SourceOpportunityID:        strings.TrimSpace(req.SourceOpportunityID),
+		RecommendationBucket:       normBucket,
+		OptionalProductOpportunity: req.OptionalProductOpportunity,
+		VerificationMode:           types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(req.VerificationMode)))),
+		VerifyCommandIDs:           emptyToNil(req.VerifyCommandIDs),
+		Status:                     types.ImprovementTaskStatus(strings.ToUpper(strings.TrimSpace(string(req.Status)))),
+		Reason:                     strings.TrimSpace(req.Reason),
+		ReReviewAuditID:            strings.TrimSpace(req.ReReviewAuditID),
+		ReReviewRound:              req.ReReviewRound,
+		Edits:                      edits,
+		AttemptID:                  strings.TrimSpace(req.AttemptID),
+		Reconcile:                  req.Reconcile,
+		MaxDiagnosisIterations:     req.MaxDiagnosisIterations,
+		AutonomyMode:               strings.ToLower(strings.TrimSpace(req.AutonomyMode)),
 		// Detail and IdempotencyKey excluded.
 	}
 	raw, _ := json.Marshal(canonical)
 	return types.SHA256Hex(raw)
+}
+
+type resolvedOpportunitySource struct {
+	Found       bool
+	CanonicalID string
+	Bucket      types.RecommendationBucket
+	ScopeFiles  []string
+}
+
+type resolvedTaskLineage struct {
+	TaskOriginClass            string
+	RecommendationBucket       types.RecommendationBucket
+	OptionalProductOpportunity bool
+	OriginScopeFiles           []string
+}
+
+func isOptionalRecommendationBucket(b types.RecommendationBucket) bool {
+	norm := types.NormalizeRecommendationBucket(string(b))
+	return norm == types.BucketProductOpportunity || norm == types.BucketSpeculativeIdea
+}
+
+func canonicalOpportunityID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "improve:")
+	return strings.TrimSpace(s)
+}
+
+func opportunityIDsMatch(a, b string) bool {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	if ta == "" || tb == "" {
+		return false
+	}
+	if strings.EqualFold(ta, tb) {
+		return true
+	}
+	ca := canonicalOpportunityID(ta)
+	cb := canonicalOpportunityID(tb)
+	return ca != "" && ca == cb
+}
+
+func extractNormalizedCitationPaths(refs []string) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(refs))
+	var out []string
+	for _, raw := range refs {
+		p := intel.ParseCitationPath(raw)
+		if p == "" {
+			p = strings.TrimSpace(raw)
+		}
+		norm := normalizeRelSlash(p)
+		if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+			continue
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func unionSortedScopeFiles(slicesList ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range slicesList {
+		for _, item := range list {
+			norm := normalizeRelSlash(item)
+			if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+				continue
+			}
+			if !seen[norm] {
+				seen[norm] = true
+				out = append(out, norm)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func inferFilteredOpportunityBucket(dec types.FilteredOpportunityDecision) types.RecommendationBucket {
+	if norm := types.NormalizeRecommendationBucket(string(dec.Bucket)); norm != "" {
+		return norm
+	}
+	for _, f := range dec.ReasonCodes {
+		switch strings.ToLower(strings.TrimSpace(f)) {
+		case "unnecessary_feature_expansion", "insufficient_product_justification":
+			return types.BucketProductOpportunity
+		}
+	}
+	cid := canonicalOpportunityID(dec.ID)
+	switch {
+	case strings.HasPrefix(cid, "evo:"):
+		return types.BucketSpeculativeIdea
+	case strings.Contains(cid, "product_opportunities") || strings.Contains(cid, "user_experience"):
+		return types.BucketProductOpportunity
+	default:
+		return types.BucketValuableImprovement
+	}
+}
+
+func (tc *tasksCoordinator) resolveStaticOpportunityLineage(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	wsHash, canonWS, sourceOppID string,
+) resolvedOpportunitySource {
+	var existingGraph *types.ProjectKnowledgeGraph
+	if tc != nil && tc.knowledge != nil && wsHash != "" {
+		if rec, err := tc.knowledge.Load(wsHash); err == nil && rec != nil && rec.Graph != nil {
+			existingGraph = rec.Graph
+		}
+	}
+	graph, err := intel.SyncGraph(ctx, sb, existingGraph, intel.SyncOptions{
+		WorkspaceHash: wsHash,
+		WorkspacePath: canonWS,
+		VerifyContent: true,
+	})
+	if err != nil || graph == nil {
+		graph = existingGraph
+	}
+	if graph == nil {
+		return resolvedOpportunitySource{}
+	}
+
+	if rep, rerr := intel.RunImprovementScan(sb, graph, intel.ImproveOptions{MaxItems: 100}); rerr == nil {
+		for _, it := range rep.Items {
+			if opportunityIDsMatch(it.ID, sourceOppID) {
+				b := effectiveImprovementBucket(it)
+				return resolvedOpportunitySource{
+					Found:       true,
+					CanonicalID: it.ID,
+					Bucket:      b,
+					ScopeFiles:  sanitizeOpportunityEvidenceFiles(sb, it.EvidenceRefs),
+				}
+			}
+		}
+		for _, dec := range rep.FilteredOpportunities {
+			if opportunityIDsMatch(dec.ID, sourceOppID) {
+				return resolvedOpportunitySource{
+					Found:       true,
+					CanonicalID: dec.ID,
+					Bucket:      inferFilteredOpportunityBucket(dec),
+					ScopeFiles:  sanitizeOpportunityEvidenceFiles(sb, dec.OverlappingRefs),
+				}
+			}
+		}
+	}
+
+	if disc, derr := intel.RunDiscovery(sb, graph, intel.DiscoverOptions{MaxOpportunities: 100, IncludeEvolutionRisks: true}); derr == nil {
+		for _, list := range [][]types.DiscoveryOpportunity{
+			disc.Opportunities,
+			disc.PreCapOpportunities,
+			disc.EvolutionRisks,
+			disc.PreCapEvolutionRisks,
+		} {
+			for _, opp := range list {
+				if opportunityIDsMatch(opp.ID, sourceOppID) {
+					return resolvedOpportunitySource{
+						Found:       true,
+						CanonicalID: opp.ID,
+						Bucket:      resolveDiscoveryOpportunityBucket(opp),
+						ScopeFiles:  sanitizeOpportunityEvidenceFiles(sb, opp.EvidenceRefs),
+					}
+				}
+			}
+		}
+		if disc.Summary != nil {
+			for _, dec := range disc.Summary.FilteredOpportunities {
+				if opportunityIDsMatch(dec.ID, sourceOppID) {
+					return resolvedOpportunitySource{
+						Found:       true,
+						CanonicalID: dec.ID,
+						Bucket:      inferFilteredOpportunityBucket(dec),
+						ScopeFiles:  sanitizeOpportunityEvidenceFiles(sb, dec.OverlappingRefs),
+					}
+				}
+			}
+		}
+	}
+	return resolvedOpportunitySource{}
+}
+
+func (tc *tasksCoordinator) resolveSourceOpportunityLineage(
+	ctx context.Context,
+	sb *sandbox.Sandbox,
+	pol *config.ResolvedWorkspacePolicy,
+	sourceOppID string,
+) resolvedOpportunitySource {
+	sourceOppID = strings.TrimSpace(sourceOppID)
+	if sourceOppID == "" || sb == nil {
+		return resolvedOpportunitySource{}
+	}
+	var wsHash, canonWS string
+	if pol != nil {
+		wsHash = strings.TrimSpace(pol.WorkspaceHash)
+		canonWS = strings.TrimSpace(pol.CanonicalWorkspace)
+	}
+
+	// Consult BOTH workspace-bound persisted opportunity classification index (covering deep/model-assisted
+	// opportunities & filtered items) AND live static scan, applying strictest-restriction-wins if present in both.
+	persisted := loadOpportunityClassificationEntry(tc.effectiveSessionsDir(), wsHash, sourceOppID, sb)
+	staticRes := tc.resolveStaticOpportunityLineage(ctx, sb, wsHash, canonWS, sourceOppID)
+
+	switch {
+	case persisted.Found && staticRes.Found:
+		canonID := staticRes.CanonicalID
+		if canonID == "" {
+			canonID = persisted.CanonicalID
+		}
+		scopeFiles := staticRes.ScopeFiles
+		if len(scopeFiles) == 0 {
+			scopeFiles = persisted.ScopeFiles
+		}
+		return resolvedOpportunitySource{
+			Found:       true,
+			CanonicalID: canonID,
+			Bucket:      stricterRecommendationBucket(persisted.Bucket, staticRes.Bucket),
+			ScopeFiles:  scopeFiles,
+		}
+	case staticRes.Found:
+		return staticRes
+	case persisted.Found:
+		return persisted
+	default:
+		return resolvedOpportunitySource{}
+	}
+}
+
+func extractFindingScopeFiles(findingIDs []string, st *persistence.CollabState) ([]string, bool) {
+	if len(findingIDs) == 0 || st == nil {
+		return nil, false
+	}
+	wanted := make(map[string]bool, len(findingIDs))
+	var rawPaths []string
+	hasOptional := false
+	for _, fid := range findingIDs {
+		wanted[fid] = true
+		enr, ok := st.Enrichments[fid]
+		if !ok {
+			continue
+		}
+		if enr.Category == types.CategoryProductOpportunity || enr.RequirementClass == types.ReqOptional {
+			hasOptional = true
+		}
+		rawPaths = append(rawPaths, enr.AffectedFiles...)
+		rawPaths = append(rawPaths, enr.EvidenceRefs...)
+		if strings.TrimSpace(enr.Lineage.ClaimLocation) != "" {
+			rawPaths = append(rawPaths, enr.Lineage.ClaimLocation)
+		}
+	}
+	for _, ev := range st.Evidence {
+		if strings.TrimSpace(ev.Path) == "" {
+			continue
+		}
+		for _, efid := range ev.FindingIDs {
+			if wanted[efid] {
+				rawPaths = append(rawPaths, ev.Path)
+				break
+			}
+		}
+	}
+	return extractNormalizedCitationPaths(rawPaths), hasOptional
+}
+
+func extractDecisionScopeFiles(dec *types.DecisionRecord, st *persistence.CollabState) ([]string, bool) {
+	if dec == nil || st == nil {
+		return nil, false
+	}
+	var rawPaths []string
+	for _, cb := range dec.ContractBaseline {
+		if strings.TrimSpace(cb.Path) != "" {
+			rawPaths = append(rawPaths, cb.Path)
+		}
+	}
+	findingPaths, hasOptional := extractFindingScopeFiles(dec.FindingIDs, st)
+	rawPaths = append(rawPaths, findingPaths...)
+
+	if len(dec.ProposalIDs) > 0 {
+		propSet := make(map[string]bool, len(dec.ProposalIDs))
+		for _, pid := range dec.ProposalIDs {
+			propSet[strings.TrimSpace(pid)] = true
+		}
+		for _, prop := range st.Proposals {
+			if propSet[prop.ID] {
+				rawPaths = append(rawPaths, prop.AffectedFiles...)
+				rawPaths = append(rawPaths, prop.EvidenceRefs...)
+			}
+		}
+	}
+	if dec.Evaluation != nil {
+		rawPaths = append(rawPaths, dec.Evaluation.SupportingEvidence...)
+	}
+	if tid := strings.TrimSpace(dec.ThreadID); tid != "" {
+		for _, th := range st.Threads {
+			if th.ID == tid {
+				tfPaths, thOpt := extractFindingScopeFiles(th.FindingIDs, st)
+				rawPaths = append(rawPaths, tfPaths...)
+				if thOpt {
+					hasOptional = true
+				}
+				break
+			}
+		}
+	}
+	return extractNormalizedCitationPaths(rawPaths), hasOptional
+}
+
+func pathMatchesOriginScopeEntry(reqPath, scopePath string) bool {
+	rf := normalizeRelSlash(reqPath)
+	sf := normalizeRelSlash(scopePath)
+	if rf == "" || sf == "" {
+		return false
+	}
+	rfCmp := strings.ToLower(rf)
+	sfCmp := strings.ToLower(sf)
+	if rfCmp == sfCmp {
+		return true
+	}
+	if strings.HasPrefix(rfCmp, sfCmp+"/") {
+		return true
+	}
+	return path.Dir(rfCmp) == path.Dir(sfCmp)
+}
+
+func affectedFilesWithinOriginScope(requested, originScope []string) bool {
+	if len(requested) == 0 || len(originScope) == 0 {
+		return true
+	}
+	for _, rf := range requested {
+		matched := false
+		for _, sf := range originScope {
+			if pathMatchesOriginScopeEntry(rf, sf) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveTaskOriginLineage(
+	req transport.TasksRequest,
+	normAffected []string,
+	resolvedFindingIDs []string,
+	linkedDec *types.DecisionRecord,
+	oppSource resolvedOpportunitySource,
+	st *persistence.CollabState,
+) resolvedTaskLineage {
+	findingScope, findingOptional := extractFindingScopeFiles(resolvedFindingIDs, st)
+	allFindingsVerified := len(resolvedFindingIDs) > 0
+	for _, fid := range resolvedFindingIDs {
+		if !isFindingVerifiedForTaskLineageInState(fid, st) {
+			allFindingsVerified = false
+			break
+		}
+	}
+
+	decisionVerifiedAccepted := false
+	var decisionScope []string
+	decisionOptional := false
+	if linkedDec != nil {
+		var decScope []string
+		decScope, decisionOptional = extractDecisionScopeFiles(linkedDec, st)
+		if types.VerifyDecisionRecordDigest(*linkedDec) == nil &&
+			(linkedDec.Outcome == types.DecisionAccept || linkedDec.Outcome == types.DecisionPartialAccept) {
+			decisionVerifiedAccepted = true
+			decisionScope = decScope
+		}
+	}
+
+	effectiveBucket := types.NormalizeRecommendationBucket(string(req.RecommendationBucket))
+	if oppSource.Found && oppSource.Bucket != "" {
+		if isOptionalRecommendationBucket(oppSource.Bucket) || effectiveBucket == "" {
+			effectiveBucket = oppSource.Bucket
+		}
+	}
+
+	// F-001 Strictest-restriction-wins: any caller or authoritative server-resolved optional
+	// product/speculative signal forces TaskOriginOptionalProductOpportunity + OptionalProductOpportunity=true
+	// independently of finding validation state.
+	if req.OptionalProductOpportunity ||
+		isOptionalRecommendationBucket(req.RecommendationBucket) ||
+		(oppSource.Found && isOptionalRecommendationBucket(oppSource.Bucket)) ||
+		findingOptional ||
+		decisionOptional {
+		if effectiveBucket == "" || !isOptionalRecommendationBucket(effectiveBucket) {
+			if oppSource.Found && isOptionalRecommendationBucket(oppSource.Bucket) {
+				effectiveBucket = oppSource.Bucket
+			} else if isOptionalRecommendationBucket(req.RecommendationBucket) {
+				effectiveBucket = types.NormalizeRecommendationBucket(string(req.RecommendationBucket))
+			} else {
+				effectiveBucket = types.BucketProductOpportunity
+			}
+		}
+		originScope := unionSortedScopeFiles(oppSource.ScopeFiles, findingScope, decisionScope)
+		if len(originScope) == 0 {
+			originScope = unionSortedScopeFiles(normAffected)
+		}
+		return resolvedTaskLineage{
+			TaskOriginClass:            types.TaskOriginOptionalProductOpportunity,
+			RecommendationBucket:       effectiveBucket,
+			OptionalProductOpportunity: true,
+			OriginScopeFiles:           originScope,
+		}
+	}
+
+	// Unresolved or stale SourceOpportunityID fails safe to unclassified_agent.
+	if strings.TrimSpace(req.SourceOpportunityID) != "" && !oppSource.Found {
+		return resolvedTaskLineage{
+			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
+			RecommendationBucket: effectiveBucket,
+			OriginScopeFiles:     unionSortedScopeFiles(findingScope, decisionScope),
+		}
+	}
+
+	// Explicit rejected/deferred/unverified DecisionID cannot be masked by other links.
+	if linkedDec != nil && !decisionVerifiedAccepted {
+		return resolvedTaskLineage{
+			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
+			RecommendationBucket: effectiveBucket,
+			OriginScopeFiles:     unionSortedScopeFiles(oppSource.ScopeFiles, findingScope),
+		}
+	}
+
+	// Resolved non-optional opportunity scope check when caller provided SourceOpportunityID.
+	if oppSource.Found && len(oppSource.ScopeFiles) > 0 && !affectedFilesWithinOriginScope(normAffected, oppSource.ScopeFiles) {
+		return resolvedTaskLineage{
+			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
+			RecommendationBucket: effectiveBucket,
+			OriginScopeFiles:     oppSource.ScopeFiles,
+		}
+	}
+
+	if len(resolvedFindingIDs) > 0 && allFindingsVerified {
+		combinedScope := unionSortedScopeFiles(findingScope, decisionScope, oppSource.ScopeFiles)
+		if affectedFilesWithinOriginScope(normAffected, combinedScope) {
+			return resolvedTaskLineage{
+				TaskOriginClass:      types.TaskOriginVerifiedFinding,
+				RecommendationBucket: effectiveBucket,
+				OriginScopeFiles:     combinedScope,
+			}
+		}
+		return resolvedTaskLineage{
+			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
+			RecommendationBucket: effectiveBucket,
+			OriginScopeFiles:     combinedScope,
+		}
+	}
+
+	if decisionVerifiedAccepted {
+		combinedScope := unionSortedScopeFiles(decisionScope, oppSource.ScopeFiles)
+		if affectedFilesWithinOriginScope(normAffected, combinedScope) {
+			return resolvedTaskLineage{
+				TaskOriginClass:      types.TaskOriginAcceptedDecision,
+				RecommendationBucket: effectiveBucket,
+				OriginScopeFiles:     combinedScope,
+			}
+		}
+		return resolvedTaskLineage{
+			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
+			RecommendationBucket: effectiveBucket,
+			OriginScopeFiles:     combinedScope,
+		}
+	}
+
+	return resolvedTaskLineage{
+		TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
+		RecommendationBucket: effectiveBucket,
+		OriginScopeFiles:     unionSortedScopeFiles(oppSource.ScopeFiles),
+	}
 }

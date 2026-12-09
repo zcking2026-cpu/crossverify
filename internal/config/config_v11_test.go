@@ -193,3 +193,57 @@ func TestTriStateAdaptiveProjectReasoningAndBudgetDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase9DeepImproveDefaultAndHumanEvalOperatorStateDir(t *testing.T) {
+	// 1. DefaultConfig and DefaultFreshConfig both preserve DeepImproveDefault=false ($0 static-first / opt-in).
+	def := DefaultConfig()
+	if def.Defaults.DeepImproveDefault || def.Defaults.HumanEvalOperatorStateDir != "" {
+		t.Fatalf("DefaultConfig Phase 9 defaults unexpected: deep=%v stateDir=%q", def.Defaults.DeepImproveDefault, def.Defaults.HumanEvalOperatorStateDir)
+	}
+	fresh := DefaultFreshConfig()
+	if fresh.Defaults.DeepImproveDefault || fresh.Defaults.HumanEvalOperatorStateDir != "" {
+		t.Fatalf("DefaultFreshConfig Phase 9 defaults unexpected: deep=%v stateDir=%q", fresh.Defaults.DeepImproveDefault, fresh.Defaults.HumanEvalOperatorStateDir)
+	}
+
+	// 2. Operator config preserves ${ENV_VAR} in Save/LoadRaw and expands+trims in Resolve without mutating RawConfig.
+	dir := t.TempDir()
+	wantStateDir := filepath.Join(dir, "operator-human-eval-state")
+	t.Setenv("CV_TEST_HUMAN_EVAL_DIR", wantStateDir)
+
+	cfgPath := filepath.Join(dir, "operator-config.yaml")
+	rawToSave := &RawConfig{
+		Defaults: DefaultsConfig{
+			DeepImproveDefault:        true,
+			HumanEvalOperatorStateDir: "  ${CV_TEST_HUMAN_EVAL_DIR}  ",
+		},
+	}
+	if err := Save(cfgPath, rawToSave); err != nil {
+		t.Fatalf("Save operator config: %v", err)
+	}
+
+	rawLoaded, err := LoadRaw(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadRaw operator config: %v", err)
+	}
+	if !rawLoaded.Defaults.DeepImproveDefault {
+		t.Fatalf("LoadRaw lost DeepImproveDefault=true")
+	}
+	if rawLoaded.Defaults.HumanEvalOperatorStateDir != "  ${CV_TEST_HUMAN_EVAL_DIR}  " {
+		t.Fatalf("LoadRaw mutated HumanEvalOperatorStateDir placeholder: got %q", rawLoaded.Defaults.HumanEvalOperatorStateDir)
+	}
+
+	resolved, _, err := rawLoaded.Resolve()
+	if err != nil {
+		t.Fatalf("Resolve operator config: %v", err)
+	}
+	if !resolved.Defaults.DeepImproveDefault {
+		t.Fatalf("Resolve lost DeepImproveDefault=true")
+	}
+	if resolved.Defaults.HumanEvalOperatorStateDir != wantStateDir {
+		t.Fatalf("resolved HumanEvalOperatorStateDir = %q, want %q", resolved.Defaults.HumanEvalOperatorStateDir, wantStateDir)
+	}
+	// RawConfig must remain unmutated after Resolve.
+	if rawLoaded.Defaults.HumanEvalOperatorStateDir != "  ${CV_TEST_HUMAN_EVAL_DIR}  " {
+		t.Fatalf("Resolve mutated RawConfig.Defaults.HumanEvalOperatorStateDir: got %q", rawLoaded.Defaults.HumanEvalOperatorStateDir)
+	}
+}
