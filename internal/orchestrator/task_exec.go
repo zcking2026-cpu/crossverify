@@ -323,21 +323,31 @@ func isFindingVerifiedForTaskLineageInState(rawFID string, st *persistence.Colla
 }
 
 // ResolveEffectiveTaskOriginClass returns the authoritative task provenance class for task.
-// Optional product/speculative classification is ALWAYS preserved independently of finding validation.
+// Optional product/speculative classification is ALWAYS preserved independently of finding validation,
+// except when upgraded in a single step by a user-selected objective grant.
 // Tasks linking only unverified (PENDING/REJECTED/UNKNOWN) findings without a verified accepted
 // DecisionRecord fail safe to TaskOriginUnclassifiedAgent.
 func ResolveEffectiveTaskOriginClass(task types.ImprovementTask, st *persistence.CollabState) string {
+	persistedOrigin := strings.ToLower(strings.TrimSpace(task.TaskOriginClass))
+	if persistedOrigin == types.TaskOriginUserAuthorizedRequest &&
+		strings.TrimSpace(task.ObjectiveGrantID) != "" &&
+		!task.OptionalProductOpportunity &&
+		(!isOptionalRecommendationBucket(task.RecommendationBucket) || (task.UserSelectedOpportunity && strings.TrimSpace(task.SourceOpportunityID) != "")) {
+		return types.TaskOriginUserAuthorizedRequest
+	}
 	if task.OptionalProductOpportunity ||
 		isOptionalRecommendationBucket(task.RecommendationBucket) ||
-		strings.EqualFold(strings.TrimSpace(task.TaskOriginClass), types.TaskOriginOptionalProductOpportunity) {
+		persistedOrigin == types.TaskOriginOptionalProductOpportunity {
 		return types.TaskOriginOptionalProductOpportunity
 	}
 
-	persistedOrigin := strings.ToLower(strings.TrimSpace(task.TaskOriginClass))
 	switch persistedOrigin {
 	case types.TaskOriginOptionalProductOpportunity:
 		return types.TaskOriginOptionalProductOpportunity
 	case types.TaskOriginUnclassifiedAgent:
+		return types.TaskOriginUnclassifiedAgent
+	case types.TaskOriginUserAuthorizedRequest:
+		// Persisted user_authorized_request without a valid objective_grant_id fails closed.
 		return types.TaskOriginUnclassifiedAgent
 	case types.TaskOriginVerifiedFinding:
 		if st == nil {
@@ -423,6 +433,55 @@ func ResolveEffectiveTaskOriginClass(task types.ImprovementTask, st *persistence
 	}
 
 	return types.TaskOriginUnclassifiedAgent
+}
+
+// ResolveEffectiveTaskOriginClassWithGrant live-revalidates bound ObjectiveGrantRecords for
+// user_authorized_request tasks (and any task carrying ObjectiveGrantID) against
+// (wsHash, auditID, callerSessionID, now), failing closed on expiry, revocation, tamper,
+// workspace/audit mismatch, or host-session mismatch.
+func ResolveEffectiveTaskOriginClassWithGrant(
+	task *types.ImprovementTask,
+	st *persistence.CollabState,
+	execLease *session.ExecutionLeaseStore,
+	wsHash, auditID, callerSessionID string,
+	now time.Time,
+) (originClass string, grant *types.ObjectiveGrantRecord, grantErr error) {
+	if task == nil {
+		return types.TaskOriginUnclassifiedAgent, nil, nil
+	}
+	persistedOrigin := strings.ToLower(strings.TrimSpace(task.TaskOriginClass))
+	grantID := strings.TrimSpace(task.ObjectiveGrantID)
+	if persistedOrigin == types.TaskOriginUserAuthorizedRequest || grantID != "" {
+		fallbackOrigin := types.TaskOriginUnclassifiedAgent
+		if task.UserSelectedOpportunity ||
+			task.OptionalProductOpportunity ||
+			isOptionalRecommendationBucket(task.RecommendationBucket) {
+			fallbackOrigin = types.TaskOriginOptionalProductOpportunity
+		}
+		if task.OptionalProductOpportunity && !task.UserSelectedOpportunity {
+			return types.TaskOriginOptionalProductOpportunity, nil, nil
+		}
+		if grantID == "" {
+			return fallbackOrigin, nil, fmt.Errorf("%w: task %s claims user_authorized_request without objective_grant_id", session.ErrInvalidObjectiveGrant, task.ID)
+		}
+		if isOptionalRecommendationBucket(task.RecommendationBucket) && !task.UserSelectedOpportunity {
+			return types.TaskOriginOptionalProductOpportunity, nil, fmt.Errorf("%w: optional task %s was not explicitly selected by user objective grant %s", session.ErrInvalidObjectiveGrant, task.ID, grantID)
+		}
+		resolvedGrant, gerr := resolveAuthorizedObjectiveGrantWithStore(execLease, wsHash, auditID, grantID, callerSessionID, now)
+		if gerr != nil || resolvedGrant == nil {
+			if gerr == nil {
+				gerr = fmt.Errorf("%w: objective grant %s not found or unauthorized", session.ErrInvalidObjectiveGrant, grantID)
+			}
+			return fallbackOrigin, nil, gerr
+		}
+		if task.UserSelectedOpportunity {
+			if strings.TrimSpace(task.SourceOpportunityID) == "" || !grantSelectsOpportunity(resolvedGrant, task.SourceOpportunityID) {
+				return types.TaskOriginOptionalProductOpportunity, nil, fmt.Errorf("%w: objective grant %s does not authorize selected opportunity %q", session.ErrInvalidObjectiveGrant, resolvedGrant.GrantID, task.SourceOpportunityID)
+			}
+		}
+		return types.TaskOriginUserAuthorizedRequest, resolvedGrant, nil
+	}
+	return ResolveEffectiveTaskOriginClass(*task, st), nil, nil
 }
 
 func resolveEffectiveTaskOriginScopeFiles(task types.ImprovementTask, st *persistence.CollabState) []string {
@@ -606,6 +665,26 @@ func validateTaskApprovalRecord(
 		}
 	}
 	return nil
+}
+
+func validateTaskApprovalRecordWithGrantFallback(
+	approval *types.TaskApprovalRecord,
+	expectedOrigin string,
+	persistedOrigin string,
+	grantInvalidated bool,
+	taskAffected []string,
+	originScope []string,
+	targetPaths []string,
+	requireOptIn bool,
+) error {
+	if approval != nil &&
+		grantInvalidated &&
+		!requireOptIn &&
+		strings.EqualFold(strings.TrimSpace(persistedOrigin), types.TaskOriginUserAuthorizedRequest) &&
+		strings.EqualFold(strings.TrimSpace(approval.TaskOriginClass), types.TaskOriginUserAuthorizedRequest) {
+		return validateTaskApprovalRecord(approval, types.TaskOriginUserAuthorizedRequest, taskAffected, originScope, targetPaths, false)
+	}
+	return validateTaskApprovalRecord(approval, expectedOrigin, taskAffected, originScope, targetPaths, requireOptIn)
 }
 
 func isExecutableTaskStatus(status types.ImprovementTaskStatus) bool {
@@ -909,7 +988,37 @@ func buildEffectiveTaskPermissionSummary(cfg *config.Config, sess *persistence.S
 		effAutonomy.Mode = config.AutonomyModeAdvisory
 		effAutonomy.AllowWrites = false
 	}
-	return config.ExplainAutonomyPolicy(effAutonomy) + " | Git: " + config.ExplainEffectiveGitPolicy()
+
+	effCfg := *cfg
+	effCfg.Autonomy = effAutonomy
+	canonWS := ""
+	if sess != nil {
+		if rawWS := session.ResolveSessionWorkspace(sess); strings.TrimSpace(rawWS) != "" {
+			if norm, err := config.NormalizeWorkspacePath(rawWS); err == nil {
+				canonWS = norm
+			} else {
+				canonWS = rawWS
+			}
+		}
+	}
+	wsWriteAuth := config.ResolveWorkspaceWriteAuthorization(&effCfg, canonWS)
+
+	displayAutonomy := effAutonomy
+	var writeAuthDesc string
+	switch wsWriteAuth.Source {
+	case "global_allow_writes":
+		writeAuthDesc = "global_allow_writes"
+	case "workspace_grant":
+		displayAutonomy.AllowWrites = true
+		if len(wsWriteAuth.ScopePaths) > 0 {
+			writeAuthDesc = fmt.Sprintf("workspace_grant (scope_paths=[%s])", strings.Join(wsWriteAuth.ScopePaths, ", "))
+		} else {
+			writeAuthDesc = "workspace_grant"
+		}
+	default:
+		writeAuthDesc = "denied"
+	}
+	return config.ExplainAutonomyPolicy(displayAutonomy) + " | Writes: " + writeAuthDesc + " | Git: " + config.ExplainEffectiveGitPolicy()
 }
 
 func (tc *tasksCoordinator) planTask(

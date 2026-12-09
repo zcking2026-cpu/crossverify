@@ -180,14 +180,24 @@ func RunPreToolWithOptions(stdin io.Reader, stdout, stderr io.Writer, opts HookO
 	})
 
 	// Unconditionally block agents from self-approving, self-confirming, self-rolling-back, self-overriding,
-	// or self-attesting human evaluations via `crossverify approve`, `crossverify override`, `crossverify tasks approve`,
-	// `crossverify tasks confirm`, `crossverify tasks rollback`, or `crossverify eval human attest`
+	// self-attesting human evaluations, self-issuing objective grants, forging host user-prompt lifecycle hooks,
+	// or self-granting workspace writes/unconfined test execution via `crossverify approve`, `crossverify override`,
+	// `crossverify authorize`, `crossverify tasks approve|confirm|rollback`, `crossverify eval human attest`,
+	// `crossverify hook user-prompt|pre-invocation`, or write-granting `crossverify init` flags
 	// (even through shell wrappers or `go run ./cmd/crossverify` and even in advisory or protected mode).
 	if parseRes.ForbiddenCmd != "" {
 		lowForb := strings.ToLower(parseRes.ForbiddenCmd)
 		switch {
 		case strings.Contains(lowForb, "override"):
 			return reply(false, "CrossVerify policy: 'crossverify override' is restricted to interactive human sign-off in a local terminal. Agents must not self-approve or self-override audits.")
+		case lowForb == "crossverify authorize":
+			return reply(false, "CrossVerify policy: 'crossverify authorize' is restricted to interactive human operator authorization in a local terminal (TTY). Agents must not self-issue objective grants.")
+		case lowForb == "crossverify hook user-prompt":
+			return reply(false, "CrossVerify policy: 'crossverify hook user-prompt' is reserved for host-native prompt lifecycle hooks. Agents must not forge user-prompt lifecycle hooks.")
+		case lowForb == "crossverify hook pre-invocation":
+			return reply(false, "CrossVerify policy: 'crossverify hook pre-invocation' is reserved for host-native pre-invocation lifecycle hooks. Agents must not forge host pre-invocation hooks.")
+		case strings.HasPrefix(lowForb, "crossverify init"):
+			return reply(false, fmt.Sprintf("CrossVerify policy: '%s' grants operator write or execution permissions and is restricted to the human operator in a local terminal. Agents must not self-grant workspace writes or unconfined test execution.", parseRes.ForbiddenCmd))
 		case lowForb == "crossverify tasks approve":
 			return reply(false, "CrossVerify policy: 'crossverify tasks approve' is restricted to interactive human approval in a local terminal. Agents must not self-approve task execution plans.")
 		case lowForb == "crossverify tasks confirm":

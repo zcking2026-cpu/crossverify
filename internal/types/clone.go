@@ -1121,3 +1121,243 @@ func CloneSystemImpactReport(src SystemImpactReport) SystemImpactReport {
 	dst.Warnings = CloneStringSlice(src.Warnings)
 	return dst
 }
+
+// CloneObjectiveGrantRecord returns a deep copy of src.
+func CloneObjectiveGrantRecord(src ObjectiveGrantRecord) ObjectiveGrantRecord {
+	dst := src
+	dst.AllowedAuditIDs = CloneStringSlice(src.AllowedAuditIDs)
+	dst.AllowedScopePaths = CloneStringSlice(src.AllowedScopePaths)
+	dst.SelectedOpportunityIDs = CloneStringSlice(src.SelectedOpportunityIDs)
+	dst.RevokedAt = cloneTimePtr(src.RevokedAt)
+	return dst
+}
+
+// CloneAutoReviewFinding returns a copy of src.
+func CloneAutoReviewFinding(src AutoReviewFinding) AutoReviewFinding {
+	return src
+}
+
+// CloneAutoReviewFindings returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneAutoReviewFindings(src []AutoReviewFinding) []AutoReviewFinding {
+	if src == nil {
+		return nil
+	}
+	dst := make([]AutoReviewFinding, len(src))
+	copy(dst, src)
+	return dst
+}
+
+// CloneAutoReviewDisagreement returns a deep copy of src.
+func CloneAutoReviewDisagreement(src AutoReviewDisagreement) AutoReviewDisagreement {
+	dst := src
+	dst.Positions = CloneStringMap(src.Positions)
+	return dst
+}
+
+// CloneAutoReviewDisagreements returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneAutoReviewDisagreements(src []AutoReviewDisagreement) []AutoReviewDisagreement {
+	if src == nil {
+		return nil
+	}
+	dst := make([]AutoReviewDisagreement, len(src))
+	for i, item := range src {
+		dst[i] = CloneAutoReviewDisagreement(item)
+	}
+	return dst
+}
+
+// CloneAutoReviewClaim returns a deep copy of src.
+func CloneAutoReviewClaim(src *AutoReviewClaim) *AutoReviewClaim {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+// CloneAutoReviewReport returns a deep copy of src.
+func CloneAutoReviewReport(src *AutoReviewReport) *AutoReviewReport {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.ModelsUsed = CloneStringSlice(src.ModelsUsed)
+	dst.ProviderFamilies = CloneStringSlice(src.ProviderFamilies)
+	dst.ChangedFiles = CloneStringSlice(src.ChangedFiles)
+	dst.StagedFiles = CloneStringSlice(src.StagedFiles)
+	dst.UnstagedFiles = CloneStringSlice(src.UnstagedFiles)
+	dst.UntrackedFiles = CloneStringSlice(src.UntrackedFiles)
+	dst.DeletedFiles = CloneStringSlice(src.DeletedFiles)
+	dst.RenamedFiles = CloneStringSlice(src.RenamedFiles)
+	dst.StaticFacts = CloneStringSlice(src.StaticFacts)
+	dst.ConfirmedIssues = CloneAutoReviewFindings(src.ConfirmedIssues)
+	dst.SuggestedImprovements = CloneAutoReviewFindings(src.SuggestedImprovements)
+	dst.Disagreements = CloneAutoReviewDisagreements(src.Disagreements)
+	dst.OmittedFiles = CloneStringSlice(src.OmittedFiles)
+	dst.DeliveredAt = cloneTimePtr(src.DeliveredAt)
+	return &dst
+}
+
+// ClonePublicationValidationReceipt returns a deep copy of src.
+func ClonePublicationValidationReceipt(src *PublicationValidationReceipt) *PublicationValidationReceipt {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.ValidatedPaths = CloneStringSlice(src.ValidatedPaths)
+	dst.ValidationCommands = CloneStringSlice(src.ValidationCommands)
+	dst.ExitCodes = cloneStringIntMap(src.ExitCodes)
+	return &dst
+}
+
+// ClonePublicationRecord returns a deep copy of src.
+func ClonePublicationRecord(src *PublicationRecord) *PublicationRecord {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.RecoveryCommands = CloneStringSlice(src.RecoveryCommands)
+	return &dst
+}
+
+// CloneHostCapabilityEntry returns a deep copy of src.
+func CloneHostCapabilityEntry(src HostCapabilityEntry) HostCapabilityEntry {
+	dst := src
+	dst.VerifiedEvents = CloneStringSlice(src.VerifiedEvents)
+	dst.ExperimentalEvents = CloneStringSlice(src.ExperimentalEvents)
+	dst.FallbackCommands = CloneStringSlice(src.FallbackCommands)
+	return dst
+}
+
+// CloneHostCapabilityEntries returns a deep copy of src, preserving nil vs non-nil empty slices.
+func CloneHostCapabilityEntries(src []HostCapabilityEntry) []HostCapabilityEntry {
+	if src == nil {
+		return nil
+	}
+	dst := make([]HostCapabilityEntry, len(src))
+	for i, item := range src {
+		dst[i] = CloneHostCapabilityEntry(item)
+	}
+	return dst
+}
+
+// CloneWorkflowObjectiveView returns a deep copy of src.
+func CloneWorkflowObjectiveView(src WorkflowObjectiveView) WorkflowObjectiveView {
+	dst := src
+	dst.ScopePaths = CloneStringSlice(src.ScopePaths)
+	dst.SelectedOpportunityIDs = CloneStringSlice(src.SelectedOpportunityIDs)
+	dst.ExpiresAt = cloneTimePtr(src.ExpiresAt)
+	return dst
+}
+
+// CloneWorkflowLocalChangesView returns a deep copy of src.
+func CloneWorkflowLocalChangesView(src WorkflowLocalChangesView) WorkflowLocalChangesView {
+	dst := src
+	dst.StagedFiles = CloneStringSlice(src.StagedFiles)
+	dst.UnstagedFiles = CloneStringSlice(src.UnstagedFiles)
+	dst.UntrackedFiles = CloneStringSlice(src.UntrackedFiles)
+	dst.DeletedFiles = CloneStringSlice(src.DeletedFiles)
+	dst.RenamedFiles = CloneStringSlice(src.RenamedFiles)
+	return dst
+}
+
+// CloneWorkflowModelsView returns a deep copy of src.
+func CloneWorkflowModelsView(src WorkflowModelsView) WorkflowModelsView {
+	dst := src
+	dst.ConfiguredExternalModels = CloneStringSlice(src.ConfiguredExternalModels)
+	dst.ExternalFamilies = CloneStringSlice(src.ExternalFamilies)
+	dst.HostCapabilities = CloneHostCapabilityEntries(src.HostCapabilities)
+	return dst
+}
+
+// CloneWorkflowLocalReviewView returns a deep copy of src.
+func CloneWorkflowLocalReviewView(src WorkflowLocalReviewView) WorkflowLocalReviewView {
+	dst := src
+	dst.ModelsUsed = CloneStringSlice(src.ModelsUsed)
+	dst.ProviderFamilies = CloneStringSlice(src.ProviderFamilies)
+	dst.Report = CloneAutoReviewReport(src.Report)
+	return dst
+}
+
+// CloneWorkflowLocalReviewViewPtr returns a deep copy of a pointer to WorkflowLocalReviewView.
+func CloneWorkflowLocalReviewViewPtr(src *WorkflowLocalReviewView) *WorkflowLocalReviewView {
+	if src == nil {
+		return nil
+	}
+	cp := CloneWorkflowLocalReviewView(*src)
+	return &cp
+}
+
+// CloneWorkflowDisagreementItem returns a deep copy of src.
+func CloneWorkflowDisagreementItem(src WorkflowDisagreementItem) WorkflowDisagreementItem {
+	dst := src
+	dst.Positions = CloneStringMap(src.Positions)
+	return dst
+}
+
+// CloneWorkflowTestRecord returns a deep copy of src.
+func CloneWorkflowTestRecord(src WorkflowTestRecord) WorkflowTestRecord {
+	dst := src
+	dst.RecordedAt = cloneTimePtr(src.RecordedAt)
+	return dst
+}
+
+// CloneWorkflowRepairsView returns a deep copy of src.
+func CloneWorkflowRepairsView(src WorkflowRepairsView) WorkflowRepairsView {
+	dst := src
+	dst.Blockers = CloneStringSlice(src.Blockers)
+	return dst
+}
+
+// CloneWorkflowVerificationBadges returns a deep copy of src.
+func CloneWorkflowVerificationBadges(src WorkflowVerificationBadges) WorkflowVerificationBadges {
+	dst := src
+	dst.WriteScopePaths = CloneStringSlice(src.WriteScopePaths)
+	dst.PendingConfirmationTaskIDs = CloneStringSlice(src.PendingConfirmationTaskIDs)
+	return dst
+}
+
+// CloneWorkflowGitPublicationView returns a deep copy of src.
+func CloneWorkflowGitPublicationView(src WorkflowGitPublicationView) WorkflowGitPublicationView {
+	dst := src
+	dst.AllowedRemoteNames = CloneStringSlice(src.AllowedRemoteNames)
+	dst.AllowedBranchPatterns = CloneStringSlice(src.AllowedBranchPatterns)
+	dst.LatestPublication = ClonePublicationRecord(src.LatestPublication)
+	return dst
+}
+
+// CloneWorkspaceWorkflowStatus returns a deep copy of src.
+func CloneWorkspaceWorkflowStatus(src *WorkspaceWorkflowStatus) *WorkspaceWorkflowStatus {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.CurrentObjective = CloneWorkflowObjectiveView(src.CurrentObjective)
+	dst.LocalChanges = CloneWorkflowLocalChangesView(src.LocalChanges)
+	dst.ParticipatingModels = CloneWorkflowModelsView(src.ParticipatingModels)
+	dst.LocalReview = CloneWorkflowLocalReviewView(src.LocalReview)
+	if src.ConfirmedIssues != nil {
+		dst.ConfirmedIssues = make([]WorkflowIssueItem, len(src.ConfirmedIssues))
+		copy(dst.ConfirmedIssues, src.ConfirmedIssues)
+	}
+	if src.SuggestedImprovements != nil {
+		dst.SuggestedImprovements = make([]WorkflowImprovementItem, len(src.SuggestedImprovements))
+		copy(dst.SuggestedImprovements, src.SuggestedImprovements)
+	}
+	if src.Disagreements != nil {
+		dst.Disagreements = make([]WorkflowDisagreementItem, len(src.Disagreements))
+		for i, item := range src.Disagreements {
+			dst.Disagreements[i] = CloneWorkflowDisagreementItem(item)
+		}
+	}
+	if src.TestsExecuted != nil {
+		dst.TestsExecuted = make([]WorkflowTestRecord, len(src.TestsExecuted))
+		for i, item := range src.TestsExecuted {
+			dst.TestsExecuted[i] = CloneWorkflowTestRecord(item)
+		}
+	}
+	dst.RepairsCompleted = CloneWorkflowRepairsView(src.RepairsCompleted)
+	dst.VerificationStatus = CloneWorkflowVerificationBadges(src.VerificationStatus)
+	dst.GitPublication = CloneWorkflowGitPublicationView(src.GitPublication)
+	return &dst
+}

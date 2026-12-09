@@ -310,6 +310,10 @@ func (ic *intelCoordinator) ProjectWithHost(
 		resp, rerr = ic.projectImpact(ctx, sb, pol, normReq, hostClientName, explicitReasoningDepth, adaptivePlan, onProgress)
 	case transport.ProjectActionImprove:
 		resp, rerr = ic.projectImprove(ctx, sb, pol, normReq, hostClientName, onProgress)
+	case transport.ProjectActionReview:
+		resp, rerr = ic.projectReview(ctx, sb, pol, normReq)
+	case transport.ProjectActionWorkflowStatus:
+		resp, rerr = ic.projectWorkflowStatus(ctx, sb, pol, normReq, hostClientName)
 	default:
 		return nil, fmt.Errorf("unsupported project action %q", normReq.Action)
 	}

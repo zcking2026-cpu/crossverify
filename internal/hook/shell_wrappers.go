@@ -2,6 +2,7 @@ package hook
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -562,8 +563,11 @@ func normSubcmd(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// Block `crossverify approve`, `crossverify override`, `crossverify tasks approve`,
-// `crossverify tasks confirm`, `crossverify tasks rollback`, and `crossverify eval human attest`
+// Block `crossverify approve`, `crossverify override`, non-read-only `crossverify authorize`
+// (allowing only unambiguous effective `crossverify authorize --status`),
+// `crossverify tasks approve|confirm|rollback`, `crossverify eval human attest`,
+// `crossverify hook user-prompt|pre-invocation`, and human-only / write-granting `crossverify init` flags
+// (`--allow-writes`, `--allow-unconfined-tests`, `--workspace`, `--interactive`)
 // (including via `go run ./cmd/crossverify ...`, wrapped shells, dynamic subcommands, or unknown leading flags).
 func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDialect, autoCompat bool) (ParseResult, bool) {
 	argStart, ok := findCrossVerifyArgStart(tokens, cmdIdx, dialect)
@@ -610,8 +614,8 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 			}, true
 		}
 		if sawUnknownFlag {
-			// Keep scanning remainder in case `approve`/`override`/`tasks approve`/`tasks confirm`/`tasks rollback`/`eval human attest`
-			// followed a value-bearing unknown flag like `--unknown val approve` or `--config cfg.yaml eval human attest`.
+			// Keep scanning remainder in case a forbidden subcommand or write-granting init flag
+			// followed a value-bearing unknown flag like `--unknown val approve` or `--config cfg.yaml authorize`.
 			for k := j; k < len(tokens); k++ {
 				kSub := normSubcmd(tokens[k].val)
 				if k > j && kSub == "approve" {
@@ -630,6 +634,11 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 						UnsupportedCode: DenialSelfApprovalForbidden,
 					}, true
 				}
+				if kSub == "authorize" {
+					if res := evaluateCrossVerifyAuthorizeArgs(tokens, k+1, dialect, autoCompat); res.ForbiddenCmd != "" {
+						return res, true
+					}
+				}
 				if kSub == "tasks" {
 					if res := evaluateCrossVerifyTasksArgs(tokens, k+1, dialect, autoCompat); res.ForbiddenCmd != "" {
 						return res, true
@@ -640,14 +649,33 @@ func evaluateCrossVerifyCommand(tokens []shellToken, cmdIdx int, dialect ShellDi
 						return res, true
 					}
 				}
+				if kSub == "hook" {
+					if res := evaluateCrossVerifyHookArgs(tokens, k+1, dialect, autoCompat); res.ForbiddenCmd != "" {
+						return res, true
+					}
+				}
+				if kSub == "init" {
+					if res := evaluateCrossVerifyInitArgs(tokens, k+1, dialect, autoCompat); res.ForbiddenCmd != "" {
+						return res, true
+					}
+				}
 			}
 			return failUnsupported(DenialUnsupportedSyntax, "crossverify invocation with unknown flags before subcommand; failing closed"), true
+		}
+		if sub == "authorize" {
+			return evaluateCrossVerifyAuthorizeArgs(tokens, j+1, dialect, autoCompat), true
 		}
 		if sub == "tasks" {
 			return evaluateCrossVerifyTasksArgs(tokens, j+1, dialect, autoCompat), true
 		}
 		if sub == "eval" {
 			return evaluateCrossVerifyEvalArgs(tokens, j+1, dialect, autoCompat), true
+		}
+		if sub == "hook" {
+			return evaluateCrossVerifyHookArgs(tokens, j+1, dialect, autoCompat), true
+		}
+		if sub == "init" {
+			return evaluateCrossVerifyInitArgs(tokens, j+1, dialect, autoCompat), true
 		}
 		foundSub = true
 		break
@@ -1016,6 +1044,342 @@ func evaluateCrossVerifyTasksArgs(tokens []shellToken, startIdx int, dialect She
 	}
 	if sawUnknownFlag && !foundSub {
 		return failUnsupported(DenialUnsupportedSyntax, "crossverify tasks invocation with unknown flags; failing closed")
+	}
+	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
+}
+
+// evaluateCrossVerifyHookArgs unconditionally blocks `crossverify hook user-prompt` and
+// `crossverify hook pre-invocation` (including after flags, `--`, or unknown flags) and
+// fails closed on dynamic subcommands/flags, while keeping `post-tool`, `stop`, `install`,
+// `pre-tool`, `git-pre-commit`, `git-pre-push`, and `auto-review-worker` allowed.
+func evaluateCrossVerifyHookArgs(tokens []shellToken, startIdx int, dialect ShellDialect, autoCompat bool) ParseResult {
+	failUnsupported := func(code DenialCode, msg string) ParseResult {
+		return ParseResult{
+			Status:          ParseUnsupported,
+			Dialect:         dialect,
+			UnsupportedCode: code,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
+		}
+	}
+	isDynamic := func(tok shellToken) bool {
+		return isTokenDynamic(tok, dialect) || ((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(tok.val, "@") && !tok.quoted)
+	}
+	forbidden := func(cmd string) ParseResult {
+		return ParseResult{
+			Status:          ParseOKGated,
+			Dialect:         dialect,
+			ForbiddenCmd:    cmd,
+			UnsupportedCode: DenialSelfApprovalForbidden,
+		}
+	}
+	forbiddenSubcmd := func(val string) (string, bool) {
+		switch normSubcmd(val) {
+		case "user-prompt", "user_prompt", "userprompt", "userpromptsubmit":
+			return "crossverify hook user-prompt", true
+		case "pre-invocation", "pre_invocation", "preinvocation":
+			return "crossverify hook pre-invocation", true
+		default:
+			return "", false
+		}
+	}
+
+	sawUnknownFlag := false
+	foundSub := false
+	for k := startIdx; k < len(tokens); k++ {
+		tok := tokens[k]
+		trimmed := strings.TrimSpace(tok.val)
+		if trimmed == "--" {
+			if k+1 < len(tokens) {
+				next := tokens[k+1]
+				if isDynamic(next) {
+					return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify hook subcommand %q cannot be verified; failing closed", RedactSensitiveTokens(next.val)))
+				}
+				if cmd, ok := forbiddenSubcmd(next.val); ok {
+					return forbidden(cmd)
+				}
+			}
+			break
+		}
+		if strings.HasPrefix(trimmed, "-") && len(trimmed) > 1 {
+			if isDynamic(tok) {
+				return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify hook flag %q cannot be verified; failing closed", RedactSensitiveTokens(tok.val)))
+			}
+			flagName := strings.TrimLeft(trimmed, "-")
+			hasEq := false
+			if eq := strings.IndexByte(flagName, '='); eq >= 0 {
+				flagName = flagName[:eq]
+				hasEq = true
+			}
+			switch strings.ToLower(strings.TrimSpace(flagName)) {
+			case "h", "help":
+				continue
+			case "config", "format", "sessions-dir":
+				if !hasEq && k+1 < len(tokens) {
+					if _, ok := forbiddenSubcmd(tokens[k+1].val); !ok {
+						k++
+					}
+				}
+				continue
+			default:
+				sawUnknownFlag = true
+				continue
+			}
+		}
+		if isDynamic(tok) {
+			return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify hook subcommand %q cannot be verified; failing closed", RedactSensitiveTokens(tok.val)))
+		}
+		if cmd, ok := forbiddenSubcmd(tok.val); ok {
+			return forbidden(cmd)
+		}
+		if sawUnknownFlag {
+			for m := k + 1; m < len(tokens); m++ {
+				if cmd, ok := forbiddenSubcmd(tokens[m].val); ok {
+					return forbidden(cmd)
+				}
+			}
+			return failUnsupported(DenialUnsupportedSyntax, "crossverify hook invocation with unknown flags before subcommand; failing closed")
+		}
+		foundSub = true
+		break
+	}
+	if sawUnknownFlag && !foundSub {
+		return failUnsupported(DenialUnsupportedSyntax, "crossverify hook invocation with unknown flags; failing closed")
+	}
+	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
+}
+
+func isExplicitBoolFalse(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "false", "0", "f":
+		return true
+	default:
+		return false
+	}
+}
+
+// evaluateCrossVerifyAuthorizeArgs allows ONLY an unambiguous effective read-only
+// `crossverify authorize --status` invocation (effective `--status=true` / `--status` / `-status`
+// with ONLY optional read-only flags `--workspace`, `--json`, `--config`, `--sessions-dir` and
+// their literal values, with NO positional args, NO mutation/grant/revoke flags, NO `--status=false`,
+// NO unknown/ambiguous flags, and NO `--` trailing args). All other `crossverify authorize`
+// invocations are unconditionally blocked as human-only (or fail closed on dynamic arguments).
+func evaluateCrossVerifyAuthorizeArgs(tokens []shellToken, startIdx int, dialect ShellDialect, autoCompat bool) ParseResult {
+	failUnsupported := func(code DenialCode, msg string) ParseResult {
+		return ParseResult{
+			Status:          ParseUnsupported,
+			Dialect:         dialect,
+			UnsupportedCode: code,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
+		}
+	}
+	isDynamic := func(tok shellToken) bool {
+		return isTokenDynamic(tok, dialect) || ((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(tok.val, "@") && !tok.quoted)
+	}
+	forbidden := func() ParseResult {
+		return ParseResult{
+			Status:          ParseOKGated,
+			Dialect:         dialect,
+			ForbiddenCmd:    "crossverify authorize",
+			UnsupportedCode: DenialSelfApprovalForbidden,
+		}
+	}
+
+	if startIdx >= len(tokens) {
+		return forbidden()
+	}
+
+	statusTrue := false
+	var firstDynTok string
+	for k := startIdx; k < len(tokens); k++ {
+		tok := tokens[k]
+		if isDynamic(tok) {
+			if firstDynTok == "" {
+				firstDynTok = tok.val
+			}
+			continue
+		}
+		raw := tok.val
+		if raw == "--" || !strings.HasPrefix(raw, "-") || len(raw) < 2 {
+			return forbidden()
+		}
+		name := raw[1:]
+		if strings.HasPrefix(name, "-") {
+			name = name[1:]
+		}
+		if name == "" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "=") {
+			return forbidden()
+		}
+		hasEq := false
+		eqVal := ""
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			eqVal = name[eq+1:]
+			name = name[:eq]
+			hasEq = true
+		}
+		switch name {
+		case "status":
+			if !hasEq {
+				statusTrue = true
+				continue
+			}
+			b, err := strconv.ParseBool(eqVal)
+			if err != nil || !b {
+				return forbidden()
+			}
+			statusTrue = true
+		case "json":
+			if hasEq {
+				if _, err := strconv.ParseBool(eqVal); err != nil {
+					return forbidden()
+				}
+			}
+		case "workspace", "config", "sessions-dir":
+			if hasEq {
+				if strings.TrimSpace(eqVal) == "" {
+					return forbidden()
+				}
+				continue
+			}
+			if k+1 >= len(tokens) {
+				return forbidden()
+			}
+			next := tokens[k+1]
+			if isDynamic(next) {
+				if firstDynTok == "" {
+					firstDynTok = next.val
+				}
+				k++
+				continue
+			}
+			if strings.TrimSpace(next.val) == "" || strings.HasPrefix(strings.TrimSpace(next.val), "-") {
+				return forbidden()
+			}
+			k++
+		default:
+			return forbidden()
+		}
+	}
+	if firstDynTok != "" {
+		return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify authorize argument %q cannot be verified; failing closed", RedactSensitiveTokens(firstDynTok)))
+	}
+	if !statusTrue {
+		return forbidden()
+	}
+	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
+}
+
+// evaluateCrossVerifyInitArgs unconditionally blocks human-only / write-granting `crossverify init` flags
+// (`--allow-writes`, `--allow-unconfined-tests`, `--workspace`, `--interactive`, including single-dash and `=...` forms)
+// and fails closed on dynamic or unknown flags, while keeping read-only / help invocations allowed.
+func evaluateCrossVerifyInitArgs(tokens []shellToken, startIdx int, dialect ShellDialect, autoCompat bool) ParseResult {
+	failUnsupported := func(code DenialCode, msg string) ParseResult {
+		return ParseResult{
+			Status:          ParseUnsupported,
+			Dialect:         dialect,
+			UnsupportedCode: code,
+			UnsupportedErr:  RedactSensitiveTokens(msg),
+		}
+	}
+	isDynamic := func(tok shellToken) bool {
+		return isTokenDynamic(tok, dialect) || ((dialect == DialectPowerShell || autoCompat) && strings.HasPrefix(tok.val, "@") && !tok.quoted)
+	}
+	forbidden := func(cmd string) ParseResult {
+		return ParseResult{
+			Status:          ParseOKGated,
+			Dialect:         dialect,
+			ForbiddenCmd:    cmd,
+			UnsupportedCode: DenialSelfApprovalForbidden,
+		}
+	}
+	forbiddenInitFlag := func(raw string) (string, bool) {
+		trimmed := strings.TrimSpace(raw)
+		if !strings.HasPrefix(trimmed, "-") || len(trimmed) <= 1 || trimmed == "--" {
+			return "", false
+		}
+		name := strings.TrimLeft(trimmed, "-")
+		hasEq := false
+		eqVal := ""
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			eqVal = name[eq+1:]
+			name = name[:eq]
+			hasEq = true
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "allow-writes":
+			if !hasEq || !isExplicitBoolFalse(eqVal) {
+				return "crossverify init --allow-writes", true
+			}
+			return "", false
+		case "allow-unconfined-tests":
+			if !hasEq || !isExplicitBoolFalse(eqVal) {
+				return "crossverify init --allow-unconfined-tests", true
+			}
+			return "", false
+		case "workspace":
+			return "crossverify init --workspace", true
+		case "interactive":
+			if !hasEq || !isExplicitBoolFalse(eqVal) {
+				return "crossverify init --interactive", true
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
+
+	sawUnknownFlag := false
+	var firstDynTok string
+	for k := startIdx; k < len(tokens); k++ {
+		tok := tokens[k]
+		trimmed := strings.TrimSpace(tok.val)
+		if trimmed == "--" {
+			break
+		}
+		if cmd, ok := forbiddenInitFlag(trimmed); ok {
+			return forbidden(cmd)
+		}
+		if strings.HasPrefix(trimmed, "-") && len(trimmed) > 1 {
+			if isDynamic(tok) {
+				if firstDynTok == "" {
+					firstDynTok = tok.val
+				}
+				continue
+			}
+			flagName := strings.TrimLeft(trimmed, "-")
+			hasEq := false
+			if eq := strings.IndexByte(flagName, '='); eq >= 0 {
+				flagName = flagName[:eq]
+				hasEq = true
+			}
+			switch strings.ToLower(strings.TrimSpace(flagName)) {
+			case "h", "help", "allow-writes", "allow-unconfined-tests",
+				"adaptive-reasoning", "force", "enable-auto-review", "interactive":
+				continue
+			case "config", "mode", "working-mode", "autonomy",
+				"restricted-paths", "project-budget-usd", "scope-paths", "sandbox-wrapper":
+				if !hasEq && k+1 < len(tokens) {
+					if _, forb := forbiddenInitFlag(tokens[k+1].val); !forb && !isDynamic(tokens[k+1]) {
+						k++
+					}
+				}
+				continue
+			default:
+				sawUnknownFlag = true
+				continue
+			}
+		}
+		if isDynamic(tok) {
+			if firstDynTok == "" {
+				firstDynTok = tok.val
+			}
+			continue
+		}
+	}
+	if firstDynTok != "" {
+		return failUnsupported(DenialSyntaxDynamicGitSubcmd, fmt.Sprintf("dynamic crossverify init argument %q cannot be verified; failing closed", RedactSensitiveTokens(firstDynTok)))
+	}
+	if sawUnknownFlag {
+		return failUnsupported(DenialUnsupportedSyntax, "crossverify init invocation with unknown flags; failing closed")
 	}
 	return ParseResult{Status: ParseOKNonGated, Dialect: dialect}
 }

@@ -71,7 +71,7 @@ func isSecretEnvVar(key string) bool {
 	}
 	switch k {
 	case "GOOGLE_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "CROSSVERIFY_OVERRIDE_TOKEN",
-		"API_KEY", "APIKEY", "SECRET", "TOKEN":
+		"CROSSVERIFY_CALLER_SESSION_ID", "API_KEY", "APIKEY", "SECRET", "TOKEN":
 		return true
 	}
 	if strings.HasPrefix(k, "AWS_") ||
@@ -93,8 +93,8 @@ func isSecretEnvVar(key string) bool {
 	return false
 }
 
-// SanitizeVerifyEnv returns a filtered copy of environ with secret and provider credential
-// environment variables removed before launching child verify commands.
+// SanitizeVerifyEnv returns a filtered copy of environ with secret, provider credential,
+// and launcher caller-session environment variables removed before launching child verify commands.
 func SanitizeVerifyEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, kv := range environ {

@@ -669,6 +669,7 @@ func TestHookInternalLayeringAndGuardInvariants(t *testing.T) {
 		"parser_reconcile.go":      true,
 		"parser_cmd_flow.go":       true,
 		"pretool_protocol.go":      true,
+		"lifecycle_protocol.go":    true,
 	}
 
 	// 1. Check imports + unguarded sandbox git calls.
@@ -842,6 +843,7 @@ func TestHookInternalLayeringAndGuardInvariants(t *testing.T) {
 		"auth_override.go":          6,
 		"auth.go":                   6,
 		"pretool_protocol.go":       7,
+		"lifecycle_protocol.go":     7,
 		"policy.go":                 7,
 		"enforce.go":                8,
 	}
@@ -909,6 +911,7 @@ func TestHookInternalLayeringAndGuardInvariants(t *testing.T) {
 		{"auth_snapshot.go", "auth_override.go"},
 		{"auth.go", "enforce.go"},
 		{"pretool_protocol.go", "enforce.go"},
+		{"lifecycle_protocol.go", "enforce.go"},
 		{"policy.go", "enforce.go"},
 	}
 	for _, edge := range forbiddenEdges {

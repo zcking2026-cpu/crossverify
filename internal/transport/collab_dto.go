@@ -161,6 +161,7 @@ type TasksRequest struct {
 	AffectedFiles              []string                    `json:"affected_files,omitempty"`
 	AcceptedSolutionKeys       []string                    `json:"accepted_solution_keys,omitempty"`
 	SourceOpportunityID        string                      `json:"source_opportunity_id,omitempty"`
+	ObjectiveGrantID           string                      `json:"objective_grant_id,omitempty"`
 	RecommendationBucket       types.RecommendationBucket  `json:"recommendation_bucket,omitempty"`
 	OptionalProductOpportunity bool                        `json:"optional_product_opportunity,omitempty"`
 	VerificationMode           types.TaskVerificationMode  `json:"verification_mode,omitempty"`
@@ -192,6 +193,7 @@ func (r *TasksRequest) Normalize() {
 	r.Description = strings.TrimSpace(r.Description)
 	r.DecisionID = strings.TrimSpace(r.DecisionID)
 	r.SourceOpportunityID = strings.TrimSpace(r.SourceOpportunityID)
+	r.ObjectiveGrantID = strings.TrimSpace(r.ObjectiveGrantID)
 	if rawBucket := strings.TrimSpace(string(r.RecommendationBucket)); rawBucket != "" {
 		if norm := types.NormalizeRecommendationBucket(rawBucket); norm != "" {
 			r.RecommendationBucket = norm

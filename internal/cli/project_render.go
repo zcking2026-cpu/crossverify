@@ -466,6 +466,575 @@ func redactImpactDimensionForCLI(d types.ImpactDimensionDetail) types.ImpactDime
 	return d
 }
 
+func redactAutoReviewFindingsForCLI(in []types.AutoReviewFinding) []types.AutoReviewFinding {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.AutoReviewFinding, len(in))
+	for i, f := range in {
+		f.ID = redactCLIString(f.ID)
+		f.Severity = redactCLIString(f.Severity)
+		f.Category = redactCLIString(f.Category)
+		f.Title = redactCLIString(f.Title)
+		f.Description = redactCLIString(f.Description)
+		f.FilePath = redactCLIString(f.FilePath)
+		f.ModelAlias = redactCLIString(f.ModelAlias)
+		f.ProviderFamily = redactCLIString(f.ProviderFamily)
+		f.SuggestedFix = redactCLIString(f.SuggestedFix)
+		out[i] = f
+	}
+	return out
+}
+
+func redactAutoReviewDisagreementsForCLI(in []types.AutoReviewDisagreement) []types.AutoReviewDisagreement {
+	if in == nil {
+		return nil
+	}
+	out := make([]types.AutoReviewDisagreement, len(in))
+	for i, d := range in {
+		d.Topic = redactCLIString(d.Topic)
+		d.Positions = redactStringMap(d.Positions)
+		d.PrimaryResolution = redactCLIString(d.PrimaryResolution)
+		out[i] = d
+	}
+	return out
+}
+
+func redactAutoReviewReportForCLI(in *types.AutoReviewReport) *types.AutoReviewReport {
+	if in == nil {
+		return nil
+	}
+	cp := types.CloneAutoReviewReport(in)
+	cp.SchemaVersion = redactCLIString(cp.SchemaVersion)
+	cp.ReviewID = redactCLIString(cp.ReviewID)
+	cp.WorkspaceHash = redactCLIString(cp.WorkspaceHash)
+	cp.WorkspacePath = redactCLIString(cp.WorkspacePath)
+	cp.SnapshotID = redactCLIString(cp.SnapshotID)
+	cp.Status = redactCLIString(cp.Status)
+	cp.ReasoningStatus = types.ReasoningExecutionStatus(redactCLIString(string(cp.ReasoningStatus)))
+	cp.ReasoningWhy = redactCLIString(cp.ReasoningWhy)
+	cp.ModelsUsed = redactStringSlice(cp.ModelsUsed)
+	cp.ProviderFamilies = redactStringSlice(cp.ProviderFamilies)
+	cp.ChangedFiles = redactStringSlice(cp.ChangedFiles)
+	cp.StagedFiles = redactStringSlice(cp.StagedFiles)
+	cp.UnstagedFiles = redactStringSlice(cp.UnstagedFiles)
+	cp.UntrackedFiles = redactStringSlice(cp.UntrackedFiles)
+	cp.DeletedFiles = redactStringSlice(cp.DeletedFiles)
+	cp.RenamedFiles = redactStringSlice(cp.RenamedFiles)
+	cp.StaticFacts = redactStringSlice(cp.StaticFacts)
+	cp.ConfirmedIssues = redactAutoReviewFindingsForCLI(cp.ConfirmedIssues)
+	cp.SuggestedImprovements = redactAutoReviewFindingsForCLI(cp.SuggestedImprovements)
+	cp.Disagreements = redactAutoReviewDisagreementsForCLI(cp.Disagreements)
+	cp.PrimarySynthesis = redactCLIString(cp.PrimarySynthesis)
+	cp.OmittedFiles = redactStringSlice(cp.OmittedFiles)
+	cp.IncompleteReason = redactCLIString(cp.IncompleteReason)
+	cp.RecordDigest = redactCLIString(cp.RecordDigest)
+	return cp
+}
+
+func redactWorkflowLocalReviewViewForCLI(in *types.WorkflowLocalReviewView) *types.WorkflowLocalReviewView {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.Freshness = redactCLIString(cp.Freshness)
+	cp.Status = redactCLIString(cp.Status)
+	cp.ReasoningStatus = types.ReasoningExecutionStatus(redactCLIString(string(cp.ReasoningStatus)))
+	cp.ReasoningWhy = redactCLIString(cp.ReasoningWhy)
+	cp.ModelsUsed = redactStringSlice(in.ModelsUsed)
+	cp.ProviderFamilies = redactStringSlice(in.ProviderFamilies)
+	cp.IncompleteReason = redactCLIString(cp.IncompleteReason)
+	cp.Report = redactAutoReviewReportForCLI(in.Report)
+	return &cp
+}
+
+func redactPublicationRecordForCLI(in *types.PublicationRecord) *types.PublicationRecord {
+	if in == nil {
+		return nil
+	}
+	cp := types.ClonePublicationRecord(in)
+	cp.SchemaVersion = redactCLIString(cp.SchemaVersion)
+	cp.PublicationID = redactCLIString(cp.PublicationID)
+	cp.WorkspaceHash = redactCLIString(cp.WorkspaceHash)
+	cp.WorkspacePath = redactCLIString(cp.WorkspacePath)
+	cp.Branch = redactCLIString(cp.Branch)
+	cp.Remote = redactCLIString(cp.Remote)
+	cp.DestinationRef = redactCLIString(cp.DestinationRef)
+	cp.CommitSHA = redactCLIString(cp.CommitSHA)
+	cp.TreeSHA = redactCLIString(cp.TreeSHA)
+	cp.ValidationReceiptID = redactCLIString(cp.ValidationReceiptID)
+	cp.ValidationReceiptDigest = redactCLIString(cp.ValidationReceiptDigest)
+	cp.RecoveryCommands = redactStringSlice(cp.RecoveryCommands)
+	cp.RecordDigest = redactCLIString(cp.RecordDigest)
+	return cp
+}
+
+func redactWorkspaceWorkflowStatusForCLI(in *types.WorkspaceWorkflowStatus) *types.WorkspaceWorkflowStatus {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.WorkspacePath = redactCLIString(cp.WorkspacePath)
+	cp.WorkspaceHash = redactCLIString(cp.WorkspaceHash)
+
+	cp.CurrentObjective.Status = redactCLIString(cp.CurrentObjective.Status)
+	cp.CurrentObjective.GrantID = redactCLIString(cp.CurrentObjective.GrantID)
+	cp.CurrentObjective.DefaultAuditID = redactCLIString(cp.CurrentObjective.DefaultAuditID)
+	cp.CurrentObjective.Summary = redactCLIString(cp.CurrentObjective.Summary)
+	cp.CurrentObjective.ScopePaths = redactStringSlice(in.CurrentObjective.ScopePaths)
+	cp.CurrentObjective.SelectedOpportunityIDs = redactStringSlice(in.CurrentObjective.SelectedOpportunityIDs)
+	cp.CurrentObjective.IssuedBy = redactCLIString(cp.CurrentObjective.IssuedBy)
+	if in.CurrentObjective.ExpiresAt != nil {
+		ts := *in.CurrentObjective.ExpiresAt
+		cp.CurrentObjective.ExpiresAt = &ts
+	}
+
+	cp.LocalChanges.CanonicalSnapshotID = redactCLIString(cp.LocalChanges.CanonicalSnapshotID)
+	cp.LocalChanges.Branch = redactCLIString(cp.LocalChanges.Branch)
+	cp.LocalChanges.HeadSHA = redactCLIString(cp.LocalChanges.HeadSHA)
+	cp.LocalChanges.StagedFiles = redactStringSlice(in.LocalChanges.StagedFiles)
+	cp.LocalChanges.UnstagedFiles = redactStringSlice(in.LocalChanges.UnstagedFiles)
+	cp.LocalChanges.UntrackedFiles = redactStringSlice(in.LocalChanges.UntrackedFiles)
+	cp.LocalChanges.DeletedFiles = redactStringSlice(in.LocalChanges.DeletedFiles)
+	cp.LocalChanges.RenamedFiles = redactStringSlice(in.LocalChanges.RenamedFiles)
+
+	cp.ParticipatingModels.HostFamily = redactCLIString(cp.ParticipatingModels.HostFamily)
+	cp.ParticipatingModels.ConfiguredExternalModels = redactStringSlice(in.ParticipatingModels.ConfiguredExternalModels)
+	cp.ParticipatingModels.ExternalFamilies = redactStringSlice(in.ParticipatingModels.ExternalFamilies)
+	if in.ParticipatingModels.HostCapabilities != nil {
+		caps := make([]types.HostCapabilityEntry, len(in.ParticipatingModels.HostCapabilities))
+		for i, c := range in.ParticipatingModels.HostCapabilities {
+			c.Host = redactCLIString(c.Host)
+			c.ConfigPath = redactCLIString(c.ConfigPath)
+			c.Layout = redactCLIString(c.Layout)
+			c.VerifiedEvents = redactStringSlice(c.VerifiedEvents)
+			c.ExperimentalEvents = redactStringSlice(c.ExperimentalEvents)
+			c.OutputContract = redactCLIString(c.OutputContract)
+			c.FallbackCommands = redactStringSlice(c.FallbackCommands)
+			caps[i] = c
+		}
+		cp.ParticipatingModels.HostCapabilities = caps
+	}
+
+	if lr := redactWorkflowLocalReviewViewForCLI(&in.LocalReview); lr != nil {
+		cp.LocalReview = *lr
+	}
+
+	if in.ConfirmedIssues != nil {
+		issues := make([]types.WorkflowIssueItem, len(in.ConfirmedIssues))
+		for i, it := range in.ConfirmedIssues {
+			it.Source = redactCLIString(it.Source)
+			it.ID = redactCLIString(it.ID)
+			it.Severity = redactCLIString(it.Severity)
+			it.Title = redactCLIString(it.Title)
+			it.FilePath = redactCLIString(it.FilePath)
+			issues[i] = it
+		}
+		cp.ConfirmedIssues = issues
+	}
+	if in.SuggestedImprovements != nil {
+		imps := make([]types.WorkflowImprovementItem, len(in.SuggestedImprovements))
+		for i, it := range in.SuggestedImprovements {
+			it.Source = redactCLIString(it.Source)
+			it.Bucket = redactCLIString(it.Bucket)
+			it.ID = redactCLIString(it.ID)
+			it.Title = redactCLIString(it.Title)
+			it.Summary = redactCLIString(it.Summary)
+			imps[i] = it
+		}
+		cp.SuggestedImprovements = imps
+	}
+	if in.Disagreements != nil {
+		dis := make([]types.WorkflowDisagreementItem, len(in.Disagreements))
+		for i, d := range in.Disagreements {
+			d.Source = redactCLIString(d.Source)
+			d.Topic = redactCLIString(d.Topic)
+			d.Positions = redactStringMap(d.Positions)
+			d.Resolution = redactCLIString(d.Resolution)
+			dis[i] = d
+		}
+		cp.Disagreements = dis
+	}
+	if in.TestsExecuted != nil {
+		tests := make([]types.WorkflowTestRecord, len(in.TestsExecuted))
+		for i, t := range in.TestsExecuted {
+			t.Source = redactCLIString(t.Source)
+			t.Command = redactCLIString(t.Command)
+			t.Freshness = redactCLIString(t.Freshness)
+			if t.RecordedAt != nil {
+				ts := *t.RecordedAt
+				t.RecordedAt = &ts
+			}
+			tests[i] = t
+		}
+		cp.TestsExecuted = tests
+	}
+
+	cp.RepairsCompleted.Blockers = redactStringSlice(in.RepairsCompleted.Blockers)
+
+	cp.VerificationStatus.LocalAdvisoryReview = redactCLIString(cp.VerificationStatus.LocalAdvisoryReview)
+	cp.VerificationStatus.WriteAuthorization = redactCLIString(cp.VerificationStatus.WriteAuthorization)
+	cp.VerificationStatus.WriteScopePaths = redactStringSlice(in.VerificationStatus.WriteScopePaths)
+	cp.VerificationStatus.PendingConfirmationTaskIDs = redactStringSlice(in.VerificationStatus.PendingConfirmationTaskIDs)
+	cp.VerificationStatus.IndependentTaskVerification = redactCLIString(cp.VerificationStatus.IndependentTaskVerification)
+	cp.VerificationStatus.ProtectedGitDeliveryAuth = redactCLIString(cp.VerificationStatus.ProtectedGitDeliveryAuth)
+
+	cp.GitPublication.CurrentBranch = redactCLIString(cp.GitPublication.CurrentBranch)
+	cp.GitPublication.AllowedRemoteNames = redactStringSlice(in.GitPublication.AllowedRemoteNames)
+	cp.GitPublication.AllowedBranchPatterns = redactStringSlice(in.GitPublication.AllowedBranchPatterns)
+	cp.GitPublication.Status = redactCLIString(cp.GitPublication.Status)
+	cp.GitPublication.LatestPublication = redactPublicationRecordForCLI(in.GitPublication.LatestPublication)
+	cp.GitPublication.NextAction = redactCLIString(cp.GitPublication.NextAction)
+
+	return &cp
+}
+
+func shortSHALabel(sha string) string {
+	s := strings.TrimSpace(sha)
+	if s == "" {
+		return "-"
+	}
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+func printProjectLocalReview(w io.Writer, view *types.WorkflowLocalReviewView, compact bool) {
+	if w == nil || view == nil {
+		return
+	}
+	line := fmt.Sprintf("\nLocal Review: freshness=%s | digest_verified=%t",
+		fallbackDash(singleLineRedacted(view.Freshness)),
+		view.DigestVerified)
+	if st := singleLineRedacted(view.Status); st != "" {
+		line += " | status=" + st
+	}
+	if rs := singleLineRedacted(string(view.ReasoningStatus)); rs != "" {
+		line += " | reasoning=" + rs
+	}
+	writeRedactedf(w, "%s\n", line)
+	if len(view.ModelsUsed) > 0 {
+		writeRedactedf(w, "  Models: %s | Cost: $%.4f | Duration: %dms\n",
+			singleLineRedacted(strings.Join(view.ModelsUsed, ", ")),
+			view.CostUSD,
+			view.DurationMs)
+	}
+	if why := singleLineRedacted(view.ReasoningWhy); why != "" {
+		writeRedactedf(w, "  Note: %s\n", why)
+	}
+	if inc := singleLineRedacted(view.IncompleteReason); inc != "" {
+		writeRedactedf(w, "  Incomplete: %s\n", inc)
+	}
+	if rep := view.Report; rep != nil {
+		if syn := singleLineRedacted(rep.PrimarySynthesis); syn != "" {
+			writeRedactedf(w, "  Synthesis: %s\n", syn)
+		}
+		if len(rep.ConfirmedIssues) > 0 {
+			writeRedactedf(w, "  Confirmed Issues (%d):\n", len(rep.ConfirmedIssues))
+			for _, f := range rep.ConfirmedIssues {
+				loc := singleLineRedacted(f.FilePath)
+				if loc != "" && f.Line > 0 {
+					loc = fmt.Sprintf("%s:%d", loc, f.Line)
+				}
+				if loc != "" {
+					writeRedactedf(w, "    - [%s] %s (%s): %s\n",
+						fallbackDash(singleLineRedacted(f.Severity)),
+						fallbackDash(singleLineRedacted(f.ID)),
+						loc,
+						fallbackDash(singleLineRedacted(f.Title)))
+				} else {
+					writeRedactedf(w, "    - [%s] %s: %s\n",
+						fallbackDash(singleLineRedacted(f.Severity)),
+						fallbackDash(singleLineRedacted(f.ID)),
+						fallbackDash(singleLineRedacted(f.Title)))
+				}
+			}
+		}
+		if !compact && len(rep.SuggestedImprovements) > 0 {
+			writeRedactedf(w, "  Suggested Improvements (%d):\n", len(rep.SuggestedImprovements))
+			for _, f := range rep.SuggestedImprovements {
+				writeRedactedf(w, "    - [%s] %s: %s\n",
+					fallbackDash(singleLineRedacted(f.Category)),
+					fallbackDash(singleLineRedacted(f.ID)),
+					fallbackDash(singleLineRedacted(f.Title)))
+			}
+		}
+		if len(rep.Disagreements) > 0 {
+			writeRedactedf(w, "  Disagreements (%d):\n", len(rep.Disagreements))
+			for _, d := range rep.Disagreements {
+				pos := sortedRedactedStringMapEntries(d.Positions)
+				posStr := "-"
+				if len(pos) > 0 {
+					posStr = strings.Join(pos, ", ")
+				}
+				writeRedactedf(w, "    - %s [%s] -> %s\n",
+					fallbackDash(singleLineRedacted(d.Topic)),
+					posStr,
+					fallbackDash(singleLineRedacted(d.PrimaryResolution)))
+			}
+		}
+	}
+}
+
+// printWorkspaceWorkflowStatus renders the consolidated 11-field developer-facing workflow status view
+// (including all 5 distinct non-conflated verification badges) while hiding internal approval plumbing
+// whenever zero blockers exist (W5, F-011).
+func printWorkspaceWorkflowStatus(w io.Writer, st *types.WorkspaceWorkflowStatus) {
+	if w == nil || st == nil {
+		return
+	}
+	writeRedactedf(w, "CrossVerify Workspace Status: %s\n", fallbackDash(singleLineRedacted(st.WorkspacePath)))
+
+	// 1. Objective
+	switch strings.TrimSpace(st.CurrentObjective.Status) {
+	case "active":
+		writeRedactedf(w, "\nObjective: %s\n", fallbackDash(singleLineRedacted(st.CurrentObjective.Summary)))
+		var objMeta []string
+		if len(st.CurrentObjective.ScopePaths) > 0 {
+			objMeta = append(objMeta, "scope="+singleLineRedacted(strings.Join(st.CurrentObjective.ScopePaths, ",")))
+		}
+		if len(st.CurrentObjective.SelectedOpportunityIDs) > 0 {
+			objMeta = append(objMeta, "opportunities="+singleLineRedacted(strings.Join(st.CurrentObjective.SelectedOpportunityIDs, ",")))
+		}
+		if st.CurrentObjective.ExpiresAt != nil {
+			objMeta = append(objMeta, "expires="+st.CurrentObjective.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+		if len(objMeta) > 0 {
+			writeRedactedf(w, "  %s\n", strings.Join(objMeta, " | "))
+		}
+	case "advisory_hint":
+		writeRedactedf(w, "\nObjective: %s (advisory hint)\n", fallbackDash(singleLineRedacted(st.CurrentObjective.Summary)))
+	default:
+		writeRedacted(w, "\nObjective: (none)\n")
+	}
+
+	// 2. Local Changes
+	branch := singleLineRedacted(st.LocalChanges.Branch)
+	if branch == "" {
+		branch = "(detached)"
+	}
+	writeRedactedf(w, "\nLocal Changes: branch=%s | clean=%t | head=%s | snapshot=%s\n",
+		branch,
+		st.LocalChanges.Clean,
+		shortSHALabel(st.LocalChanges.HeadSHA),
+		shortSHALabel(st.LocalChanges.CanonicalSnapshotID))
+	if !st.LocalChanges.Clean {
+		if len(st.LocalChanges.StagedFiles) > 0 {
+			writeRedactedf(w, "  Staged (%d):    %s\n", len(st.LocalChanges.StagedFiles), singleLineRedacted(strings.Join(st.LocalChanges.StagedFiles, ", ")))
+		}
+		if len(st.LocalChanges.UnstagedFiles) > 0 {
+			writeRedactedf(w, "  Unstaged (%d):  %s\n", len(st.LocalChanges.UnstagedFiles), singleLineRedacted(strings.Join(st.LocalChanges.UnstagedFiles, ", ")))
+		}
+		if len(st.LocalChanges.UntrackedFiles) > 0 {
+			writeRedactedf(w, "  Untracked (%d): %s\n", len(st.LocalChanges.UntrackedFiles), singleLineRedacted(strings.Join(st.LocalChanges.UntrackedFiles, ", ")))
+		}
+		if len(st.LocalChanges.DeletedFiles) > 0 {
+			writeRedactedf(w, "  Deleted (%d):   %s\n", len(st.LocalChanges.DeletedFiles), singleLineRedacted(strings.Join(st.LocalChanges.DeletedFiles, ", ")))
+		}
+		if len(st.LocalChanges.RenamedFiles) > 0 {
+			writeRedactedf(w, "  Renamed (%d):   %s\n", len(st.LocalChanges.RenamedFiles), singleLineRedacted(strings.Join(st.LocalChanges.RenamedFiles, ", ")))
+		}
+	}
+
+	// 3. Models & Host Capabilities
+	hostFam := singleLineRedacted(st.ParticipatingModels.HostFamily)
+	if hostFam == "" {
+		hostFam = "(auto)"
+	}
+	extModels := "(none)"
+	if len(st.ParticipatingModels.ConfiguredExternalModels) > 0 {
+		extModels = singleLineRedacted(strings.Join(st.ParticipatingModels.ConfiguredExternalModels, ", "))
+	}
+	writeRedacted(w, "\nModels & Host Capabilities:\n")
+	writeRedactedf(w, "  Host family: %s | External models: %s\n", hostFam, extModels)
+	for _, hc := range st.ParticipatingModels.HostCapabilities {
+		expPart := ""
+		if len(hc.ExperimentalEvents) > 0 {
+			expPart = " | experimental=[" + singleLineRedacted(strings.Join(hc.ExperimentalEvents, ",")) + "]"
+		}
+		fallbackPart := ""
+		if len(hc.FallbackCommands) > 0 {
+			fallbackPart = " | fallback=" + singleLineRedacted(strings.Join(hc.FallbackCommands, " + "))
+		}
+		writeRedactedf(w, "  - %-11s verified=[%s]%s%s\n",
+			fallbackDash(singleLineRedacted(hc.Host)),
+			singleLineRedacted(strings.Join(hc.VerifiedEvents, ",")),
+			expPart,
+			fallbackPart)
+	}
+
+	// 4. Local Review
+	lr := st.LocalReview
+	lrLine := fmt.Sprintf("\nLocal Review: freshness=%s | digest_verified=%t",
+		fallbackDash(singleLineRedacted(lr.Freshness)),
+		lr.DigestVerified)
+	if s := singleLineRedacted(lr.Status); s != "" {
+		lrLine += " | status=" + s
+	}
+	if rs := singleLineRedacted(string(lr.ReasoningStatus)); rs != "" {
+		lrLine += " | reasoning=" + rs
+	}
+	writeRedactedf(w, "%s\n", lrLine)
+	if len(lr.ModelsUsed) > 0 {
+		writeRedactedf(w, "  Models: %s | Cost: $%.4f | Duration: %dms\n",
+			singleLineRedacted(strings.Join(lr.ModelsUsed, ", ")),
+			lr.CostUSD,
+			lr.DurationMs)
+	}
+	if why := singleLineRedacted(lr.ReasoningWhy); why != "" {
+		writeRedactedf(w, "  Note: %s\n", why)
+	}
+	if inc := singleLineRedacted(lr.IncompleteReason); inc != "" {
+		writeRedactedf(w, "  Incomplete: %s\n", inc)
+	}
+	if lr.Report != nil {
+		if syn := singleLineRedacted(lr.Report.PrimarySynthesis); syn != "" {
+			writeRedactedf(w, "  Synthesis: %s\n", syn)
+		}
+	}
+
+	// 5. Confirmed Issues
+	if len(st.ConfirmedIssues) == 0 {
+		writeRedacted(w, "\nConfirmed Issues (0): (none)\n")
+	} else {
+		writeRedactedf(w, "\nConfirmed Issues (%d):\n", len(st.ConfirmedIssues))
+		for _, it := range st.ConfirmedIssues {
+			loc := singleLineRedacted(it.FilePath)
+			if loc != "" && it.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", loc, it.Line)
+			}
+			locPart := ""
+			if loc != "" {
+				locPart = " " + loc
+			}
+			writeRedactedf(w, "  - [%s] %s (%s)%s: %s\n",
+				fallbackDash(singleLineRedacted(it.Severity)),
+				fallbackDash(singleLineRedacted(it.ID)),
+				fallbackDash(singleLineRedacted(it.Source)),
+				locPart,
+				fallbackDash(singleLineRedacted(it.Title)))
+		}
+	}
+
+	// 6. Suggested Improvements
+	if len(st.SuggestedImprovements) == 0 {
+		writeRedacted(w, "\nSuggested Improvements (0): (none)\n")
+	} else {
+		writeRedactedf(w, "\nSuggested Improvements (%d):\n", len(st.SuggestedImprovements))
+		for _, it := range st.SuggestedImprovements {
+			optTag := ""
+			if it.Optional {
+				optTag = " [optional]"
+			}
+			writeRedactedf(w, "  - [%s] %s (%s)%s: %s\n",
+				fallbackDash(singleLineRedacted(it.Bucket)),
+				fallbackDash(singleLineRedacted(it.ID)),
+				fallbackDash(singleLineRedacted(it.Source)),
+				optTag,
+				fallbackDash(singleLineRedacted(it.Title)))
+		}
+	}
+
+	// 7. Disagreements
+	if len(st.Disagreements) == 0 {
+		writeRedacted(w, "\nDisagreements (0): (none)\n")
+	} else {
+		writeRedactedf(w, "\nDisagreements (%d):\n", len(st.Disagreements))
+		for _, d := range st.Disagreements {
+			pos := sortedRedactedStringMapEntries(d.Positions)
+			posPart := ""
+			if len(pos) > 0 {
+				posPart = " [" + strings.Join(pos, ", ") + "]"
+			}
+			writeRedactedf(w, "  - (%s) %s%s -> %s\n",
+				fallbackDash(singleLineRedacted(d.Source)),
+				fallbackDash(singleLineRedacted(d.Topic)),
+				posPart,
+				fallbackDash(singleLineRedacted(d.Resolution)))
+		}
+	}
+
+	// 8. Tests Executed
+	if len(st.TestsExecuted) == 0 {
+		writeRedacted(w, "\nTests Executed (0): (none)\n")
+	} else {
+		writeRedactedf(w, "\nTests Executed (%d):\n", len(st.TestsExecuted))
+		for _, t := range st.TestsExecuted {
+			res := "FAIL"
+			if t.Passed {
+				res = "PASS"
+			}
+			writeRedactedf(w, "  - [%s|%s] %s (exit=%d, source=%s)\n",
+				res,
+				fallbackDash(singleLineRedacted(t.Freshness)),
+				fallbackDash(singleLineRedacted(t.Command)),
+				t.ExitCode,
+				fallbackDash(singleLineRedacted(t.Source)))
+		}
+	}
+
+	// 9. Repairs (hide internal approval/blocker plumbing when zero blockers exist)
+	rep := st.RepairsCompleted
+	writeRedactedf(w, "\nRepairs: total=%d | open=%d | in_progress=%d | implemented=%d | verified=%d | regressed=%d\n",
+		rep.Total, rep.Open, rep.InProgress, rep.Implemented, rep.Verified, rep.Regressed)
+	if rep.AwaitingConfirmation > 0 || len(rep.Blockers) > 0 {
+		if rep.AwaitingConfirmation > 0 {
+			writeRedactedf(w, "  Awaiting confirmation: %d\n", rep.AwaitingConfirmation)
+		}
+		if len(rep.Blockers) > 0 {
+			writeRedactedf(w, "  Blockers (%d):\n", len(rep.Blockers))
+			for _, b := range rep.Blockers {
+				writeRedactedf(w, "    - %s\n", singleLineRedacted(b))
+			}
+		}
+	}
+
+	// 10. Verification Badges (5 distinct non-conflated authority & verification badges)
+	b := st.VerificationStatus
+	writeScopeSuffix := ""
+	if len(b.WriteScopePaths) > 0 {
+		writeScopeSuffix = " [scope=" + singleLineRedacted(strings.Join(b.WriteScopePaths, ",")) + "]"
+	}
+	pendingSummary := "0 (none)"
+	if b.PendingConfirmations > 0 {
+		if len(b.PendingConfirmationTaskIDs) > 0 {
+			pendingSummary = fmt.Sprintf("%d (%s)", b.PendingConfirmations, singleLineRedacted(strings.Join(b.PendingConfirmationTaskIDs, ", ")))
+		} else {
+			pendingSummary = fmt.Sprintf("%d", b.PendingConfirmations)
+		}
+	}
+	writeRedacted(w, "\nVerification Badges:\n")
+	writeRedactedf(w, "  1. Local Advisory Review:         %s\n", fallbackDash(singleLineRedacted(b.LocalAdvisoryReview)))
+	writeRedactedf(w, "  2. Write Authorization:           %s%s\n", fallbackDash(singleLineRedacted(b.WriteAuthorization)), writeScopeSuffix)
+	writeRedactedf(w, "  3. Pending Confirmations:         %s\n", pendingSummary)
+	writeRedactedf(w, "  4. Independent Task Verification: %s\n", fallbackDash(singleLineRedacted(b.IndependentTaskVerification)))
+	writeRedactedf(w, "  5. Protected Git Delivery Auth:   %s\n", fallbackDash(singleLineRedacted(b.ProtectedGitDeliveryAuth)))
+
+	// 11. Git Publication
+	gp := st.GitPublication
+	gpBranch := singleLineRedacted(gp.CurrentBranch)
+	if gpBranch == "" {
+		gpBranch = "(detached)"
+	}
+	writeRedactedf(w, "\nGit Publication: branch=%s (protected=%t) | status=%s | auto_commit=%t | auto_push=%t\n",
+		gpBranch,
+		gp.IsProtectedBranch,
+		fallbackDash(singleLineRedacted(gp.Status)),
+		gp.AutoCommitFeatureBranches,
+		gp.AutoPushFeatureBranches)
+	if gp.LatestPublication != nil {
+		writeRedactedf(w, "  Latest: id=%s | commit=%s | committed=%t | pushed=%t\n",
+			fallbackDash(singleLineRedacted(gp.LatestPublication.PublicationID)),
+			shortSHALabel(gp.LatestPublication.CommitSHA),
+			gp.LatestPublication.Committed,
+			gp.LatestPublication.Pushed)
+	}
+	if next := singleLineRedacted(gp.NextAction); next != "" {
+		writeRedactedf(w, "  Next: %s\n", next)
+	}
+}
+
 func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.ProjectResponse {
 	if resp == nil {
 		return nil
@@ -756,6 +1325,8 @@ func redactProjectResponseForCLI(resp *transport.ProjectResponse) *transport.Pro
 		}
 		cp.DeveloperSummary = ds
 	}
+	cp.LocalReview = redactWorkflowLocalReviewViewForCLI(resp.LocalReview)
+	cp.WorkflowStatus = redactWorkspaceWorkflowStatusForCLI(resp.WorkflowStatus)
 	cp.CostLedger = redactCostLedgerForCLI(resp.CostLedger)
 	if resp.EstimatedCostUSD != nil {
 		c := *resp.EstimatedCostUSD
@@ -2313,6 +2884,15 @@ func printProjectResult(w io.Writer, resp *transport.ProjectResponse, detail str
 
 	case transport.ProjectActionImprove:
 		printProjectImprovement(w, resp.Improvement, compact, !hasDevSummary)
+
+	case transport.ProjectActionReview:
+		printProjectLocalReview(w, resp.LocalReview, compact)
+
+	case transport.ProjectActionWorkflowStatus:
+		if resp.WorkflowStatus != nil {
+			writeRedacted(w, "\n")
+			printWorkspaceWorkflowStatus(w, resp.WorkflowStatus)
+		}
 	}
 
 	// 4. Knowledge Quality & Separated Suppressions.

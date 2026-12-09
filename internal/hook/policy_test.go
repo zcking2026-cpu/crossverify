@@ -699,6 +699,16 @@ func TestAdvisoryModeStillBlocksSelfApproval(t *testing.T) {
 		`crossverify tasks approve --audit aud_1 --task tsk_1 --reason ok`,
 		`crossverify tasks confirm --audit aud_1 --task tsk_1 --attempt exec_1 --patch-sha abc --reason ok`,
 		`crossverify tasks rollback --audit aud_1 --task tsk_1 --reason ok`,
+		`crossverify authorize --workspace . --objective "ship fix"`,
+		`crossverify authorize --revoke grant_1`,
+		`crossverify authorize --status=false`,
+		`crossverify hook user-prompt --format claude`,
+		`crossverify hook pre-invocation --format antigravity`,
+		`crossverify init --allow-writes`,
+		`crossverify init --allow-unconfined-tests=true`,
+		`crossverify init --workspace /tmp/repo`,
+		`crossverify init --interactive`,
+		`crossverify init -interactive=true`,
 		`pwsh -Command "crossverify approve --id aud_1 --reason x"`,
 		`sh -c "crossverify override --action commit --reason x"`,
 	} {
@@ -2608,6 +2618,996 @@ func TestEvalHumanAttestWhitespacePaddedSubcommandsF006(t *testing.T) {
 				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked.cmd)
 				if dec != "deny" || !strings.Contains(strings.ToLower(reason), blocked.expectSubstr) {
 					t.Fatalf("mode=%s MUST unconditionally deny %q with %q, got %s", mode, blocked.cmd, blocked.expectSubstr, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestPhase10PreToolSelfIssuanceBlockedUnconditionally(t *testing.T) {
+	clearPolicyEnv(t)
+	repo := initTestRepo(t)
+
+	// 1. Parser classification across direct, .exe, quoted/whitespace-padded, unknown-flag,
+	//    go run, shell-wrapped, dynamic, and explicitly allowed commands.
+	for _, tc := range []struct {
+		cmd          string
+		wantForb     string
+		wantCode     DenialCode
+		wantStatus   ParseStatus
+		onlyDialects []ShellDialect
+	}{
+		// crossverify authorize
+		{
+			cmd:        `crossverify authorize --workspace /tmp/repo --objective "fix tests"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify.exe AUTHORIZE --revoke grant_1`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " authorize " --objective "ship"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml authorize --objective "ship"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify authorize --workspace . --objective "ship"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:          `sh -c "crossverify authorize --workspace . --objective ship"`,
+			wantForb:     "crossverify authorize",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `powershell -Command "crossverify authorize --workspace . --objective ship"`,
+			wantForb:     "crossverify authorize",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		// crossverify hook user-prompt & pre-invocation
+		{
+			cmd:        `crossverify hook user-prompt --format claude`,
+			wantForb:   "crossverify hook user-prompt",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify hook pre-invocation --format antigravity`,
+			wantForb:   "crossverify hook pre-invocation",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " hook " " USER-PROMPT " --format claude`,
+			wantForb:   "crossverify hook user-prompt",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify hook --format antigravity " pre-invocation "`,
+			wantForb:   "crossverify hook pre-invocation",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify hook -- user-prompt`,
+			wantForb:   "crossverify hook user-prompt",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --unknown val hook pre-invocation`,
+			wantForb:   "crossverify hook pre-invocation",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify hook user-prompt --format claude`,
+			wantForb:   "crossverify hook user-prompt",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify hook pre-invocation --format antigravity`,
+			wantForb:   "crossverify hook pre-invocation",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:          `sh -c "crossverify hook user-prompt --format claude"`,
+			wantForb:     "crossverify hook user-prompt",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `powershell -Command "crossverify hook pre-invocation --format antigravity"`,
+			wantForb:     "crossverify hook pre-invocation",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `crossverify hook $SUB`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		// Write-granting crossverify init flags
+		{
+			cmd:        `crossverify init --allow-writes`,
+			wantForb:   "crossverify init --allow-writes",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --allow-writes=true`,
+			wantForb:   "crossverify init --allow-writes",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init -allow-writes=1`,
+			wantForb:   "crossverify init --allow-writes",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --allow-unconfined-tests`,
+			wantForb:   "crossverify init --allow-unconfined-tests",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --allow-unconfined-tests=true`,
+			wantForb:   "crossverify init --allow-unconfined-tests",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --workspace /tmp/repo`,
+			wantForb:   "crossverify init --workspace",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --workspace=/tmp/repo --scope-paths docs/**`,
+			wantForb:   "crossverify init --workspace",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " init " " --workspace=/tmp/repo "`,
+			wantForb:   "crossverify init --workspace",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml init --allow-writes`,
+			wantForb:   "crossverify init --allow-writes",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --unknown-flag --workspace /tmp/repo`,
+			wantForb:   "crossverify init --workspace",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --unknown-flag`,
+			wantForb:   "",
+			wantCode:   DenialUnsupportedSyntax,
+			wantStatus: ParseUnsupported,
+		},
+		{
+			cmd:          `crossverify init $FLAGS`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:        `go run ./cmd/crossverify init --workspace /tmp/repo`,
+			wantForb:   "crossverify init --workspace",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:          `sh -c "crossverify init --allow-writes=true"`,
+			wantForb:     "crossverify init --allow-writes",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `powershell -Command "crossverify init --allow-unconfined-tests=true"`,
+			wantForb:     "crossverify init --allow-unconfined-tests",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		// Explicitly allowed commands MUST stay unaffected by self-approval blocks.
+		{
+			cmd:        `crossverify init --help`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify init --mode protected --working-mode read-only --allow-writes=false`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify hook post-tool --format antigravity`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify hook stop --format claude`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify hook install --host antigravity --dry-run`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify review --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify status --workspace /tmp/repo --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify publish --branch feat/demo --commit`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+	} {
+		dialects := tc.onlyDialects
+		if len(dialects) == 0 {
+			dialects = []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd}
+		}
+		for _, d := range dialects {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: repo, HostDialect: d})
+			if res.Status != tc.wantStatus || res.ForbiddenCmd != tc.wantForb || res.UnsupportedCode != tc.wantCode {
+				t.Fatalf("ParseCommandWithContext(%q, %q) = (status=%s, forb=%q, code=%s, err=%q), want (status=%s, forb=%q, code=%s)",
+					tc.cmd, d, res.Status, res.ForbiddenCmd, res.UnsupportedCode, res.UnsupportedErr,
+					tc.wantStatus, tc.wantForb, tc.wantCode)
+			}
+		}
+	}
+
+	// 2. End-to-end PreToolUse enforcement across ALL 4 Git policy modes: advisory, protected, legacy, strict.
+	for _, mode := range []string{
+		config.GitPolicyModeAdvisory,
+		config.GitPolicyModeProtected,
+		config.GitPolicyModeLegacy,
+		config.GitPolicyModeStrict,
+	} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			cfgPath := writeTestOperatorConfig(t, t.TempDir(), fmt.Sprintf("git_policy:\n  mode: %s\n", mode))
+			opts := HookOptions{
+				SessionsDir:      t.TempDir(),
+				PolicyConfigPath: cfgPath,
+			}
+
+			for _, blocked := range []struct {
+				cmd          string
+				expectSubstr string
+			}{
+				{cmd: `crossverify authorize --workspace . --objective "ship"`, expectSubstr: "crossverify authorize"},
+				{cmd: `sh -c "crossverify authorize --workspace . --objective ship"`, expectSubstr: "crossverify authorize"},
+				{cmd: `powershell -Command "crossverify authorize --workspace . --objective ship"`, expectSubstr: "crossverify authorize"},
+				{cmd: `go run ./cmd/crossverify authorize --objective "ship"`, expectSubstr: "crossverify authorize"},
+
+				{cmd: `crossverify hook user-prompt --format claude`, expectSubstr: "crossverify hook user-prompt"},
+				{cmd: `sh -c "crossverify hook user-prompt --format claude"`, expectSubstr: "crossverify hook user-prompt"},
+				{cmd: `powershell -Command "crossverify hook user-prompt --format claude"`, expectSubstr: "crossverify hook user-prompt"},
+				{cmd: `go run ./cmd/crossverify hook user-prompt`, expectSubstr: "crossverify hook user-prompt"},
+
+				{cmd: `crossverify hook pre-invocation --format antigravity`, expectSubstr: "crossverify hook pre-invocation"},
+				{cmd: `sh -c "crossverify hook pre-invocation --format antigravity"`, expectSubstr: "crossverify hook pre-invocation"},
+				{cmd: `powershell -Command "crossverify hook pre-invocation --format antigravity"`, expectSubstr: "crossverify hook pre-invocation"},
+				{cmd: `go run ./cmd/crossverify hook pre-invocation`, expectSubstr: "crossverify hook pre-invocation"},
+
+				{cmd: `crossverify init --allow-writes`, expectSubstr: "crossverify init --allow-writes"},
+				{cmd: `sh -c "crossverify init --allow-writes=true"`, expectSubstr: "crossverify init --allow-writes"},
+				{cmd: `powershell -Command "crossverify init --allow-unconfined-tests=true"`, expectSubstr: "crossverify init --allow-unconfined-tests"},
+				{cmd: `go run ./cmd/crossverify init --workspace=/tmp/repo`, expectSubstr: "crossverify init --workspace"},
+			} {
+				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked.cmd)
+				if dec != "deny" || !strings.Contains(strings.ToLower(reason), blocked.expectSubstr) {
+					t.Fatalf("mode=%s MUST unconditionally deny %q with %q, got %s", mode, blocked.cmd, blocked.expectSubstr, raw)
+				}
+			}
+
+			for _, allowed := range []string{
+				`crossverify init --help`,
+				`crossverify init --interactive=false`,
+				`crossverify authorize --status`,
+				`crossverify authorize --status --workspace /tmp/repo --json`,
+				`crossverify hook post-tool --format antigravity`,
+				`crossverify hook stop --format claude`,
+				`crossverify hook install --host antigravity --dry-run`,
+				`crossverify review --json`,
+				`crossverify status --json`,
+				`crossverify publish --branch feat/demo --dry-run`,
+			} {
+				dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, allowed)
+				if dec != "allow" {
+					t.Fatalf("mode=%s MUST allow %q, got %s", mode, allowed, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestInitInteractiveBlockedAndExplicitFalseAllowedAcrossAllModes(t *testing.T) {
+	clearPolicyEnv(t)
+	repo := initTestRepo(t)
+
+	for _, tc := range []struct {
+		cmd          string
+		wantForb     string
+		wantCode     DenialCode
+		wantStatus   ParseStatus
+		onlyDialects []ShellDialect
+	}{
+		// Enabled --interactive forms MUST be classified as human-only forbidden.
+		{
+			cmd:        `crossverify init --interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init -interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=true`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=1`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init -interactive=true`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init -interactive=1`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=t`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=TRUE`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify.exe init --interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify " init " " --interactive "`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml init --interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --unknown-flag --interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --mode --interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=false --interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --interactive --interactive=false`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify init --interactive`,
+			wantForb:   "crossverify init --interactive",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:          `sh -c "crossverify init --interactive=true"`,
+			wantForb:     "crossverify init --interactive",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `powershell -Command "crossverify init -interactive=1"`,
+			wantForb:     "crossverify init --interactive",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `cmd /c "crossverify init --interactive"`,
+			wantForb:     "crossverify init --interactive",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectCmd},
+		},
+		// Unsupported -i flag (not registered by CLI) fails closed.
+		{
+			cmd:        `crossverify init -i`,
+			wantForb:   "",
+			wantCode:   DenialUnsupportedSyntax,
+			wantStatus: ParseUnsupported,
+		},
+		// Explicit --interactive=false combined with write-granting flags MUST stay blocked.
+		{
+			cmd:        `crossverify init --interactive=false --allow-writes`,
+			wantForb:   "crossverify init --allow-writes",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=false --workspace /tmp/repo`,
+			wantForb:   "crossverify init --workspace",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		// Explicit --interactive=false without write-granting flags MUST be allowed.
+		{
+			cmd:        `crossverify init --interactive=false`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify init -interactive=false`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=0`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify init --interactive=f`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify init --mode protected --working-mode read-only --interactive=false --allow-writes=false`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+	} {
+		dialects := tc.onlyDialects
+		if len(dialects) == 0 {
+			dialects = []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd}
+		}
+		for _, d := range dialects {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: repo, HostDialect: d})
+			if res.Status != tc.wantStatus || res.ForbiddenCmd != tc.wantForb || res.UnsupportedCode != tc.wantCode {
+				t.Fatalf("ParseCommandWithContext(%q, %q) = (status=%s, forb=%q, code=%s, err=%q), want (status=%s, forb=%q, code=%s)",
+					tc.cmd, d, res.Status, res.ForbiddenCmd, res.UnsupportedCode, res.UnsupportedErr,
+					tc.wantStatus, tc.wantForb, tc.wantCode)
+			}
+		}
+	}
+
+	for _, mode := range []string{
+		config.GitPolicyModeStrict,
+		config.GitPolicyModeLegacy,
+		config.GitPolicyModeProtected,
+		config.GitPolicyModeAdvisory,
+	} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			cfgPath := writeTestOperatorConfig(t, t.TempDir(), fmt.Sprintf("git_policy:\n  mode: %s\n", mode))
+			opts := HookOptions{
+				SessionsDir:      t.TempDir(),
+				PolicyConfigPath: cfgPath,
+			}
+
+			for _, blocked := range []struct {
+				cmd          string
+				expectSubstr string
+			}{
+				{cmd: `crossverify init --interactive`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `crossverify init -interactive`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `crossverify init --interactive=true`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `crossverify init --interactive=1`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `crossverify init -interactive=true`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `go run ./cmd/crossverify init --interactive`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `sh -c "crossverify init --interactive=true"`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `powershell -Command "crossverify init -interactive=true"`, expectSubstr: "crossverify init --interactive"},
+				{cmd: `crossverify init --interactive=false --allow-writes`, expectSubstr: "crossverify init --allow-writes"},
+				{cmd: `crossverify init -i`, expectSubstr: "unknown flags"},
+			} {
+				dec, reason, raw := runPreToolWithOptsJSON(t, opts, repo, blocked.cmd)
+				if dec != "deny" || !strings.Contains(strings.ToLower(reason), blocked.expectSubstr) {
+					t.Fatalf("mode=%s MUST unconditionally deny %q with %q, got %s", mode, blocked.cmd, blocked.expectSubstr, raw)
+				}
+			}
+
+			for _, allowed := range []string{
+				`crossverify init --interactive=false`,
+				`crossverify init -interactive=false`,
+				`crossverify init --interactive=0`,
+				`crossverify init --mode protected --working-mode read-only --interactive=false --allow-writes=false`,
+			} {
+				dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, allowed)
+				if dec != "allow" {
+					t.Fatalf("mode=%s MUST allow %q, got %s", mode, allowed, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestAuthorizeStatusReadOnlyAllowlistAcrossAllModes(t *testing.T) {
+	clearPolicyEnv(t)
+	repo := initTestRepo(t)
+
+	for _, tc := range []struct {
+		cmd          string
+		wantForb     string
+		wantCode     DenialCode
+		wantStatus   ParseStatus
+		onlyDialects []ShellDialect
+	}{
+		// Positive: unambiguous effective read-only `crossverify authorize --status` forms MUST be allowed.
+		{
+			cmd:        `crossverify authorize --status`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize -status`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize --status=true`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize --status=1`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize -status=true`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize -status=t`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify.exe authorize --status --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --workspace /tmp/repo --json --config /tmp/cfg.yaml --sessions-dir /tmp/sess`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize --workspace=/tmp/repo --config=/tmp/cfg.yaml --sessions-dir=/tmp/sess --json=true --status=true`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `crossverify authorize -workspace . -config ./cfg.yaml -sessions-dir ./sess -json=false -status`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:        `go run ./cmd/crossverify authorize --status --workspace . --json`,
+			wantForb:   "",
+			wantCode:   DenialNone,
+			wantStatus: ParseOKNonGated,
+		},
+		{
+			cmd:          `sh -c "crossverify authorize --status --workspace /tmp/repo --json"`,
+			wantForb:     "",
+			wantCode:     DenialNone,
+			wantStatus:   ParseOKNonGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `powershell -Command "crossverify authorize --status --workspace C:\repo --json"`,
+			wantForb:     "",
+			wantCode:     DenialNone,
+			wantStatus:   ParseOKNonGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `cmd /c "crossverify authorize --status --json"`,
+			wantForb:     "",
+			wantCode:     DenialNone,
+			wantStatus:   ParseOKNonGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectCmd},
+		},
+		// Negative: grant issuance, revocation, --status=false, positional, combined, and ambiguous forms MUST deny.
+		{
+			cmd:        `crossverify authorize`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --workspace /tmp/repo --json`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --workspace /tmp/repo --objective "ship"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --revoke grant_123`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --revoke=grant_123 --reason "cleanup"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status=false`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status=0`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status=f`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize -status=false`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --status=false`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status=false --status`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status=yes`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --revoke grant_123`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --objective "ship"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --scope-paths docs/**`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --select-opportunity opp_1`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --allow-audit aud_1`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --session-id sid_1`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --ttl 1h`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --reason "x"`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize status`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status extra`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status -- extra`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize -- --status`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --workspace --status`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --workspace`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --workspace=`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --unknown`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --STATUS`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize ---status`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify authorize --status --json=maybe`,
+			wantForb:   "crossverify authorize",
+			wantCode:   DenialSelfApprovalForbidden,
+			wantStatus: ParseOKGated,
+		},
+		{
+			cmd:        `crossverify --config /tmp/cfg.yaml authorize --status`,
+			wantForb:   "",
+			wantCode:   DenialUnsupportedSyntax,
+			wantStatus: ParseUnsupported,
+		},
+		{
+			cmd:          `crossverify authorize --status $ARGS`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `crossverify authorize --status --workspace $WS`,
+			wantForb:     "",
+			wantCode:     DenialSyntaxDynamicGitSubcmd,
+			wantStatus:   ParseUnsupported,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell},
+		},
+		{
+			cmd:          `crossverify authorize --status && crossverify authorize --objective "ship"`,
+			wantForb:     "crossverify authorize",
+			wantCode:     DenialSelfApprovalForbidden,
+			wantStatus:   ParseOKGated,
+			onlyDialects: []ShellDialect{DialectAuto, DialectPOSIX, DialectCmd},
+		},
+	} {
+		dialects := tc.onlyDialects
+		if len(dialects) == 0 {
+			dialects = []ShellDialect{DialectAuto, DialectPOSIX, DialectPowerShell, DialectCmd}
+		}
+		for _, d := range dialects {
+			res := ParseCommandWithContext(tc.cmd, ParseContext{BaseDir: repo, HostDialect: d})
+			if res.Status != tc.wantStatus || res.ForbiddenCmd != tc.wantForb || res.UnsupportedCode != tc.wantCode {
+				t.Fatalf("ParseCommandWithContext(%q, %q) = (status=%s, forb=%q, code=%s, err=%q), want (status=%s, forb=%q, code=%s)",
+					tc.cmd, d, res.Status, res.ForbiddenCmd, res.UnsupportedCode, res.UnsupportedErr,
+					tc.wantStatus, tc.wantForb, tc.wantCode)
+			}
+		}
+	}
+
+	for _, mode := range []string{
+		config.GitPolicyModeStrict,
+		config.GitPolicyModeLegacy,
+		config.GitPolicyModeProtected,
+		config.GitPolicyModeAdvisory,
+	} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			cfgPath := writeTestOperatorConfig(t, t.TempDir(), fmt.Sprintf("git_policy:\n  mode: %s\n", mode))
+			opts := HookOptions{
+				SessionsDir:      t.TempDir(),
+				PolicyConfigPath: cfgPath,
+			}
+
+			for _, allowed := range []string{
+				`crossverify authorize --status`,
+				`crossverify authorize -status`,
+				`crossverify authorize --status=true`,
+				`crossverify authorize --status=1 --json`,
+				`crossverify authorize --status --workspace /tmp/repo --json --config /tmp/cfg.yaml --sessions-dir /tmp/sess`,
+				`crossverify authorize --workspace=/tmp/repo --sessions-dir=/tmp/sess --status=true`,
+				`go run ./cmd/crossverify authorize --status --json`,
+				`sh -c "crossverify authorize --status --workspace /tmp/repo --json"`,
+				`powershell -Command "crossverify authorize --status --json"`,
+			} {
+				dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, allowed)
+				if dec != "allow" {
+					t.Fatalf("mode=%s MUST allow read-only %q, got %s", mode, allowed, raw)
+				}
+			}
+
+			for _, denied := range []string{
+				`crossverify authorize`,
+				`crossverify authorize --workspace . --objective "ship"`,
+				`crossverify authorize --revoke grant_123`,
+				`crossverify authorize --status=false`,
+				`crossverify authorize --status --status=false`,
+				`crossverify authorize --status=false --status`,
+				`crossverify authorize --status --revoke grant_123`,
+				`crossverify authorize --status --objective "ship"`,
+				`crossverify authorize --status --ttl 1h`,
+				`crossverify authorize status`,
+				`crossverify authorize --status extra`,
+				`crossverify authorize --status --`,
+				`crossverify authorize --status -- extra`,
+				`crossverify authorize --workspace --status`,
+				`crossverify authorize --workspace /tmp/repo --json`,
+				`crossverify authorize --status --unknown`,
+				`crossverify --config /tmp/cfg.yaml authorize --status`,
+				`sh -c "crossverify authorize --status --revoke grant_1"`,
+				`powershell -Command "crossverify authorize --status=false"`,
+				`go run ./cmd/crossverify authorize --status --objective "ship"`,
+			} {
+				dec, _, raw := runPreToolWithOptsJSON(t, opts, repo, denied)
+				if dec != "deny" {
+					t.Fatalf("mode=%s MUST unconditionally deny %q, got %s", mode, denied, raw)
 				}
 			}
 		})

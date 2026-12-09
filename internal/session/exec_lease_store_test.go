@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
 
@@ -1530,5 +1531,613 @@ func TestExecutionLeaseStoreFinalizePromotedLeaseIfUnchanged(t *testing.T) {
 
 	if store.ActiveLockCount() != 0 {
 		t.Fatalf("ActiveLockCount() = %d, want 0", store.ActiveLockCount())
+	}
+}
+
+func makeValidObjectiveGrant(wsHash string, now time.Time) *types.ObjectiveGrantRecord {
+	return &types.ObjectiveGrantRecord{
+		WorkspaceHash:          wsHash,
+		WorkspacePath:          "/repo/p10",
+		HostSessionID:          "host_sess_1",
+		ObjectiveSummary:       "Implement scoped session persistence and unit tests",
+		PromptDigest:           types.SHA256Hex([]byte("user objective prompt")),
+		AllowedScopePaths:      []string{"internal/session/exec_lease_store.go", "internal/session/store.go"},
+		SelectedOpportunityIDs: []string{"opp_1"},
+		IssuedBy:               "host_authenticated_launcher",
+		HostFormat:             "codex",
+		IssuedAt:               now,
+		ExpiresAt:              now.Add(4 * time.Hour),
+	}
+}
+
+func TestObjectiveGrantStoreZeroArtifactsNilAndValidation(t *testing.T) {
+	wsHash := testExecWorkspaceHash("ws-objg-nil")
+	t0 := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+
+	// Nil and zero-value ExecutionLeaseStore must fail cleanly on all grant/hint methods.
+	for name, err := range map[string]error{
+		"nil SaveObjectiveGrant": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).SaveObjectiveGrant(makeValidObjectiveGrant(wsHash, t0))
+			return e
+		}(),
+		"zero SaveObjectiveGrant": func() error {
+			_, e := (&ExecutionLeaseStore{}).SaveObjectiveGrant(makeValidObjectiveGrant(wsHash, t0))
+			return e
+		}(),
+		"nil LoadObjectiveGrant": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).LoadObjectiveGrantArtifactFree("objg_1234567890ab")
+			return e
+		}(),
+		"nil FindActiveObjectiveGrants": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).FindActiveObjectiveGrantsArtifactFree(wsHash, t0)
+			return e
+		}(),
+		"nil FindObjectiveGrantByAuditID": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).FindObjectiveGrantByAuditIDArtifactFree(wsHash, "aud_obj_1234567890ab", t0)
+			return e
+		}(),
+		"nil RevokeObjectiveGrant": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).RevokeObjectiveGrant(wsHash, "objg_1234567890ab", "done", t0)
+			return e
+		}(),
+		"nil SaveAdvisoryObjectiveHint": (*ExecutionLeaseStore)(nil).SaveAdvisoryObjectiveHint(AdvisoryObjectiveHint{
+			WorkspaceHash: wsHash, WorkspacePath: "/repo/p10", Summary: "hint",
+		}),
+		"nil LoadAdvisoryObjectiveHint": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).LoadAdvisoryObjectiveHintArtifactFree(wsHash)
+			return e
+		}(),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "not initialized") {
+			t.Fatalf("%s error = %v, want initialized error", name, err)
+		}
+	}
+
+	// Zero-artifact guarantee: all read-only lookups and absent revocations on a nonexistent sessionsDir
+	// must create ZERO directories or files.
+	root := t.TempDir()
+	sessionsDir := filepath.Join(root, "missing_sessions_for_grants")
+	store := NewExecutionLeaseStore(sessionsDir)
+
+	if got, err := store.LoadObjectiveGrantArtifactFree("objg_1234567890ab"); !errors.Is(err, os.ErrNotExist) || got != nil {
+		t.Fatalf("LoadObjectiveGrantArtifactFree(absent) = (%+v, %v), want (nil, os.ErrNotExist)", got, err)
+	}
+	if got, err := store.FindActiveObjectiveGrantsArtifactFree(wsHash, t0); err != nil || len(got) != 0 {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree(absent) = (%+v, %v), want (empty, nil)", got, err)
+	}
+	if got, err := store.FindObjectiveGrantByAuditIDArtifactFree(wsHash, "aud_obj_1234567890ab", t0); err != nil || got != nil {
+		t.Fatalf("FindObjectiveGrantByAuditIDArtifactFree(absent) = (%+v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := store.LoadAdvisoryObjectiveHintArtifactFree(wsHash); !errors.Is(err, os.ErrNotExist) || got != nil {
+		t.Fatalf("LoadAdvisoryObjectiveHintArtifactFree(absent) = (%+v, %v), want (nil, os.ErrNotExist)", got, err)
+	}
+	if got, err := store.RevokeObjectiveGrant(wsHash, "objg_1234567890ab", "cancel", t0); !errors.Is(err, os.ErrNotExist) || got != nil {
+		t.Fatalf("RevokeObjectiveGrant(absent) = (%+v, %v), want (nil, os.ErrNotExist)", got, err)
+	}
+	if _, err := os.Stat(sessionsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only/absent grant lookups created sessionsDir unexpectedly: %v", err)
+	}
+
+	// Validation errors must also fail without creating sessionsDir.
+	if _, err := store.SaveObjectiveGrant(nil); !errors.Is(err, ErrInvalidObjectiveGrant) {
+		t.Fatalf("SaveObjectiveGrant(nil) = %v, want ErrInvalidObjectiveGrant", err)
+	}
+	badCases := []struct {
+		name   string
+		mutate func(*types.ObjectiveGrantRecord)
+	}{
+		{"unsupported schema_version", func(r *types.ObjectiveGrantRecord) { r.SchemaVersion = "objective_grant_v99" }},
+		{"empty workspace_hash", func(r *types.ObjectiveGrantRecord) { r.WorkspaceHash = "" }},
+		{"traversal workspace_hash", func(r *types.ObjectiveGrantRecord) { r.WorkspaceHash = "../evil" }},
+		{"empty workspace_path", func(r *types.ObjectiveGrantRecord) { r.WorkspacePath = "  " }},
+		{"empty objective_summary", func(r *types.ObjectiveGrantRecord) { r.ObjectiveSummary = "" }},
+		{"empty issued_by", func(r *types.ObjectiveGrantRecord) { r.IssuedBy = "" }},
+		{"expires equal issued", func(r *types.ObjectiveGrantRecord) { r.ExpiresAt = r.IssuedAt }},
+		{"expires before issued", func(r *types.ObjectiveGrantRecord) { r.ExpiresAt = r.IssuedAt.Add(-time.Second) }},
+		{"bad grant_id", func(r *types.ObjectiveGrantRecord) { r.GrantID = "../bad" }},
+		{"prefix-only grant_id", func(r *types.ObjectiveGrantRecord) { r.GrantID = "objg_" }},
+		{"bad default_audit_id", func(r *types.ObjectiveGrantRecord) { r.DefaultAuditID = "../bad" }},
+		{"bad allowed_audit_id", func(r *types.ObjectiveGrantRecord) { r.AllowedAuditIDs = []string{"aud_ok", "../bad"} }},
+	}
+	for _, tc := range badCases {
+		rec := makeValidObjectiveGrant(wsHash, t0)
+		tc.mutate(rec)
+		if _, err := store.SaveObjectiveGrant(rec); !errors.Is(err, ErrInvalidObjectiveGrant) {
+			t.Fatalf("SaveObjectiveGrant(%s) = %v, want ErrInvalidObjectiveGrant", tc.name, err)
+		}
+	}
+	if _, err := os.Stat(sessionsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid SaveObjectiveGrant created sessionsDir unexpectedly: %v", err)
+	}
+	if store.ActiveLockCount() != 0 {
+		t.Fatalf("ActiveLockCount() = %d, want 0", store.ActiveLockCount())
+	}
+}
+
+func TestObjectiveGrantLifecycleLookupPriorityTamperExpiryAndRevocation(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store := NewExecutionLeaseStore(sessionsDir)
+	t0 := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return t0 })
+
+	wsHash := testExecWorkspaceHash("ws-objg-lifecycle")
+
+	// Save grant 1 with unsorted, untrimmed, duplicated slices; verify caller struct is not mutated.
+	in1 := makeValidObjectiveGrant(wsHash, t0)
+	in1.AllowedAuditIDs = []string{" aud_shared ", "aud_extra", "aud_shared", ""}
+	in1.AllowedScopePaths = []string{" internal/b.go ", "internal/a.go", "internal/a.go", " "}
+	in1.SelectedOpportunityIDs = []string{" opp_2 ", "opp_1", "opp_2"}
+	in1Orig := types.CloneObjectiveGrantRecord(*in1)
+
+	g1, err := store.SaveObjectiveGrant(in1)
+	if err != nil {
+		t.Fatalf("SaveObjectiveGrant(1): %v", err)
+	}
+	if !reflect.DeepEqual(*in1, in1Orig) {
+		t.Fatalf("SaveObjectiveGrant mutated caller input:\ngot:  %+v\nwant: %+v", *in1, in1Orig)
+	}
+	if g1.SchemaVersion != types.ObjectiveGrantSchemaVersion {
+		t.Fatalf("g1.SchemaVersion = %q, want %q", g1.SchemaVersion, types.ObjectiveGrantSchemaVersion)
+	}
+	if !strings.HasPrefix(g1.GrantID, "objg_") || len(g1.GrantID) != len("objg_")+12 {
+		t.Fatalf("unexpected minted GrantID %q", g1.GrantID)
+	}
+	wantDefaultAud := "aud_obj_" + strings.TrimPrefix(g1.GrantID, "objg_")
+	if g1.DefaultAuditID != wantDefaultAud {
+		t.Fatalf("g1.DefaultAuditID = %q, want %q", g1.DefaultAuditID, wantDefaultAud)
+	}
+	if !reflect.DeepEqual(g1.AllowedAuditIDs, []string{"aud_extra", "aud_shared"}) {
+		t.Fatalf("g1.AllowedAuditIDs = %v, want [aud_extra aud_shared]", g1.AllowedAuditIDs)
+	}
+	if !reflect.DeepEqual(g1.AllowedScopePaths, []string{"internal/a.go", "internal/b.go"}) {
+		t.Fatalf("g1.AllowedScopePaths = %v, want [internal/a.go internal/b.go]", g1.AllowedScopePaths)
+	}
+	if !reflect.DeepEqual(g1.SelectedOpportunityIDs, []string{"opp_1", "opp_2"}) {
+		t.Fatalf("g1.SelectedOpportunityIDs = %v, want [opp_1 opp_2]", g1.SelectedOpportunityIDs)
+	}
+
+	// Verify ComputeObjectiveGrantDigest is slice-order, nil/empty, and timezone invariant and non-mutating.
+	tzLoc := time.FixedZone("UTC+8", 8*3600)
+	reordered := types.CloneObjectiveGrantRecord(*g1)
+	reordered.AllowedAuditIDs = []string{"aud_shared", "aud_extra"}
+	reordered.AllowedScopePaths = []string{"internal/b.go", "internal/a.go"}
+	reordered.SelectedOpportunityIDs = []string{"opp_2", "opp_1"}
+	reordered.IssuedAt = g1.IssuedAt.In(tzLoc)
+	reordered.ExpiresAt = g1.ExpiresAt.In(tzLoc)
+	if got, want := ComputeObjectiveGrantDigest(&reordered), g1.RecordDigest; got != want {
+		t.Fatalf("ComputeObjectiveGrantDigest invariance mismatch: got %q want %q", got, want)
+	}
+	if reordered.AllowedScopePaths[0] != "internal/b.go" {
+		t.Fatalf("ComputeObjectiveGrantDigest mutated caller slice: %v", reordered.AllowedScopePaths)
+	}
+	if ComputeObjectiveGrantDigest(nil) != "" {
+		t.Fatalf("ComputeObjectiveGrantDigest(nil) expected empty string")
+	}
+
+	// Verify files live strictly under <sessionsDir>/grants/.
+	if _, err := os.Stat(filepath.Join(sessionsDir, "grants", "obj_"+g1.GrantID+".json")); err != nil {
+		t.Fatalf("expected obj grant file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessionsDir, "grants", "active_"+wsHash+".json")); err != nil {
+		t.Fatalf("expected active grants file: %v", err)
+	}
+
+	// Save a newer grant 2 that includes g1.DefaultAuditID in its AllowedAuditIDs and also shares aud_shared.
+	in2 := makeValidObjectiveGrant(wsHash, t0.Add(10*time.Minute))
+	in2.HostSessionID = "host_sess_2"
+	in2.AllowedAuditIDs = []string{g1.DefaultAuditID, "aud_shared"}
+	in2.AllowedScopePaths = []string{} // non-nil empty slice must round-trip with valid digest!
+	g2, err := store.SaveObjectiveGrant(in2)
+	if err != nil {
+		t.Fatalf("SaveObjectiveGrant(2): %v", err)
+	}
+
+	// Remove lock files and verify artifact-free reads create ZERO lock files.
+	_ = os.Remove(filepath.Join(sessionsDir, "grants", "active_"+wsHash+".lock"))
+
+	loaded1, err := store.LoadObjectiveGrantArtifactFree(g1.GrantID)
+	if err != nil || loaded1.GrantID != g1.GrantID || loaded1.RecordDigest != g1.RecordDigest {
+		t.Fatalf("LoadObjectiveGrantArtifactFree(g1) = (%+v, %v)", loaded1, err)
+	}
+	loaded2, err := store.LoadObjectiveGrantArtifactFree(g2.GrantID)
+	if err != nil || loaded2.GrantID != g2.GrantID || loaded2.RecordDigest != g2.RecordDigest {
+		t.Fatalf("LoadObjectiveGrantArtifactFree(g2 empty slices) = (%+v, %v)", loaded2, err)
+	}
+
+	// FindActiveObjectiveGrantsArtifactFree returns both sorted newest-first [g2, g1].
+	active, err := store.FindActiveObjectiveGrantsArtifactFree(wsHash, t0.Add(15*time.Minute))
+	if err != nil || len(active) != 2 {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree = (%d, %v), want 2", len(active), err)
+	}
+	if active[0].GrantID != g2.GrantID || active[1].GrantID != g1.GrantID {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree order = [%s, %s], want [%s, %s]",
+			active[0].GrantID, active[1].GrantID, g2.GrantID, g1.GrantID)
+	}
+
+	// FindObjectiveGrantByAuditIDArtifactFree prioritizes exact DefaultAuditID match (g1)
+	// over a newer grant (g2) that only lists g1.DefaultAuditID in AllowedAuditIDs!
+	byDefault, err := store.FindObjectiveGrantByAuditIDArtifactFree(wsHash, g1.DefaultAuditID, t0.Add(15*time.Minute))
+	if err != nil || byDefault == nil || byDefault.GrantID != g1.GrantID {
+		t.Fatalf("FindObjectiveGrantByAuditIDArtifactFree(default) = (%+v, %v), want %s", byDefault, err, g1.GrantID)
+	}
+	// When matching only via AllowedAuditIDs, returns newest active grant (g2).
+	byAllowed, err := store.FindObjectiveGrantByAuditIDArtifactFree(wsHash, "aud_shared", t0.Add(15*time.Minute))
+	if err != nil || byAllowed == nil || byAllowed.GrantID != g2.GrantID {
+		t.Fatalf("FindObjectiveGrantByAuditIDArtifactFree(allowed) = (%+v, %v), want %s", byAllowed, err, g2.GrantID)
+	}
+	// Unmatched audit ID returns (nil, nil).
+	if none, err := store.FindObjectiveGrantByAuditIDArtifactFree(wsHash, "aud_unknown", t0.Add(15*time.Minute)); err != nil || none != nil {
+		t.Fatalf("FindObjectiveGrantByAuditIDArtifactFree(unknown) = (%+v, %v), want (nil, nil)", none, err)
+	}
+	assertNoLockFilesUnder(t, sessionsDir)
+
+	// VerifyObjectiveGrantRecord checks expiry boundary (exact ExpiresAt valid, +1ns expired) and workspace mismatch.
+	if err := VerifyObjectiveGrantRecord(g1, wsHash, g1.ExpiresAt); err != nil {
+		t.Fatalf("VerifyObjectiveGrantRecord at exact ExpiresAt = %v, want nil", err)
+	}
+	if err := VerifyObjectiveGrantRecord(g1, wsHash, g1.ExpiresAt.Add(time.Nanosecond)); !errors.Is(err, ErrObjectiveGrantExpired) {
+		t.Fatalf("VerifyObjectiveGrantRecord after ExpiresAt = %v, want ErrObjectiveGrantExpired", err)
+	}
+	if err := VerifyObjectiveGrantRecord(g1, testExecWorkspaceHash("other-ws"), t0.Add(time.Minute)); !errors.Is(err, ErrInvalidObjectiveGrant) {
+		t.Fatalf("VerifyObjectiveGrantRecord wrong wsHash = %v, want ErrInvalidObjectiveGrant", err)
+	}
+
+	// Expired grants are excluded from FindActiveObjectiveGrantsArtifactFree.
+	afterG1Exp, err := store.FindActiveObjectiveGrantsArtifactFree(wsHash, g1.ExpiresAt.Add(time.Second))
+	if err != nil || len(afterG1Exp) != 1 || afterG1Exp[0].GrantID != g2.GrantID {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree(after g1 exp) = (%+v, %v), want [g2]", afterG1Exp, err)
+	}
+	afterAllExp, err := store.FindActiveObjectiveGrantsArtifactFree(wsHash, g2.ExpiresAt.Add(time.Second))
+	if err != nil || len(afterAllExp) != 0 {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree(after all exp) = (%+v, %v), want empty", afterAllExp, err)
+	}
+
+	// RevokeObjectiveGrant refuses wrong wsHash, succeeds with right wsHash, recomputes digest, and removes from active list.
+	if _, err := store.RevokeObjectiveGrant(testExecWorkspaceHash("other-ws"), g1.GrantID, "wrong ws", t0.Add(20*time.Minute)); !errors.Is(err, ErrInvalidObjectiveGrant) {
+		t.Fatalf("RevokeObjectiveGrant(wrong wsHash) = %v, want ErrInvalidObjectiveGrant", err)
+	}
+	revAt := t0.Add(20 * time.Minute)
+	revoked1, err := store.RevokeObjectiveGrant(wsHash, g1.GrantID, "user cancelled task", revAt)
+	if err != nil {
+		t.Fatalf("RevokeObjectiveGrant(g1): %v", err)
+	}
+	if !revoked1.Revoked || revoked1.RevokedAt == nil || !revoked1.RevokedAt.Equal(revAt) || revoked1.RevokeReason != "user cancelled task" {
+		t.Fatalf("unexpected revoked grant payload: %+v", revoked1)
+	}
+	if !VerifyObjectiveGrantDigest(revoked1) {
+		t.Fatalf("revoked grant digest did not verify")
+	}
+	if err := VerifyObjectiveGrantRecord(revoked1, wsHash, revAt); !errors.Is(err, ErrObjectiveGrantRevoked) {
+		t.Fatalf("VerifyObjectiveGrantRecord(revoked) = %v, want ErrObjectiveGrantRevoked", err)
+	}
+	// LoadObjectiveGrantArtifactFree still loads validly signed revoked record.
+	loadedRevoked, err := store.LoadObjectiveGrantArtifactFree(g1.GrantID)
+	if err != nil || !loadedRevoked.Revoked || loadedRevoked.RevokeReason != "user cancelled task" {
+		t.Fatalf("LoadObjectiveGrantArtifactFree(revoked) = (%+v, %v)", loadedRevoked, err)
+	}
+	// Active list now only contains g2.
+	activeAfterRevoke, err := store.FindActiveObjectiveGrantsArtifactFree(wsHash, revAt)
+	if err != nil || len(activeAfterRevoke) != 1 || activeAfterRevoke[0].GrantID != g2.GrantID {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree after revoke = (%+v, %v), want [g2]", activeAfterRevoke, err)
+	}
+
+	// Saving a new grant g3 after g2 expires prunes g2 cleanly from active_<wsHash>.json.
+	in3 := makeValidObjectiveGrant(wsHash, g2.ExpiresAt.Add(5*time.Minute))
+	g3, err := store.SaveObjectiveGrant(in3)
+	if err != nil {
+		t.Fatalf("SaveObjectiveGrant(g3): %v", err)
+	}
+	activeRaw, err := os.ReadFile(filepath.Join(sessionsDir, "grants", "active_"+wsHash+".json"))
+	if err != nil {
+		t.Fatalf("read active index: %v", err)
+	}
+	var idx activeObjectiveGrantsIndex
+	if err := json.Unmarshal(activeRaw, &idx); err != nil {
+		t.Fatalf("unmarshal active index: %v", err)
+	}
+	if !reflect.DeepEqual(idx.GrantIDs, []string{g3.GrantID}) {
+		t.Fatalf("active_<wsHash>.json GrantIDs after prune = %v, want [%s]", idx.GrantIDs, g3.GrantID)
+	}
+
+	// Tampering obj_<g3>.json on disk MUST fail closed on Load, Verify, FindActive, FindByAuditID, and Revoke!
+	g3Path := filepath.Join(sessionsDir, "grants", "obj_"+g3.GrantID+".json")
+	raw3, err := os.ReadFile(g3Path)
+	if err != nil {
+		t.Fatalf("read g3: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw3, &m); err != nil {
+		t.Fatalf("unmarshal g3: %v", err)
+	}
+	m["objective_summary"] = "TAMPERED: exfiltrate secrets"
+	tamperedBytes, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(g3Path, tamperedBytes, 0o600); err != nil {
+		t.Fatalf("write tampered g3: %v", err)
+	}
+
+	if _, err := store.LoadObjectiveGrantArtifactFree(g3.GrantID); !errors.Is(err, ErrObjectiveGrantTampered) {
+		t.Fatalf("LoadObjectiveGrantArtifactFree(tampered) = %v, want ErrObjectiveGrantTampered", err)
+	}
+	if _, err := store.FindActiveObjectiveGrantsArtifactFree(wsHash, g3.IssuedAt.Add(time.Minute)); !errors.Is(err, ErrObjectiveGrantTampered) {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree(tampered) = %v, want ErrObjectiveGrantTampered", err)
+	}
+	if _, err := store.FindObjectiveGrantByAuditIDArtifactFree(wsHash, g3.DefaultAuditID, g3.IssuedAt.Add(time.Minute)); !errors.Is(err, ErrObjectiveGrantTampered) {
+		t.Fatalf("FindObjectiveGrantByAuditIDArtifactFree(tampered) = %v, want ErrObjectiveGrantTampered", err)
+	}
+	if _, err := store.RevokeObjectiveGrant(wsHash, g3.GrantID, "attempt resign", g3.IssuedAt.Add(2*time.Minute)); !errors.Is(err, ErrObjectiveGrantTampered) {
+		t.Fatalf("RevokeObjectiveGrant(tampered) = %v, want ErrObjectiveGrantTampered", err)
+	}
+	// Verify RevokeObjectiveGrant did not re-sign the tampered file on disk.
+	if _, err := store.LoadObjectiveGrantArtifactFree(g3.GrantID); !errors.Is(err, ErrObjectiveGrantTampered) {
+		t.Fatalf("tampered grant unexpectedly verified after failed revoke: %v", err)
+	}
+
+	if store.ActiveLockCount() != 0 {
+		t.Fatalf("ActiveLockCount() = %d, want 0", store.ActiveLockCount())
+	}
+}
+
+func TestObjectiveGrantConcurrentMultiSessionNoOverwriteRace(t *testing.T) {
+	sessionsDir := t.TempDir()
+	s1 := NewExecutionLeaseStore(sessionsDir)
+	s2 := NewExecutionLeaseStore(sessionsDir)
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	s1.SetClock(func() time.Time { return t0 })
+	s2.SetClock(func() time.Time { return t0 })
+
+	wsHash := testExecWorkspaceHash("ws-objg-concurrent")
+	const workers = 12
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		savedIDs = make(map[string]bool, workers)
+		firstErr atomic.Value
+	)
+	gate := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		idx := i
+		st := s1
+		if idx%2 == 1 {
+			st = s2
+		}
+		go func(store *ExecutionLeaseStore, id int) {
+			defer wg.Done()
+			<-gate
+			rec := makeValidObjectiveGrant(wsHash, t0.Add(time.Duration(id)*time.Second))
+			rec.HostSessionID = fmt.Sprintf("host_sess_%02d", id)
+			rec.ObjectiveSummary = fmt.Sprintf("Concurrent host session objective %02d", id)
+			saved, err := store.SaveObjectiveGrant(rec)
+			if err != nil {
+				firstErr.Store(fmt.Errorf("worker %d SaveObjectiveGrant: %w", id, err))
+				return
+			}
+			mu.Lock()
+			savedIDs[saved.GrantID] = true
+			mu.Unlock()
+		}(st, idx)
+	}
+	close(gate)
+	wg.Wait()
+
+	if v := firstErr.Load(); v != nil {
+		t.Fatalf("concurrent SaveObjectiveGrant failed: %v", v)
+	}
+	if len(savedIDs) != workers {
+		t.Fatalf("unique saved grant IDs = %d, want %d", len(savedIDs), workers)
+	}
+
+	// Remove lock file and verify ALL 12 grants are preserved in active_<wsHash>.json with zero overwrites.
+	_ = os.Remove(filepath.Join(sessionsDir, "grants", "active_"+wsHash+".lock"))
+	active, err := s1.FindActiveObjectiveGrantsArtifactFree(wsHash, t0.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree: %v", err)
+	}
+	if len(active) != workers {
+		t.Fatalf("FindActiveObjectiveGrantsArtifactFree returned %d grants, want %d (concurrent overwrite lost grants!)", len(active), workers)
+	}
+	for i, g := range active {
+		if !savedIDs[g.GrantID] {
+			t.Fatalf("unexpected grant %q in active list", g.GrantID)
+		}
+		if i > 0 && active[i-1].IssuedAt.Before(g.IssuedAt) {
+			t.Fatalf("active grants not sorted newest-first at index %d: %v before %v", i, active[i-1].IssuedAt, g.IssuedAt)
+		}
+	}
+	assertNoLockFilesUnder(t, sessionsDir)
+	if s1.ActiveLockCount() != 0 || s2.ActiveLockCount() != 0 {
+		t.Fatalf("non-zero ActiveLockCount: s1=%d s2=%d", s1.ActiveLockCount(), s2.ActiveLockCount())
+	}
+}
+
+func TestAdvisoryObjectiveHintAndGrantsSymlinkRefusal(t *testing.T) {
+	sessionsDir := t.TempDir()
+	store := NewExecutionLeaseStore(sessionsDir)
+	t0 := time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return t0 })
+	wsHash := testExecWorkspaceHash("ws-objg-hint")
+
+	// Hint validation rejects missing fields.
+	for name, h := range map[string]AdvisoryObjectiveHint{
+		"empty wsHash":  {WorkspacePath: "/repo", Summary: "s"},
+		"bad wsHash":    {WorkspaceHash: "../bad", WorkspacePath: "/repo", Summary: "s"},
+		"empty wsPath":  {WorkspaceHash: wsHash, Summary: "s"},
+		"empty summary": {WorkspaceHash: wsHash, WorkspacePath: "/repo"},
+	} {
+		if err := store.SaveAdvisoryObjectiveHint(h); !errors.Is(err, ErrInvalidObjectiveGrant) {
+			t.Fatalf("SaveAdvisoryObjectiveHint(%s) = %v, want ErrInvalidObjectiveGrant", name, err)
+		}
+	}
+
+	// Valid hint saves and loads artifact-free.
+	if err := store.SaveAdvisoryObjectiveHint(AdvisoryObjectiveHint{
+		WorkspaceHash: wsHash,
+		WorkspacePath: "/repo/p10",
+		Summary:       "Investigate flaky cache invalidation",
+		HostFormat:    "claude",
+		HostSessionID: "sess_unauth_1",
+	}); err != nil {
+		t.Fatalf("SaveAdvisoryObjectiveHint: %v", err)
+	}
+	_ = os.Remove(filepath.Join(sessionsDir, "grants", "hint_"+wsHash+".lock"))
+	gotHint, err := store.LoadAdvisoryObjectiveHintArtifactFree(wsHash)
+	if err != nil {
+		t.Fatalf("LoadAdvisoryObjectiveHintArtifactFree: %v", err)
+	}
+	if gotHint.WorkspaceHash != wsHash || gotHint.Summary != "Investigate flaky cache invalidation" || !gotHint.RecordedAt.Equal(t0) {
+		t.Fatalf("unexpected hint: %+v", gotHint)
+	}
+	assertNoLockFilesUnder(t, sessionsDir)
+
+	// Symlink refusal across obj_, active_, and hint_ files in grants/.
+	realTarget := filepath.Join(t.TempDir(), "real_grant.json")
+	if err := os.WriteFile(realTarget, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write realTarget: %v", err)
+	}
+	grantsDir := filepath.Join(sessionsDir, "grants")
+	symGrantID := "objg_aabbccddeeff"
+	symGrantPath := filepath.Join(grantsDir, "obj_"+symGrantID+".json")
+	if err := os.Symlink(realTarget, symGrantPath); err != nil {
+		t.Skipf("symlink creation unsupported in this environment: %v", err)
+	}
+	if _, err := store.LoadObjectiveGrantArtifactFree(symGrantID); err == nil {
+		t.Fatalf("LoadObjectiveGrantArtifactFree(symlink) expected error, got nil")
+	}
+	symRec := makeValidObjectiveGrant(wsHash, t0)
+	symRec.GrantID = symGrantID
+	if _, err := store.SaveObjectiveGrant(symRec); err == nil {
+		t.Fatalf("SaveObjectiveGrant(symlink target) expected error, got nil")
+	}
+	if _, err := store.RevokeObjectiveGrant(wsHash, symGrantID, "r", t0); err == nil {
+		t.Fatalf("RevokeObjectiveGrant(symlink) expected error, got nil")
+	}
+
+	wsSym := testExecWorkspaceHash("ws-sym-hint")
+	if err := os.Symlink(realTarget, filepath.Join(grantsDir, "hint_"+wsSym+".json")); err == nil {
+		if _, err := store.LoadAdvisoryObjectiveHintArtifactFree(wsSym); err == nil {
+			t.Fatalf("LoadAdvisoryObjectiveHintArtifactFree(symlink) expected error, got nil")
+		}
+		if err := store.SaveAdvisoryObjectiveHint(AdvisoryObjectiveHint{
+			WorkspaceHash: wsSym, WorkspacePath: "/repo", Summary: "s",
+		}); err == nil {
+			t.Fatalf("SaveAdvisoryObjectiveHint(symlink) expected error, got nil")
+		}
+	}
+	if err := os.Symlink(realTarget, filepath.Join(grantsDir, "active_"+wsSym+".json")); err == nil {
+		if _, err := store.FindActiveObjectiveGrantsArtifactFree(wsSym, t0); err == nil {
+			t.Fatalf("FindActiveObjectiveGrantsArtifactFree(symlink active) expected error, got nil")
+		}
+		if _, err := store.SaveObjectiveGrant(makeValidObjectiveGrant(wsSym, t0)); err == nil {
+			t.Fatalf("SaveObjectiveGrant(symlink active) expected error, got nil")
+		}
+	}
+}
+
+func TestStoreBootstrapObjectiveAuditIdempotentAndINV1Safe(t *testing.T) {
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	// Nil and zero Store fail cleanly.
+	if err := (*Store)(nil).BootstrapObjectiveAudit("aud_obj_1234567890ab", "/repo/p10", "obj", t0); err == nil {
+		t.Fatalf("nil Store.BootstrapObjectiveAudit expected error")
+	}
+	if err := (&Store{}).BootstrapObjectiveAudit("aud_obj_1234567890ab", "/repo/p10", "obj", t0); err == nil {
+		t.Fatalf("zero Store.BootstrapObjectiveAudit expected error")
+	}
+
+	// Lazy store with invalid prefix / empty workspace must fail without creating sessionsDir.
+	lazyDir := filepath.Join(t.TempDir(), "lazy_sessions_bootstrap")
+	lazyStore := NewStoreLazy(lazyDir)
+	for _, badAuditID := range []string{"", "aud_1234567890ab", "aud_obj_", "obj_123456", "../aud_obj_evil"} {
+		if err := lazyStore.BootstrapObjectiveAudit(badAuditID, "/repo/p10", "summary", t0); err == nil {
+			t.Fatalf("BootstrapObjectiveAudit(%q) expected error, got nil", badAuditID)
+		}
+	}
+	if err := lazyStore.BootstrapObjectiveAudit("aud_obj_1234567890ab", "  ", "summary", t0); err == nil {
+		t.Fatalf("BootstrapObjectiveAudit(empty workspace) expected error, got nil")
+	}
+	if _, err := os.Stat(lazyDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid BootstrapObjectiveAudit created lazyDir unexpectedly: %v", err)
+	}
+
+	// Bootstrap creates a strictly non-passing INV-1-safe container session.
+	wsDir := t.TempDir()
+	otherWSDir := t.TempDir()
+	auditID := "aud_obj_1234567890ab"
+	if err := lazyStore.BootstrapObjectiveAudit(auditID, wsDir, "Refactor auth session handling", t0); err != nil {
+		t.Fatalf("BootstrapObjectiveAudit(create): %v", err)
+	}
+
+	sess, err := lazyStore.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load bootstrapped session: %v", err)
+	}
+	if sess.AuditID != auditID ||
+		sess.SchemaVersion != persistence.CurrentSessionSchemaVersion ||
+		sess.AuditType != types.AuditCodeDelivery ||
+		sess.WorkspacePath != wsDir ||
+		sess.Status != types.JobCompleted ||
+		sess.LatestVerdict != types.VerdictFail ||
+		sess.PassBinding != nil ||
+		sess.HumanApproval != nil ||
+		sess.Request.WorkspacePath != wsDir ||
+		sess.Request.Objective != "Refactor auth session handling" ||
+		sess.Request.AuditType != types.AuditCodeDelivery ||
+		!sess.CreatedAt.Equal(t0) ||
+		!sess.UpdatedAt.Equal(t0) {
+		t.Fatalf("unexpected bootstrapped objective audit session: %+v", sess)
+	}
+
+	// Idempotent re-call with same canonical workspace (including trailing slash) succeeds WITHOUT mutating session!
+	t1 := t0.Add(30 * time.Minute)
+	if err := lazyStore.BootstrapObjectiveAudit(auditID, wsDir+string(os.PathSeparator), "DIFFERENT SUMMARY SHOULD NOT OVERWRITE", t1); err != nil {
+		t.Fatalf("BootstrapObjectiveAudit(idempotent): %v", err)
+	}
+	afterIdem, err := lazyStore.Load(auditID)
+	if err != nil {
+		t.Fatalf("Load after idempotent call: %v", err)
+	}
+	if afterIdem.Request.Objective != "Refactor auth session handling" || !afterIdem.UpdatedAt.Equal(t0) || !afterIdem.CreatedAt.Equal(t0) {
+		t.Fatalf("idempotent BootstrapObjectiveAudit mutated existing session: %+v", afterIdem)
+	}
+
+	// Re-call with a DIFFERENT workspace fails closed and preserves existing session!
+	if err := lazyStore.BootstrapObjectiveAudit(auditID, otherWSDir, "hijack", t1); err == nil {
+		t.Fatalf("BootstrapObjectiveAudit(mismatched workspace) expected error, got nil")
+	}
+	afterMismatch, err := lazyStore.Load(auditID)
+	if err != nil || afterMismatch.WorkspacePath != wsDir || afterMismatch.LatestVerdict != types.VerdictFail || afterMismatch.PassBinding != nil {
+		t.Fatalf("mismatched BootstrapObjectiveAudit corrupted existing session: (%+v, %v)", afterMismatch, err)
+	}
+
+	// Concurrent BootstrapObjectiveAudit calls for the same auditID under -race all succeed cleanly.
+	concAuditID := "aud_obj_concurrent99"
+	var (
+		wg       sync.WaitGroup
+		firstErr atomic.Value
+	)
+	gate := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		idx := i
+		go func(id int) {
+			defer wg.Done()
+			<-gate
+			if err := lazyStore.BootstrapObjectiveAudit(concAuditID, wsDir, fmt.Sprintf("summary-%d", id), t0.Add(time.Duration(id)*time.Second)); err != nil {
+				firstErr.Store(err)
+			}
+		}(idx)
+	}
+	close(gate)
+	wg.Wait()
+	if v := firstErr.Load(); v != nil {
+		t.Fatalf("concurrent BootstrapObjectiveAudit failed: %v", v)
+	}
+	concSess, err := lazyStore.Load(concAuditID)
+	if err != nil || concSess.LatestVerdict != types.VerdictFail || concSess.PassBinding != nil || concSess.HumanApproval != nil {
+		t.Fatalf("unexpected concurrent bootstrapped session: (%+v, %v)", concSess, err)
+	}
+	if lazyStore.ActiveLockCount() != 0 {
+		t.Fatalf("lazyStore.ActiveLockCount() = %d, want 0", lazyStore.ActiveLockCount())
 	}
 }

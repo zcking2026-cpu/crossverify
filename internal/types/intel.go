@@ -1411,3 +1411,315 @@ type SystemImpactReport struct {
 	Warnings                    []string                    `json:"warnings,omitempty"`
 	GeneratedAt                 time.Time                   `json:"generated_at"`
 }
+
+// AutoReviewSchemaVersion identifies the on-disk schema version of AutoReviewReport (Phase 10).
+const AutoReviewSchemaVersion = "auto_review_v1"
+
+// AutoReviewFinding represents one defect or improvement item produced by automatic local review.
+type AutoReviewFinding struct {
+	ID             string `json:"id"`
+	Severity       string `json:"severity,omitempty"`
+	Category       string `json:"category,omitempty"`
+	Title          string `json:"title"`
+	Description    string `json:"description,omitempty"`
+	FilePath       string `json:"file_path,omitempty"`
+	Line           int    `json:"line,omitempty"`
+	Grounded       bool   `json:"grounded"`
+	ModelAlias     string `json:"model_alias,omitempty"`
+	ProviderFamily string `json:"provider_family,omitempty"`
+	SuggestedFix   string `json:"suggested_fix,omitempty"`
+}
+
+// AutoReviewDisagreement records a cross-model disagreement observed during automatic local review.
+type AutoReviewDisagreement struct {
+	Topic             string            `json:"topic"`
+	Positions         map[string]string `json:"positions,omitempty"`
+	PrimaryResolution string            `json:"primary_resolution,omitempty"`
+}
+
+// AutoReviewClaim tracks active single-flight worker ownership for a workspace local review.
+type AutoReviewClaim struct {
+	OwnerToken     string    `json:"owner_token"`
+	PID            int       `json:"pid"`
+	ClaimedAt      time.Time `json:"claimed_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	SnapshotID     string    `json:"snapshot_id,omitempty"`
+	Generation     uint64    `json:"generation,omitempty"`
+	HostClientName string    `json:"host_client_name,omitempty"`
+	CallerFamily   string    `json:"caller_family,omitempty"`
+}
+
+// AutoReviewReport persists a digest-verified local multi-model review result outside the workspace.
+// Auto-reviews are strictly advisory and never authorize Git delivery or mint PassBinding (INV-1).
+type AutoReviewReport struct {
+	SchemaVersion         string                   `json:"schema_version"`
+	ReviewID              string                   `json:"review_id"`
+	WorkspaceHash         string                   `json:"workspace_hash"`
+	WorkspacePath         string                   `json:"workspace_path"`
+	SnapshotID            string                   `json:"snapshot_id"`
+	Generation            uint64                   `json:"generation,omitempty"`
+	Status                string                   `json:"status"` // idle | debounced | queued_busy | running | completed | degraded | provider_unavailable | budget_exhausted | static_only
+	ReasoningStatus       ReasoningExecutionStatus `json:"reasoning_status,omitempty"`
+	ReasoningWhy          string                   `json:"reasoning_why,omitempty"`
+	ModelsUsed            []string                 `json:"models_used,omitempty"`
+	ProviderFamilies      []string                 `json:"provider_families,omitempty"`
+	ChangedFiles          []string                 `json:"changed_files,omitempty"`
+	StagedFiles           []string                 `json:"staged_files,omitempty"`
+	UnstagedFiles         []string                 `json:"unstaged_files,omitempty"`
+	UntrackedFiles        []string                 `json:"untracked_files,omitempty"`
+	DeletedFiles          []string                 `json:"deleted_files,omitempty"`
+	RenamedFiles          []string                 `json:"renamed_files,omitempty"`
+	StaticFacts           []string                 `json:"static_facts,omitempty"`
+	ConfirmedIssues       []AutoReviewFinding      `json:"confirmed_issues,omitempty"`
+	SuggestedImprovements []AutoReviewFinding      `json:"suggested_improvements,omitempty"`
+	Disagreements         []AutoReviewDisagreement `json:"disagreements,omitempty"`
+	PrimarySynthesis      string                   `json:"primary_synthesis,omitempty"`
+	CostUSD               float64                  `json:"cost_usd,omitempty"`
+	DurationMs            int64                    `json:"duration_ms,omitempty"`
+	Truncated             bool                     `json:"truncated,omitempty"`
+	OmittedFiles          []string                 `json:"omitted_files,omitempty"`
+	IncompleteReason      string                   `json:"incomplete_reason,omitempty"`
+	Deduped               bool                     `json:"deduped,omitempty"`
+	DeliveredToHost       bool                     `json:"delivered_to_host,omitempty"`
+	DeliveredAt           *time.Time               `json:"delivered_at,omitempty"`
+	CreatedAt             time.Time                `json:"created_at"`
+	DigestVerified        bool                     `json:"digest_verified,omitempty"`
+	RecordDigest          string                   `json:"record_digest,omitempty"`
+}
+
+// PublicationValidationSchemaVersion identifies the schema version of PublicationValidationReceipt (Phase 10).
+const PublicationValidationSchemaVersion = "pub_val_v1"
+
+// PublicationConfinementSandboxWrapper identifies sandbox-wrapper confined validation provenance (F-002).
+const PublicationConfinementSandboxWrapper = "sandbox_wrapper"
+
+// PublicationValidationReceipt binds materialized-tree validation results to an exact prospective Git tree.
+type PublicationValidationReceipt struct {
+	SchemaVersion      string         `json:"schema_version"`
+	ReceiptID          string         `json:"receipt_id"`
+	WorkspaceHash      string         `json:"workspace_hash"`
+	WorkspacePath      string         `json:"workspace_path"`
+	BaseHeadSHA        string         `json:"base_head_sha"`
+	ProspectiveTreeSHA string         `json:"prospective_tree_sha"`
+	ValidatedPaths     []string       `json:"validated_paths,omitempty"`
+	ValidationCommands []string       `json:"validation_commands,omitempty"`
+	ExitCodes          map[string]int `json:"exit_codes,omitempty"`
+	Confined           bool           `json:"confined"`
+	ConfinementMode    string         `json:"confinement_mode,omitempty"`
+	ValidatedAt        time.Time      `json:"validated_at"`
+	ExpiresAt          time.Time      `json:"expires_at"`
+	RecordDigest       string         `json:"record_digest"`
+}
+
+// PublicationRecordSchemaVersion identifies the schema version of PublicationRecord (Phase 10).
+const PublicationRecordSchemaVersion = "pub_record_v1"
+
+// PublicationRecord persists a digest-verified feature-branch commit/push publication record.
+type PublicationRecord struct {
+	SchemaVersion           string    `json:"schema_version"`
+	PublicationID           string    `json:"publication_id"`
+	WorkspaceHash           string    `json:"workspace_hash"`
+	WorkspacePath           string    `json:"workspace_path"`
+	Branch                  string    `json:"branch"`
+	Remote                  string    `json:"remote,omitempty"`
+	DestinationRef          string    `json:"destination_ref,omitempty"`
+	CommitSHA               string    `json:"commit_sha,omitempty"`
+	TreeSHA                 string    `json:"tree_sha,omitempty"`
+	ValidationReceiptID     string    `json:"validation_receipt_id,omitempty"`
+	ValidationReceiptDigest string    `json:"validation_receipt_digest,omitempty"`
+	Committed               bool      `json:"committed"`
+	Pushed                  bool      `json:"pushed"`
+	RecoveryCommands        []string  `json:"recovery_commands,omitempty"`
+	PublishedAt             time.Time `json:"published_at"`
+	RecordDigest            string    `json:"record_digest"`
+}
+
+// HostCapabilityEntry describes verified vs experimental hook lifecycle support for one coding host.
+type HostCapabilityEntry struct {
+	Host               string   `json:"host"`
+	ConfigPath         string   `json:"config_path"`
+	Layout             string   `json:"layout"`
+	VerifiedEvents     []string `json:"verified_events,omitempty"`
+	ExperimentalEvents []string `json:"experimental_events,omitempty"`
+	OutputContract     string   `json:"output_contract,omitempty"`
+	FallbackCommands   []string `json:"fallback_commands,omitempty"`
+}
+
+// WorkflowObjectiveView summarizes the current active grant or non-authorizing objective hint.
+type WorkflowObjectiveView struct {
+	Status                 string     `json:"status"` // active | advisory_hint | none
+	GrantID                string     `json:"grant_id,omitempty"`
+	DefaultAuditID         string     `json:"default_audit_id,omitempty"`
+	Summary                string     `json:"summary,omitempty"`
+	ScopePaths             []string   `json:"scope_paths,omitempty"`
+	SelectedOpportunityIDs []string   `json:"selected_opportunity_ids,omitempty"`
+	IssuedBy               string     `json:"issued_by,omitempty"`
+	ExpiresAt              *time.Time `json:"expires_at,omitempty"`
+}
+
+// WorkflowLocalChangesView summarizes the live local Git snapshot without mutating the workspace.
+type WorkflowLocalChangesView struct {
+	CanonicalSnapshotID string   `json:"canonical_snapshot_id,omitempty"`
+	Branch              string   `json:"branch,omitempty"`
+	HeadSHA             string   `json:"head_sha,omitempty"`
+	Clean               bool     `json:"clean"`
+	StagedFiles         []string `json:"staged_files,omitempty"`
+	UnstagedFiles       []string `json:"unstaged_files,omitempty"`
+	UntrackedFiles      []string `json:"untracked_files,omitempty"`
+	DeletedFiles        []string `json:"deleted_files,omitempty"`
+	RenamedFiles        []string `json:"renamed_files,omitempty"`
+}
+
+// WorkflowModelsView summarizes participating host and external reviewer models and hook capabilities.
+type WorkflowModelsView struct {
+	HostFamily               string                `json:"host_family,omitempty"`
+	ConfiguredExternalModels []string              `json:"configured_external_models,omitempty"`
+	ExternalFamilies         []string              `json:"external_families,omitempty"`
+	HostCapabilities         []HostCapabilityEntry `json:"host_capabilities,omitempty"`
+}
+
+// WorkflowLocalReviewView summarizes the latest persisted local auto-review and its freshness against live code.
+type WorkflowLocalReviewView struct {
+	Freshness           string                   `json:"freshness"` // NOT_RUN | FRESH | STALE
+	DigestVerified      bool                     `json:"digest_verified"`
+	Status              string                   `json:"status,omitempty"`
+	ReasoningStatus     ReasoningExecutionStatus `json:"reasoning_status,omitempty"`
+	ReasoningWhy        string                   `json:"reasoning_why,omitempty"`
+	ModelsUsed          []string                 `json:"models_used,omitempty"`
+	ProviderFamilies    []string                 `json:"provider_families,omitempty"`
+	CostUSD             float64                  `json:"cost_usd,omitempty"`
+	DurationMs          int64                    `json:"duration_ms,omitempty"`
+	IncompleteReason    string                   `json:"incomplete_reason,omitempty"`
+	PendingGeneration   uint64                   `json:"pending_generation,omitempty"`
+	CompletedGeneration uint64                   `json:"completed_generation,omitempty"`
+	Report              *AutoReviewReport        `json:"report,omitempty"`
+}
+
+// WorkflowIssueItem represents one confirmed issue surfaced in the consolidated workflow status view.
+type WorkflowIssueItem struct {
+	Source   string `json:"source"` // local_review | audit
+	ID       string `json:"id"`
+	Severity string `json:"severity,omitempty"`
+	Title    string `json:"title"`
+	FilePath string `json:"file_path,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Grounded bool   `json:"grounded"`
+}
+
+// WorkflowImprovementItem represents one suggested improvement surfaced in consolidated workflow status.
+type WorkflowImprovementItem struct {
+	Source   string `json:"source"`
+	Bucket   string `json:"bucket,omitempty"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Summary  string `json:"summary,omitempty"`
+	Optional bool   `json:"optional"`
+}
+
+// WorkflowDisagreementItem represents one cross-model disagreement surfaced in consolidated workflow status.
+type WorkflowDisagreementItem struct {
+	Source     string            `json:"source"`
+	Topic      string            `json:"topic"`
+	Positions  map[string]string `json:"positions,omitempty"`
+	Resolution string            `json:"resolution,omitempty"`
+}
+
+// WorkflowTestRecord summarizes one observed test execution and its freshness against live code.
+type WorkflowTestRecord struct {
+	Source     string     `json:"source"`
+	Command    string     `json:"command"`
+	ExitCode   int        `json:"exit_code"`
+	Passed     bool       `json:"passed"`
+	Freshness  string     `json:"freshness"` // FRESH | STALE | NOT_RUN
+	RecordedAt *time.Time `json:"recorded_at,omitempty"`
+}
+
+// WorkflowRepairsView summarizes improvement task milestone counts and any active blockers.
+type WorkflowRepairsView struct {
+	Total                int      `json:"total"`
+	Open                 int      `json:"open"`
+	InProgress           int      `json:"in_progress"`
+	Implemented          int      `json:"implemented"`
+	Verified             int      `json:"verified"`
+	Regressed            int      `json:"regressed"`
+	AwaitingConfirmation int      `json:"awaiting_confirmation"`
+	Blockers             []string `json:"blockers,omitempty"`
+}
+
+// WorkflowVerificationBadges surfaces 5 distinct non-conflated authority and verification badges.
+type WorkflowVerificationBadges struct {
+	LocalAdvisoryReview         string   `json:"local_advisory_review"` // NOT_RUN | FRESH_CLEAN | FRESH_ISSUES_FOUND | STALE | DEGRADED | BUDGET_EXHAUSTED | PROVIDER_UNAVAILABLE
+	WriteAuthorization          string   `json:"write_authorization"`   // DENIED | GLOBAL_ALLOW_WRITES | WORKSPACE_SCOPED_GRANT
+	WriteScopePaths             []string `json:"write_scope_paths,omitempty"`
+	PendingConfirmations        int      `json:"pending_confirmations"`
+	PendingConfirmationTaskIDs  []string `json:"pending_confirmation_task_ids,omitempty"`
+	IndependentTaskVerification string   `json:"independent_task_verification"` // NONE | IMPLEMENTED_PENDING_VERIFY | VERIFIED | REGRESSED
+	ProtectedGitDeliveryAuth    string   `json:"protected_git_delivery_auth"`   // NOT_REQUIRED_FEATURE_BRANCH | AUTHORIZED_PASS | AUTHORIZED_HUMAN | APPROVAL_REQUIRED
+}
+
+// WorkflowGitPublicationView summarizes branch protection, opt-in publication policy, and latest publication state.
+type WorkflowGitPublicationView struct {
+	CurrentBranch             string             `json:"current_branch,omitempty"`
+	IsProtectedBranch         bool               `json:"is_protected_branch"`
+	AutoCommitFeatureBranches bool               `json:"auto_commit_feature_branches"`
+	AutoPushFeatureBranches   bool               `json:"auto_push_feature_branches"`
+	AllowedRemoteNames        []string           `json:"allowed_remote_names,omitempty"`
+	AllowedBranchPatterns     []string           `json:"allowed_branch_patterns,omitempty"`
+	Status                    string             `json:"status"` // not_published | committed | pushed
+	LatestPublication         *PublicationRecord `json:"latest_publication,omitempty"`
+	NextAction                string             `json:"next_action,omitempty"`
+}
+
+// WorkspaceWorkflowStatus is the single consolidated 11-field developer-facing workflow status view
+// shared identically by CLI `crossverify status` and MCP `verify_project(action="workflow_status")`.
+type WorkspaceWorkflowStatus struct {
+	WorkspacePath         string                     `json:"workspace_path"`
+	WorkspaceHash         string                     `json:"workspace_hash"`
+	GeneratedAt           time.Time                  `json:"generated_at"`
+	CurrentObjective      WorkflowObjectiveView      `json:"current_objective"`
+	LocalChanges          WorkflowLocalChangesView   `json:"local_changes"`
+	ParticipatingModels   WorkflowModelsView         `json:"participating_models"`
+	LocalReview           WorkflowLocalReviewView    `json:"local_review"`
+	ConfirmedIssues       []WorkflowIssueItem        `json:"confirmed_issues"`
+	SuggestedImprovements []WorkflowImprovementItem  `json:"suggested_improvements"`
+	Disagreements         []WorkflowDisagreementItem `json:"disagreements"`
+	TestsExecuted         []WorkflowTestRecord       `json:"tests_executed"`
+	RepairsCompleted      WorkflowRepairsView        `json:"repairs_completed"`
+	VerificationStatus    WorkflowVerificationBadges `json:"verification_status"`
+	GitPublication        WorkflowGitPublicationView `json:"git_publication"`
+}
+
+// DefaultHostCapabilities returns the verified per-host hook capability and registration
+// matrix shared across orchestrator workflow status and host setup guidance without creating
+// a package dependency from internal/orchestrator to internal/hook.
+func DefaultHostCapabilities() []HostCapabilityEntry {
+	return []HostCapabilityEntry{
+		{
+			Host:               "antigravity",
+			ConfigPath:         "~/.gemini/config/plugins/crossverify/hooks.json",
+			Layout:             "named_groups",
+			VerifiedEvents:     []string{"PreToolUse", "PreInvocation", "PostToolUse", "Stop"},
+			ExperimentalEvents: nil,
+			OutputContract:     `strict protojson (exit 0): PostToolUse->{}; PreInvocation->injectSteps.systemMessage or {}; Stop->{} or {"decision":"continue","reason":"..."}`,
+			FallbackCommands:   []string{"crossverify authorize", "crossverify review"},
+		},
+		{
+			Host:               "claude",
+			ConfigPath:         "~/.claude/settings.json",
+			Layout:             "hooks_map",
+			VerifiedEvents:     []string{"PreToolUse", "UserPromptSubmit", "PostToolUse", "Stop"},
+			ExperimentalEvents: nil,
+			OutputContract:     `PreToolUse exit 0/2; lifecycle events stdout JSON {"hookSpecificOutput":{"hookEventName":"...","additionalContext":"..."}} exit 0 (empty stdout when idle)`,
+			FallbackCommands:   []string{"crossverify authorize", "crossverify review"},
+		},
+		{
+			Host:               "codex",
+			ConfigPath:         "~/.codex/hooks.json",
+			Layout:             "hooks_map",
+			VerifiedEvents:     []string{"PreToolUse"},
+			ExperimentalEvents: []string{"UserPromptSubmit", "PostToolUse", "Stop"},
+			OutputContract:     `PreToolUse exit 0/2; experimental lifecycle events emit hookSpecificOutput.additionalContext exit 0`,
+			FallbackCommands:   []string{"crossverify authorize", "crossverify review"},
+		},
+	}
+}

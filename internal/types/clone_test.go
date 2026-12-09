@@ -3217,3 +3217,475 @@ func TestCloneAndRoundTripPhase9IntelAndCollabTypes(t *testing.T) {
 		t.Fatalf("mutating cloned DecisionBrief Phase 9 fields mutated original")
 	}
 }
+
+func TestCloneAndRoundTripPhase10Types(t *testing.T) {
+	now := time.Unix(1700010000, 0).UTC()
+	exp := now.Add(4 * time.Hour)
+	revAt := now.Add(30 * time.Minute)
+	delAt := now.Add(2 * time.Minute)
+	recAt := now.Add(3 * time.Minute)
+
+	assertRoundTrip := func(t *testing.T, label string, src any, dst any) {
+		t.Helper()
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", label, err)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("%s: unmarshal: %v", label, err)
+		}
+		got := reflect.ValueOf(dst).Elem().Interface()
+		if !reflect.DeepEqual(src, got) {
+			t.Fatalf("%s JSON round-trip mismatch:\n got:  %#v\n want: %#v", label, got, src)
+		}
+	}
+
+	// 1. ImprovementTask Phase 10 fields + TaskOriginUserAuthorizedRequest.
+	if TaskOriginUserAuthorizedRequest != "user_authorized_request" {
+		t.Fatalf("TaskOriginUserAuthorizedRequest = %q", TaskOriginUserAuthorizedRequest)
+	}
+	origTask := ImprovementTask{
+		ID:                      "tsk_p10",
+		AuditID:                 "aud_obj_1234567890ab",
+		Revision:                1,
+		Title:                   "Implement scoped auth fix",
+		TaskOriginClass:         TaskOriginUserAuthorizedRequest,
+		ObjectiveGrantID:        "objg_1234567890ab",
+		ObjectiveSummary:        "Fix auth token validation",
+		UserSelectedOpportunity: true,
+		AffectedFiles:           []string{"internal/auth/token.go"},
+		VerificationMode:        TaskVerifyServerCommandAndReview,
+		Status:                  TaskOpen,
+		CreatedAt:               now,
+		UpdatedAt:               now,
+	}
+	clonedTask := CloneImprovementTask(origTask)
+	if !reflect.DeepEqual(origTask, clonedTask) {
+		t.Fatalf("CloneImprovementTask Phase 10 mismatch")
+	}
+	var decTask ImprovementTask
+	assertRoundTrip(t, "ImprovementTask(Phase10)", origTask, &decTask)
+
+	// 2. ObjectiveGrantRecord clone + mutation isolation + JSON round-trip.
+	origGrant := ObjectiveGrantRecord{
+		SchemaVersion:          ObjectiveGrantSchemaVersion,
+		GrantID:                "objg_1234567890ab",
+		DefaultAuditID:         "aud_obj_1234567890ab",
+		AllowedAuditIDs:        []string{"aud_existing_1"},
+		HostSessionID:          "sess_host_1",
+		WorkspaceHash:          "ws_hash_p10",
+		WorkspacePath:          "/repo/p10",
+		ObjectiveSummary:       "Refactor config policy and tests",
+		PromptDigest:           "prompt_sha256",
+		AllowedScopePaths:      []string{"internal/config/**", "internal/types/**"},
+		SelectedOpportunityIDs: []string{"opp_1"},
+		IssuedBy:               "operator_tty",
+		HostFormat:             "tty",
+		IssuedAt:               now,
+		ExpiresAt:              exp,
+		Revoked:                true,
+		RevokedAt:              &revAt,
+		RevokeReason:           "operator cancelled",
+		RecordDigest:           "grant_digest_sha256",
+	}
+	clonedGrant := CloneObjectiveGrantRecord(origGrant)
+	if !reflect.DeepEqual(origGrant, clonedGrant) {
+		t.Fatalf("CloneObjectiveGrantRecord mismatch:\n got:  %#v\n want: %#v", clonedGrant, origGrant)
+	}
+	var decGrant ObjectiveGrantRecord
+	assertRoundTrip(t, "ObjectiveGrantRecord", origGrant, &decGrant)
+
+	clonedGrant.AllowedAuditIDs[0] = "mut_aud"
+	clonedGrant.AllowedScopePaths[0] = "mut/**"
+	clonedGrant.SelectedOpportunityIDs[0] = "mut_opp"
+	*clonedGrant.RevokedAt = now.Add(99 * time.Hour)
+	if origGrant.AllowedAuditIDs[0] != "aud_existing_1" ||
+		origGrant.AllowedScopePaths[0] != "internal/config/**" ||
+		origGrant.SelectedOpportunityIDs[0] != "opp_1" ||
+		!origGrant.RevokedAt.Equal(revAt) {
+		t.Fatalf("mutating cloned ObjectiveGrantRecord mutated original: %#v", origGrant)
+	}
+
+	// Nil vs empty slices on ObjectiveGrantRecord.
+	nilGrant := CloneObjectiveGrantRecord(ObjectiveGrantRecord{GrantID: "nil"})
+	if nilGrant.AllowedAuditIDs != nil || nilGrant.AllowedScopePaths != nil || nilGrant.SelectedOpportunityIDs != nil || nilGrant.RevokedAt != nil {
+		t.Fatalf("expected nil fields on ObjectiveGrantRecord to remain nil: %#v", nilGrant)
+	}
+	emptyGrant := CloneObjectiveGrantRecord(ObjectiveGrantRecord{
+		GrantID:                "empty",
+		AllowedAuditIDs:        []string{},
+		AllowedScopePaths:      []string{},
+		SelectedOpportunityIDs: []string{},
+	})
+	if emptyGrant.AllowedAuditIDs == nil || emptyGrant.AllowedScopePaths == nil || emptyGrant.SelectedOpportunityIDs == nil {
+		t.Fatalf("expected empty slices on ObjectiveGrantRecord to stay non-nil empty: %#v", emptyGrant)
+	}
+
+	// 3. AutoReviewClaim, AutoReviewReport, PublicationValidationReceipt, PublicationRecord.
+	if CloneAutoReviewClaim(nil) != nil || CloneAutoReviewReport(nil) != nil ||
+		ClonePublicationValidationReceipt(nil) != nil || ClonePublicationRecord(nil) != nil ||
+		CloneWorkflowLocalReviewViewPtr(nil) != nil || CloneWorkspaceWorkflowStatus(nil) != nil {
+		t.Fatalf("expected nil pointers to clone to nil")
+	}
+	if CloneAutoReviewFindings(nil) != nil || CloneAutoReviewDisagreements(nil) != nil || CloneHostCapabilityEntries(nil) != nil {
+		t.Fatalf("expected nil slices to clone to nil")
+	}
+	if empty := CloneAutoReviewFindings([]AutoReviewFinding{}); empty == nil || len(empty) != 0 {
+		t.Fatalf("expected empty AutoReviewFindings slice to stay non-nil empty")
+	}
+	if empty := CloneAutoReviewDisagreements([]AutoReviewDisagreement{}); empty == nil || len(empty) != 0 {
+		t.Fatalf("expected empty AutoReviewDisagreements slice to stay non-nil empty")
+	}
+	if empty := CloneHostCapabilityEntries([]HostCapabilityEntry{}); empty == nil || len(empty) != 0 {
+		t.Fatalf("expected empty HostCapabilityEntries slice to stay non-nil empty")
+	}
+
+	origClaim := &AutoReviewClaim{
+		OwnerToken:     "tok_1",
+		PID:            4242,
+		ClaimedAt:      now,
+		ExpiresAt:      exp,
+		SnapshotID:     "revsnap_v1:abc",
+		Generation:     3,
+		HostClientName: "antigravity",
+		CallerFamily:   "google",
+	}
+	clonedClaim := CloneAutoReviewClaim(origClaim)
+	if !reflect.DeepEqual(origClaim, clonedClaim) || clonedClaim == origClaim {
+		t.Fatalf("CloneAutoReviewClaim mismatch or pointer aliasing")
+	}
+	clonedClaim.OwnerToken = "mut"
+	clonedClaim.HostClientName = "claude"
+	clonedClaim.CallerFamily = "anthropic"
+	if origClaim.OwnerToken != "tok_1" || origClaim.HostClientName != "antigravity" || origClaim.CallerFamily != "google" {
+		t.Fatalf("mutating cloned AutoReviewClaim mutated original")
+	}
+	var decClaim AutoReviewClaim
+	assertRoundTrip(t, "AutoReviewClaim", *origClaim, &decClaim)
+
+	origReport := &AutoReviewReport{
+		SchemaVersion:    AutoReviewSchemaVersion,
+		ReviewID:         "arev_1",
+		WorkspaceHash:    "ws_hash_p10",
+		WorkspacePath:    "/repo/p10",
+		SnapshotID:       "revsnap_v1:abc",
+		Generation:       2,
+		Status:           "completed",
+		ReasoningStatus:  ReasoningStatusMultiModel,
+		ReasoningWhy:     "2 cross-family reviewers completed",
+		ModelsUsed:       []string{"codex-gpt", "claude-opus"},
+		ProviderFamilies: []string{"openai", "anthropic"},
+		ChangedFiles:     []string{"a.go", "b.go"},
+		StagedFiles:      []string{"a.go"},
+		UnstagedFiles:    []string{"b.go"},
+		UntrackedFiles:   []string{"c.go"},
+		DeletedFiles:     []string{"old.go"},
+		RenamedFiles:     []string{"x.go -> y.go"},
+		StaticFacts:      []string{"2 files changed"},
+		ConfirmedIssues: []AutoReviewFinding{
+			{
+				ID:             "AR-1",
+				Severity:       "HIGH",
+				Category:       "correctness",
+				Title:          "Nil dereference",
+				Description:    "pointer may be nil",
+				FilePath:       "a.go",
+				Line:           42,
+				Grounded:       true,
+				ModelAlias:     "codex-gpt",
+				ProviderFamily: "openai",
+				SuggestedFix:   "add nil check",
+			},
+		},
+		SuggestedImprovements: []AutoReviewFinding{
+			{
+				ID:       "AR-2",
+				Severity: "LOW",
+				Title:    "Extract helper",
+				Grounded: false,
+			},
+		},
+		Disagreements: []AutoReviewDisagreement{
+			{
+				Topic:             "retry strategy",
+				Positions:         map[string]string{"openai": "exponential", "anthropic": "linear"},
+				PrimaryResolution: "exponential with jitter",
+			},
+		},
+		PrimarySynthesis: "Fix nil dereference before merge.",
+		CostUSD:          0.04,
+		DurationMs:       1800,
+		Truncated:        true,
+		OmittedFiles:     []string{"huge.bin"},
+		IncompleteReason: "diff capped at 48KiB",
+		Deduped:          false,
+		DeliveredToHost:  true,
+		DeliveredAt:      &delAt,
+		CreatedAt:        now,
+		DigestVerified:   true,
+		RecordDigest:     "report_digest_sha256",
+	}
+	clonedReport := CloneAutoReviewReport(origReport)
+	if !reflect.DeepEqual(origReport, clonedReport) || clonedReport == origReport {
+		t.Fatalf("CloneAutoReviewReport mismatch")
+	}
+	var decReport AutoReviewReport
+	assertRoundTrip(t, "AutoReviewReport", *origReport, &decReport)
+
+	clonedReport.ModelsUsed[0] = "mut"
+	clonedReport.ProviderFamilies[0] = "mut"
+	clonedReport.ChangedFiles[0] = "mut"
+	clonedReport.StagedFiles[0] = "mut"
+	clonedReport.UnstagedFiles[0] = "mut"
+	clonedReport.UntrackedFiles[0] = "mut"
+	clonedReport.DeletedFiles[0] = "mut"
+	clonedReport.RenamedFiles[0] = "mut"
+	clonedReport.StaticFacts[0] = "mut"
+	clonedReport.ConfirmedIssues[0].Title = "mut"
+	clonedReport.SuggestedImprovements[0].Title = "mut"
+	clonedReport.Disagreements[0].Positions["openai"] = "mut"
+	clonedReport.OmittedFiles[0] = "mut"
+	*clonedReport.DeliveredAt = now.Add(50 * time.Hour)
+	if origReport.ModelsUsed[0] != "codex-gpt" ||
+		origReport.ProviderFamilies[0] != "openai" ||
+		origReport.ChangedFiles[0] != "a.go" ||
+		origReport.StagedFiles[0] != "a.go" ||
+		origReport.UnstagedFiles[0] != "b.go" ||
+		origReport.UntrackedFiles[0] != "c.go" ||
+		origReport.DeletedFiles[0] != "old.go" ||
+		origReport.RenamedFiles[0] != "x.go -> y.go" ||
+		origReport.StaticFacts[0] != "2 files changed" ||
+		origReport.ConfirmedIssues[0].Title != "Nil dereference" ||
+		origReport.SuggestedImprovements[0].Title != "Extract helper" ||
+		origReport.Disagreements[0].Positions["openai"] != "exponential" ||
+		origReport.OmittedFiles[0] != "huge.bin" ||
+		!origReport.DeliveredAt.Equal(delAt) {
+		t.Fatalf("mutating cloned AutoReviewReport mutated original: %#v", origReport)
+	}
+
+	origValReceipt := &PublicationValidationReceipt{
+		SchemaVersion:      PublicationValidationSchemaVersion,
+		ReceiptID:          "pval_1",
+		WorkspaceHash:      "ws_hash_p10",
+		WorkspacePath:      "/repo/p10",
+		BaseHeadSHA:        "head_sha_1",
+		ProspectiveTreeSHA: "tree_sha_1",
+		ValidatedPaths:     []string{"a.go", "b.go"},
+		ValidationCommands: []string{"go-test"},
+		ExitCodes:          map[string]int{"go-test": 0},
+		Confined:           true,
+		ConfinementMode:    PublicationConfinementSandboxWrapper,
+		ValidatedAt:        now,
+		ExpiresAt:          exp,
+		RecordDigest:       "val_digest",
+	}
+	clonedValReceipt := ClonePublicationValidationReceipt(origValReceipt)
+	if !reflect.DeepEqual(origValReceipt, clonedValReceipt) || clonedValReceipt == origValReceipt {
+		t.Fatalf("ClonePublicationValidationReceipt mismatch")
+	}
+	var decValReceipt PublicationValidationReceipt
+	assertRoundTrip(t, "PublicationValidationReceipt", *origValReceipt, &decValReceipt)
+	clonedValReceipt.ValidatedPaths[0] = "mut.go"
+	clonedValReceipt.ValidationCommands[0] = "mut-cmd"
+	clonedValReceipt.ExitCodes["go-test"] = 2
+	clonedValReceipt.Confined = false
+	clonedValReceipt.ConfinementMode = "mutated"
+	if origValReceipt.ValidatedPaths[0] != "a.go" ||
+		origValReceipt.ValidationCommands[0] != "go-test" ||
+		origValReceipt.ExitCodes["go-test"] != 0 ||
+		!origValReceipt.Confined ||
+		origValReceipt.ConfinementMode != PublicationConfinementSandboxWrapper {
+		t.Fatalf("mutating cloned PublicationValidationReceipt mutated original")
+	}
+
+	origPub := &PublicationRecord{
+		SchemaVersion:           PublicationRecordSchemaVersion,
+		PublicationID:           "pub_1",
+		WorkspaceHash:           "ws_hash_p10",
+		WorkspacePath:           "/repo/p10",
+		Branch:                  "feat/p10-auto",
+		Remote:                  "origin",
+		DestinationRef:          "refs/heads/feat/p10-auto",
+		CommitSHA:               "commit_sha_1",
+		TreeSHA:                 "tree_sha_1",
+		ValidationReceiptID:     "pval_1",
+		ValidationReceiptDigest: "val_digest",
+		Committed:               true,
+		Pushed:                  true,
+		RecoveryCommands:        []string{"git reset --soft HEAD~1", "git revert commit_sha_1"},
+		PublishedAt:             now,
+		RecordDigest:            "pub_digest",
+	}
+	clonedPub := ClonePublicationRecord(origPub)
+	if !reflect.DeepEqual(origPub, clonedPub) || clonedPub == origPub {
+		t.Fatalf("ClonePublicationRecord mismatch")
+	}
+	var decPub PublicationRecord
+	assertRoundTrip(t, "PublicationRecord", *origPub, &decPub)
+	clonedPub.RecoveryCommands[0] = "mut"
+	if origPub.RecoveryCommands[0] != "git reset --soft HEAD~1" {
+		t.Fatalf("mutating cloned PublicationRecord mutated original")
+	}
+
+	// 4. Consolidated 11-field WorkspaceWorkflowStatus + all nested view structs.
+	origStatus := &WorkspaceWorkflowStatus{
+		WorkspacePath: "/repo/p10",
+		WorkspaceHash: "ws_hash_p10",
+		GeneratedAt:   now,
+		CurrentObjective: WorkflowObjectiveView{
+			Status:                 "active",
+			GrantID:                "objg_1234567890ab",
+			DefaultAuditID:         "aud_obj_1234567890ab",
+			Summary:                "Fix auth",
+			ScopePaths:             []string{"internal/auth/**"},
+			SelectedOpportunityIDs: []string{"opp_1"},
+			IssuedBy:               "operator_tty",
+			ExpiresAt:              &exp,
+		},
+		LocalChanges: WorkflowLocalChangesView{
+			CanonicalSnapshotID: "revsnap_v1:abc",
+			Branch:              "feat/p10-auto",
+			HeadSHA:             "head_sha_1",
+			Clean:               false,
+			StagedFiles:         []string{"a.go"},
+			UnstagedFiles:       []string{"b.go"},
+			UntrackedFiles:      []string{"c.go"},
+			DeletedFiles:        []string{"old.go"},
+			RenamedFiles:        []string{"x.go -> y.go"},
+		},
+		ParticipatingModels: WorkflowModelsView{
+			HostFamily:               "google",
+			ConfiguredExternalModels: []string{"codex-gpt", "claude-opus"},
+			ExternalFamilies:         []string{"openai", "anthropic"},
+			HostCapabilities: []HostCapabilityEntry{
+				{
+					Host:               "antigravity",
+					ConfigPath:         "~/.gemini/config/plugins/crossverify/hooks.json",
+					Layout:             "named_groups",
+					VerifiedEvents:     []string{"PreToolUse", "PreInvocation", "PostToolUse", "Stop"},
+					ExperimentalEvents: []string{"UserPromptSubmit"},
+					OutputContract:     "protojson",
+					FallbackCommands:   []string{"crossverify authorize", "crossverify review"},
+				},
+			},
+		},
+		LocalReview: WorkflowLocalReviewView{
+			Freshness:           "FRESH",
+			DigestVerified:      true,
+			Status:              "completed",
+			ReasoningStatus:     ReasoningStatusMultiModel,
+			ReasoningWhy:        "2 cross-family reviewers completed",
+			ModelsUsed:          []string{"codex-gpt", "claude-opus"},
+			ProviderFamilies:    []string{"openai", "anthropic"},
+			CostUSD:             0.04,
+			DurationMs:          1800,
+			PendingGeneration:   2,
+			CompletedGeneration: 2,
+			Report:              origReport,
+		},
+		ConfirmedIssues: []WorkflowIssueItem{
+			{Source: "local_review", ID: "AR-1", Severity: "HIGH", Title: "Nil dereference", FilePath: "a.go", Line: 42, Grounded: true},
+		},
+		SuggestedImprovements: []WorkflowImprovementItem{
+			{Source: "local_review", Bucket: string(BucketValuableImprovement), ID: "AR-2", Title: "Extract helper", Summary: "Simplify loop", Optional: true},
+		},
+		Disagreements: []WorkflowDisagreementItem{
+			{Source: "local_review", Topic: "retry", Positions: map[string]string{"openai": "exp"}, Resolution: "exp"},
+		},
+		TestsExecuted: []WorkflowTestRecord{
+			{Source: "task_verify", Command: "go test ./...", ExitCode: 0, Passed: true, Freshness: "FRESH", RecordedAt: &recAt},
+		},
+		RepairsCompleted: WorkflowRepairsView{
+			Total:                3,
+			Open:                 0,
+			InProgress:           0,
+			Implemented:          1,
+			Verified:             2,
+			Regressed:            0,
+			AwaitingConfirmation: 1,
+			Blockers:             []string{"tsk_3 awaiting confirmation"},
+		},
+		VerificationStatus: WorkflowVerificationBadges{
+			LocalAdvisoryReview:         "FRESH_ISSUES_FOUND",
+			WriteAuthorization:          "WORKSPACE_SCOPED_GRANT",
+			WriteScopePaths:             []string{"internal/auth/**"},
+			PendingConfirmations:        1,
+			PendingConfirmationTaskIDs:  []string{"tsk_3"},
+			IndependentTaskVerification: "IMPLEMENTED_PENDING_VERIFY",
+			ProtectedGitDeliveryAuth:    "NOT_REQUIRED_FEATURE_BRANCH",
+		},
+		GitPublication: WorkflowGitPublicationView{
+			CurrentBranch:             "feat/p10-auto",
+			IsProtectedBranch:         false,
+			AutoCommitFeatureBranches: true,
+			AutoPushFeatureBranches:   true,
+			AllowedRemoteNames:        []string{"origin"},
+			AllowedBranchPatterns:     []string{"feat/*"},
+			Status:                    "pushed",
+			LatestPublication:         origPub,
+			NextAction:                "open PR when ready",
+		},
+	}
+
+	clonedStatus := CloneWorkspaceWorkflowStatus(origStatus)
+	if !reflect.DeepEqual(origStatus, clonedStatus) || clonedStatus == origStatus {
+		t.Fatalf("CloneWorkspaceWorkflowStatus mismatch:\n got:  %#v\n want: %#v", clonedStatus, origStatus)
+	}
+	var decStatus WorkspaceWorkflowStatus
+	assertRoundTrip(t, "WorkspaceWorkflowStatus", *origStatus, &decStatus)
+
+	// Verify deep mutation isolation across every nested field in WorkspaceWorkflowStatus.
+	clonedStatus.CurrentObjective.ScopePaths[0] = "mut/**"
+	clonedStatus.CurrentObjective.SelectedOpportunityIDs[0] = "mut"
+	*clonedStatus.CurrentObjective.ExpiresAt = now.Add(99 * time.Hour)
+	clonedStatus.LocalChanges.StagedFiles[0] = "mut"
+	clonedStatus.LocalChanges.UnstagedFiles[0] = "mut"
+	clonedStatus.LocalChanges.UntrackedFiles[0] = "mut"
+	clonedStatus.LocalChanges.DeletedFiles[0] = "mut"
+	clonedStatus.LocalChanges.RenamedFiles[0] = "mut"
+	clonedStatus.ParticipatingModels.ConfiguredExternalModels[0] = "mut"
+	clonedStatus.ParticipatingModels.ExternalFamilies[0] = "mut"
+	clonedStatus.ParticipatingModels.HostCapabilities[0].VerifiedEvents[0] = "mut"
+	clonedStatus.ParticipatingModels.HostCapabilities[0].FallbackCommands[0] = "mut"
+	clonedStatus.LocalReview.ModelsUsed[0] = "mut"
+	clonedStatus.LocalReview.ProviderFamilies[0] = "mut"
+	clonedStatus.LocalReview.Report.ChangedFiles[0] = "mut"
+	clonedStatus.ConfirmedIssues[0].Title = "mut"
+	clonedStatus.SuggestedImprovements[0].Title = "mut"
+	clonedStatus.Disagreements[0].Positions["openai"] = "mut"
+	*clonedStatus.TestsExecuted[0].RecordedAt = now.Add(99 * time.Hour)
+	clonedStatus.RepairsCompleted.Blockers[0] = "mut"
+	clonedStatus.VerificationStatus.WriteScopePaths[0] = "mut"
+	clonedStatus.VerificationStatus.PendingConfirmationTaskIDs[0] = "mut"
+	clonedStatus.GitPublication.AllowedRemoteNames[0] = "mut"
+	clonedStatus.GitPublication.AllowedBranchPatterns[0] = "mut"
+	clonedStatus.GitPublication.LatestPublication.RecoveryCommands[0] = "mut"
+
+	if origStatus.CurrentObjective.ScopePaths[0] != "internal/auth/**" ||
+		origStatus.CurrentObjective.SelectedOpportunityIDs[0] != "opp_1" ||
+		!origStatus.CurrentObjective.ExpiresAt.Equal(exp) ||
+		origStatus.LocalChanges.StagedFiles[0] != "a.go" ||
+		origStatus.ParticipatingModels.HostCapabilities[0].VerifiedEvents[0] != "PreToolUse" ||
+		origStatus.LocalReview.Report.ChangedFiles[0] != "a.go" ||
+		origStatus.ConfirmedIssues[0].Title != "Nil dereference" ||
+		origStatus.SuggestedImprovements[0].Title != "Extract helper" ||
+		origStatus.Disagreements[0].Positions["openai"] != "exp" ||
+		!origStatus.TestsExecuted[0].RecordedAt.Equal(recAt) ||
+		origStatus.RepairsCompleted.Blockers[0] != "tsk_3 awaiting confirmation" ||
+		origStatus.VerificationStatus.WriteScopePaths[0] != "internal/auth/**" ||
+		origStatus.VerificationStatus.PendingConfirmationTaskIDs[0] != "tsk_3" ||
+		origStatus.GitPublication.AllowedRemoteNames[0] != "origin" ||
+		origStatus.GitPublication.AllowedBranchPatterns[0] != "feat/*" ||
+		origStatus.GitPublication.LatestPublication.RecoveryCommands[0] != "git reset --soft HEAD~1" {
+		t.Fatalf("mutating cloned WorkspaceWorkflowStatus mutated original")
+	}
+
+	clonedLRPtr := CloneWorkflowLocalReviewViewPtr(&origStatus.LocalReview)
+	if !reflect.DeepEqual(&origStatus.LocalReview, clonedLRPtr) || clonedLRPtr == &origStatus.LocalReview {
+		t.Fatalf("CloneWorkflowLocalReviewViewPtr mismatch")
+	}
+	clonedLRPtr.ModelsUsed[0] = "mut-ptr"
+	if origStatus.LocalReview.ModelsUsed[0] != "codex-gpt" {
+		t.Fatalf("mutating CloneWorkflowLocalReviewViewPtr mutated original")
+	}
+}

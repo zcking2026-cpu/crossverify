@@ -84,6 +84,8 @@ Actions:
   discover    Discover prioritized capability gaps, quality issues, and evolution risks (operator-controlled adaptive reasoning default; see flags)
   impact      Analyze 9-dimension change blast radius, requirement conflicts, and simplifications (operator-controlled adaptive reasoning default; see flags)
   improve     Run a strictly read-only continuous improvement scan over repeated defects, rolled-back tasks, stale decisions, baseline drift, and architectural hotspots with in-memory auto-sync (defaults to $0 static; supports opt-in --deep / --use-model without modifying workspace files or persistent graph state; advisory)
+  review      Inspect the latest persisted local auto-review and live canonical snapshot freshness (strictly observational, zero writes, zero provider calls; run 'crossverify review' for active local review)
+  workflow-status  Inspect the consolidated 11-field workspace workflow status view and 5 verification badges (strictly observational, zero writes, zero provider calls; alias: workflow_status)
 
 Model Reasoning Defaults & Budgets (understand/discover/impact & opt-in improve):
   Operator default: fresh Collaborative/Autonomous 'crossverify init' enables defaults.adaptive_project_reasoning: true
@@ -156,6 +158,9 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	action := args[0]
+	if strings.EqualFold(strings.TrimSpace(action), "workflow-status") {
+		action = transport.ProjectActionWorkflowStatus
+	}
 	flagArgs := args[1:]
 
 	fs := flag.NewFlagSet("project "+action, flag.ContinueOnError)
@@ -256,7 +261,16 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 
 	ws := strings.TrimSpace(workspaceFlag)
 	if !workspaceVisited {
-		if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
+		if strings.EqualFold(strings.TrimSpace(action), transport.ProjectActionReview) ||
+			strings.EqualFold(strings.TrimSpace(action), transport.ProjectActionWorkflowStatus) {
+			if root, rerr := resolveDefaultWorkspaceRoot(""); rerr == nil && strings.TrimSpace(root) != "" {
+				ws = root
+			} else if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
+				ws = cwd
+			} else {
+				ws = "."
+			}
+		} else if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
 			ws = cwd
 		} else {
 			ws = "."

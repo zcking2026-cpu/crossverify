@@ -517,6 +517,8 @@ func TestStrictPolicyYAMLUnknownKeysRejected(t *testing.T) {
 	}
 	assertYAMLKeyMapMatchesStruct(t, reflect.TypeOf(GitPolicyConfig{}), allowedGitPolicyYAMLKeys)
 	assertYAMLKeyMapMatchesStruct(t, reflect.TypeOf(AutonomyConfig{}), allowedAutonomyYAMLKeys)
+	assertYAMLKeyMapMatchesStruct(t, reflect.TypeOf(WorkspaceWriteGrant{}), allowedWorkspaceWriteGrantYAMLKeys)
+	assertYAMLKeyMapMatchesStruct(t, reflect.TypeOf(AutoReviewConfig{}), allowedAutoReviewYAMLKeys)
 
 	dir := t.TempDir()
 
@@ -902,5 +904,354 @@ models: []
 	resolved.Autonomy.RestrictedPaths[0] = "mutated/**"
 	if raw.Autonomy.RestrictedPaths[0] != "auth/**" {
 		t.Fatalf("Resolve mutated RawConfig.Autonomy.RestrictedPaths: %v", raw.Autonomy.RestrictedPaths)
+	}
+}
+
+func TestPhase10AutonomyWorkspaceWriteGrantsAndScopeMatching(t *testing.T) {
+	// 1. DefaultAutonomyConfig preserves AllowWrites=false and EffectiveObjectiveGrantTTLMinutes=240.
+	defAC := DefaultAutonomyConfig()
+	if defAC.AllowWrites {
+		t.Fatalf("DefaultAutonomyConfig().AllowWrites must stay false")
+	}
+	if got := defAC.EffectiveObjectiveGrantTTLMinutes(); got != DefaultObjectiveGrantTTLMinutes || DefaultObjectiveGrantTTLMinutes != 240 {
+		t.Fatalf("EffectiveObjectiveGrantTTLMinutes() = %d, want 240", got)
+	}
+	if got := (AutonomyConfig{ObjectiveGrantTTLMinutes: 60}).EffectiveObjectiveGrantTTLMinutes(); got != 60 {
+		t.Fatalf("explicit ObjectiveGrantTTLMinutes = %d, want 60", got)
+	}
+
+	// 2. RepoConfig must never define auto_review or Phase 10 autonomy fields.
+	rt := reflect.TypeOf(RepoConfig{})
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		tag := strings.ToLower(f.Tag.Get("yaml"))
+		if strings.Contains(tag, "auto_review") || strings.Contains(tag, "authorized_workspaces") || strings.Contains(tag, "trusted_hook") {
+			t.Fatalf("RepoConfig must not define operator-only Phase 10 field: %s (%q)", f.Name, f.Tag)
+		}
+	}
+
+	// 3. ValidateAutonomy rejects invalid TTL, hosts, SHA-256, and workspace grants.
+	validSHA := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name string
+		ac   AutonomyConfig
+	}{
+		{"ttl_too_low", AutonomyConfig{ObjectiveGrantTTLMinutes: 4}},
+		{"ttl_negative", AutonomyConfig{ObjectiveGrantTTLMinutes: -10}},
+		{"ttl_too_high", AutonomyConfig{ObjectiveGrantTTLMinutes: 1441}},
+		{"unknown_hook_host", AutonomyConfig{TrustedHookHosts: []string{"cursor"}}},
+		{"empty_hook_host", AutonomyConfig{TrustedHookHosts: []string{"  "}}},
+		{"bad_auth_sha_short", AutonomyConfig{TrustedHookAuthSHA256: "deadbeef"}},
+		{"bad_auth_sha_nonhex", AutonomyConfig{TrustedHookAuthSHA256: strings.Repeat("z", 64)}},
+		{"grant_missing_path_and_hash", AutonomyConfig{AuthorizedWorkspaces: []WorkspaceWriteGrant{{Note: "empty"}}}},
+		{"grant_bad_hash", AutonomyConfig{AuthorizedWorkspaces: []WorkspaceWriteGrant{{WorkspacePath: "/repo", WorkspaceHash: "1234"}}}},
+		{"grant_scope_traversal", AutonomyConfig{AuthorizedWorkspaces: []WorkspaceWriteGrant{{WorkspacePath: "/repo", AllowedScopePaths: []string{"../secret"}}}}},
+		{"grant_scope_abs", AutonomyConfig{AuthorizedWorkspaces: []WorkspaceWriteGrant{{WorkspacePath: "/repo", AllowedScopePaths: []string{"/etc/passwd"}}}}},
+		{"grant_scope_bad_glob", AutonomyConfig{AuthorizedWorkspaces: []WorkspaceWriteGrant{{WorkspacePath: "/repo", AllowedScopePaths: []string{"docs/[bad"}}}}},
+	} {
+		if err := ValidateAutonomy(&tc.ac); err == nil {
+			t.Fatalf("ValidateAutonomy(%s): expected error, got nil", tc.name)
+		}
+	}
+
+	// Valid full Phase 10 AutonomyConfig passes validation.
+	validAC := AutonomyConfig{
+		Mode:                     AutonomyModeCollaborative,
+		TrustedHookHosts:         []string{"Antigravity", " claude ", "CODEX"},
+		TrustedHookAuthSHA256:    strings.ToUpper(validSHA),
+		ObjectiveGrantTTLMinutes: 180,
+		AuthorizedWorkspaces: []WorkspaceWriteGrant{
+			{
+				WorkspacePath:     "/repo/demo",
+				WorkspaceHash:     validSHA,
+				GrantedAt:         "2026-12-09T00:00:00Z",
+				AllowedScopePaths: []string{"internal/**", "docs/"},
+				Note:              "primary repo",
+			},
+		},
+	}
+	if err := ValidateAutonomy(&validAC); err != nil {
+		t.Fatalf("ValidateAutonomy(valid): %v", err)
+	}
+
+	// 4. Strict YAML unknown key rejection inside authorized_workspaces.
+	dir := t.TempDir()
+	badGrantYAML := `autonomy:
+  authorized_workspaces:
+    - workspace_path: "/repo/demo"
+      allowed_scope_path: ["docs/**"]
+`
+	badGrantPath := filepath.Join(dir, "bad_grant.yaml")
+	if err := os.WriteFile(badGrantPath, []byte(badGrantYAML), 0o600); err != nil {
+		t.Fatalf("write bad_grant: %v", err)
+	}
+	if _, err := LoadRaw(badGrantPath); err == nil || !strings.Contains(err.Error(), `unknown configuration key "allowed_scope_path"`) {
+		t.Fatalf("expected unknown key error in authorized_workspaces, got %v", err)
+	}
+
+	// 5. ResolveWorkspaceWriteAuthorization precedence, canonical WorkspaceIdentity matching, and fail-closed checks.
+	wsA := filepath.Join(dir, "workspace_a")
+	wsB := filepath.Join(dir, "workspace_b")
+	if err := os.MkdirAll(wsA, 0o755); err != nil {
+		t.Fatalf("mkdir wsA: %v", err)
+	}
+	if err := os.MkdirAll(wsB, 0o755); err != nil {
+		t.Fatalf("mkdir wsB: %v", err)
+	}
+	canonA, hashA, err := WorkspaceIdentity(wsA)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity(wsA): %v", err)
+	}
+	_, hashB, err := WorkspaceIdentity(wsB)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity(wsB): %v", err)
+	}
+
+	if got := ResolveWorkspaceWriteAuthorization(nil, wsA); got.Authorized || got.Source != "denied" {
+		t.Fatalf("nil cfg auth = %+v, want denied", got)
+	}
+
+	// Advisory mode denies writes even when AllowWrites=true and grant exists.
+	advCfg := &Config{
+		Autonomy: AutonomyConfig{
+			Mode:        AutonomyModeAdvisory,
+			AllowWrites: true,
+			AuthorizedWorkspaces: []WorkspaceWriteGrant{
+				{WorkspacePath: canonA, WorkspaceHash: hashA},
+			},
+		},
+	}
+	if got := ResolveWorkspaceWriteAuthorization(advCfg, wsA); got.Authorized || got.Source != "denied" {
+		t.Fatalf("advisory auth = %+v, want denied", got)
+	}
+
+	// Global AllowWrites takes precedence over workspace grant.
+	bothCfg := &Config{
+		Autonomy: AutonomyConfig{
+			Mode:        AutonomyModeCollaborative,
+			AllowWrites: true,
+			AuthorizedWorkspaces: []WorkspaceWriteGrant{
+				{WorkspacePath: canonA, WorkspaceHash: hashA, AllowedScopePaths: []string{"docs/**"}},
+			},
+		},
+	}
+	if got := ResolveWorkspaceWriteAuthorization(bothCfg, wsA); !got.Authorized || got.Source != "global_allow_writes" || len(got.ScopePaths) != 0 {
+		t.Fatalf("global precedence auth = %+v, want global_allow_writes", got)
+	}
+
+	// Workspace grant matches canonical path & hash, returning ScopePaths, while denying sibling wsB.
+	grantCfg := &Config{
+		Autonomy: AutonomyConfig{
+			Mode:        AutonomyModeCollaborative,
+			AllowWrites: false,
+			AuthorizedWorkspaces: []WorkspaceWriteGrant{
+				{WorkspacePath: wsA, WorkspaceHash: hashA, AllowedScopePaths: []string{"docs/**", "internal/config/"}},
+			},
+		},
+	}
+	authA := ResolveWorkspaceWriteAuthorization(grantCfg, canonA)
+	if !authA.Authorized || authA.Source != "workspace_grant" || !reflect.DeepEqual(authA.ScopePaths, []string{"docs/**", "internal/config/"}) {
+		t.Fatalf("workspace grant authA = %+v", authA)
+	}
+	authA.ScopePaths[0] = "mutated/**"
+	if grantCfg.Autonomy.AuthorizedWorkspaces[0].AllowedScopePaths[0] != "docs/**" {
+		t.Fatalf("mutating returned ScopePaths mutated config")
+	}
+	if authB := ResolveWorkspaceWriteAuthorization(grantCfg, wsB); authB.Authorized || authB.Source != "denied" {
+		t.Fatalf("unmatched wsB auth = %+v, want denied", authB)
+	}
+
+	// Hash-only grant matches canonical WorkspaceIdentity hash.
+	hashOnlyCfg := &Config{
+		Autonomy: AutonomyConfig{
+			Mode:                 AutonomyModeCollaborative,
+			AuthorizedWorkspaces: []WorkspaceWriteGrant{{WorkspaceHash: hashA}},
+		},
+	}
+	if got := ResolveWorkspaceWriteAuthorization(hashOnlyCfg, wsA); !got.Authorized || got.Source != "workspace_grant" {
+		t.Fatalf("hash-only grant auth = %+v, want workspace_grant", got)
+	}
+
+	// Conflicting workspace_path vs workspace_hash fails closed.
+	mismatchCfg := &Config{
+		Autonomy: AutonomyConfig{
+			Mode:                 AutonomyModeCollaborative,
+			AuthorizedWorkspaces: []WorkspaceWriteGrant{{WorkspacePath: wsA, WorkspaceHash: hashB}},
+		},
+	}
+	if got := ResolveWorkspaceWriteAuthorization(mismatchCfg, wsA); got.Authorized || got.Source != "denied" {
+		t.Fatalf("mismatched path/hash grant on wsA = %+v, want denied", got)
+	}
+	if got := ResolveWorkspaceWriteAuthorization(mismatchCfg, wsB); got.Authorized || got.Source != "denied" {
+		t.Fatalf("mismatched path/hash grant on wsB = %+v, want denied", got)
+	}
+
+	// 6. MatchAllowedScopePaths: empty allowlist, glob/dir/file matching, and traversal/absolute rejection.
+	if !MatchAllowedScopePaths("internal/config/policy.go", nil) {
+		t.Fatalf("empty scopePaths should allow valid workspace-relative path")
+	}
+	for _, badPath := range []string{"", " ", ".", "..", "../secret.go", "docs/../secret.go", "/etc/passwd", "C:/secret.txt", `C:\secret.txt`} {
+		if MatchAllowedScopePaths(badPath, nil) || MatchAllowedScopePaths(badPath, []string{"**"}) {
+			t.Fatalf("MatchAllowedScopePaths(%q) unexpectedly returned true", badPath)
+		}
+	}
+	scopes := []string{"docs/**", "internal/config/", "pkg/exact.go", "src/*.go", "notes"}
+	for _, okPath := range []string{
+		"docs/readme.md",
+		"docs/sub/guide.md",
+		`docs\win\path.md`,
+		"internal/config/policy.go",
+		"internal/config/sub/a.go",
+		"pkg/exact.go",
+		"src/app.go",
+		"notes/todo.txt",
+		"notes",
+	} {
+		if !MatchAllowedScopePaths(okPath, scopes) {
+			t.Fatalf("expected MatchAllowedScopePaths(%q) = true", okPath)
+		}
+	}
+	for _, deniedPath := range []string{
+		"internal/hook/auth.go",
+		"pkg/exact.go.bak",
+		"other/pkg/exact.go",
+		"src/nested/app.go",
+		"notes2/todo.txt",
+		"docs_extra/readme.md",
+	} {
+		if MatchAllowedScopePaths(deniedPath, scopes) {
+			t.Fatalf("expected MatchAllowedScopePaths(%q) = false", deniedPath)
+		}
+	}
+	if MatchAllowedScopePaths("docs/a.md", []string{"  ", ""}) {
+		t.Fatalf("blank-only scopePaths must fail closed")
+	}
+
+	// 7. Save -> LoadRaw -> Resolve round-trip and deep-clone mutation isolation.
+	rawPath := filepath.Join(dir, "phase10_autonomy.yaml")
+	rawOrig := &RawConfig{Autonomy: validAC}
+	if err := Save(rawPath, rawOrig); err != nil {
+		t.Fatalf("Save phase10 autonomy: %v", err)
+	}
+	rawLoaded, err := LoadRaw(rawPath)
+	if err != nil {
+		t.Fatalf("LoadRaw phase10 autonomy: %v", err)
+	}
+	resCfg, _, err := rawLoaded.Resolve()
+	if err != nil {
+		t.Fatalf("Resolve phase10 autonomy: %v", err)
+	}
+	if !reflect.DeepEqual(resCfg.Autonomy.TrustedHookHosts, []string{"antigravity", "claude", "codex"}) {
+		t.Fatalf("normalized TrustedHookHosts = %v", resCfg.Autonomy.TrustedHookHosts)
+	}
+	if resCfg.Autonomy.TrustedHookAuthSHA256 != validSHA {
+		t.Fatalf("normalized TrustedHookAuthSHA256 = %q, want %q", resCfg.Autonomy.TrustedHookAuthSHA256, validSHA)
+	}
+	resCfg.Autonomy.TrustedHookHosts[0] = "mut"
+	resCfg.Autonomy.AuthorizedWorkspaces[0].AllowedScopePaths[0] = "mut/**"
+	if rawLoaded.Autonomy.TrustedHookHosts[0] == "mut" ||
+		rawLoaded.Autonomy.AuthorizedWorkspaces[0].AllowedScopePaths[0] == "mut/**" {
+		t.Fatalf("mutating resolved Phase 10 autonomy slices affected RawConfig")
+	}
+}
+
+func TestPhase10GitPolicyPublicationValidationAndExplain(t *testing.T) {
+	// 1. Valid feature-branch publication policy passes validation.
+	validGP := GitPolicyConfig{
+		Mode:                      GitPolicyModeProtected,
+		ProtectedBranches:         []string{"main", "master", "release/*"},
+		ProtectedRefPatterns:      []string{"refs/tags/v*", "refs/heads/prod/*"},
+		AutoCommitFeatureBranches: true,
+		AutoPushFeatureBranches:   true,
+		AllowedRemoteNames:        []string{"origin", "fork-1"},
+		AllowedBranchPatterns:     []string{"feat/*", "feat/**", "fix/*", "p10/zero-friction"},
+	}
+	if err := ValidateGitPolicy(&validGP); err != nil {
+		t.Fatalf("ValidateGitPolicy(valid publication): %v", err)
+	}
+
+	// 2. Invalid remotes, catch-alls, bad globs, and protected-branch overlaps are rejected.
+	badCases := []struct {
+		name string
+		gp   GitPolicyConfig
+	}{
+		{"empty_remote", GitPolicyConfig{AllowedRemoteNames: []string{"  "}}},
+		{"remote_with_slash", GitPolicyConfig{AllowedRemoteNames: []string{"origin/main"}}},
+		{"remote_with_traversal", GitPolicyConfig{AllowedRemoteNames: []string{"..origin"}}},
+		{"remote_with_space", GitPolicyConfig{AllowedRemoteNames: []string{"my remote"}}},
+		{"remote_leading_dash", GitPolicyConfig{AllowedRemoteNames: []string{"--upload-pack=x"}}},
+		{"empty_branch_pat", GitPolicyConfig{AllowedBranchPatterns: []string{""}}},
+		{"bad_branch_glob", GitPolicyConfig{AllowedBranchPatterns: []string{"feat/["}}},
+		{"catchall_star", GitPolicyConfig{AllowedBranchPatterns: []string{"*"}}},
+		{"catchall_doublestar", GitPolicyConfig{AllowedBranchPatterns: []string{"**"}}},
+		{"catchall_slash_stars", GitPolicyConfig{AllowedBranchPatterns: []string{"**/*"}}},
+		{"explicit_main", GitPolicyConfig{AllowedBranchPatterns: []string{"main"}}},
+		{"explicit_MAIN_case", GitPolicyConfig{AllowedBranchPatterns: []string{"MAIN"}}},
+		{"explicit_master", GitPolicyConfig{AllowedBranchPatterns: []string{"master"}}},
+		{"glob_matching_main", GitPolicyConfig{AllowedBranchPatterns: []string{"m*"}}},
+		{"glob_case_matching_main", GitPolicyConfig{AllowedBranchPatterns: []string{"MA*"}}},
+		{"overlaps_custom_protected", GitPolicyConfig{ProtectedBranches: []string{"main", "release/*"}, AllowedBranchPatterns: []string{"release/v1"}}},
+		{"overlaps_custom_protected_glob", GitPolicyConfig{ProtectedBranches: []string{"main", "release/*"}, AllowedBranchPatterns: []string{"release/**"}}},
+		{"overlaps_protected_ref_pattern", GitPolicyConfig{ProtectedRefPatterns: []string{"refs/heads/prod/*"}, AllowedBranchPatterns: []string{"prod/v1"}}},
+	}
+	for _, tc := range badCases {
+		if err := ValidateGitPolicy(&tc.gp); err == nil {
+			t.Fatalf("ValidateGitPolicy(%s): expected error, got nil", tc.name)
+		}
+	}
+
+	// 3. MatchesAllowedBranchPatterns tests.
+	if MatchesAllowedBranchPatterns("feat/x", nil) || MatchesAllowedBranchPatterns("", []string{"feat/*"}) {
+		t.Fatalf("MatchesAllowedBranchPatterns must fail closed on empty branch or patterns")
+	}
+	pats := []string{"feat/*", "chore/**", "hotfix/exact"}
+	for _, hit := range []string{"feat/p10", "chore/a", "chore/a/b", "hotfix/exact"} {
+		if !MatchesAllowedBranchPatterns(hit, pats) {
+			t.Fatalf("expected MatchesAllowedBranchPatterns(%q) = true", hit)
+		}
+	}
+	for _, miss := range []string{"main", "master", "feat/a/b", "hotfix/other", "HOTFIX/exact"} {
+		if MatchesAllowedBranchPatterns(miss, pats) {
+			t.Fatalf("expected MatchesAllowedBranchPatterns(%q) = false", miss)
+		}
+	}
+
+	// 4. ExplainGitPolicy preserves base explanation when unset, includes publication summary when configured.
+	baseExpl := ExplainGitPolicy(GitPolicyConfig{Mode: GitPolicyModeProtected})
+	if strings.Contains(baseExpl, "Feature-branch publication") {
+		t.Fatalf("unset publication fields should not alter default ExplainGitPolicy: %q", baseExpl)
+	}
+	pubExpl := ExplainGitPolicy(validGP)
+	if !strings.Contains(pubExpl, "Feature-branch publication: auto_commit=true, auto_push=true, allowed_remotes=[origin, fork-1], allowed_branches=[feat/*, feat/**, fix/*, p10/zero-friction]") {
+		t.Fatalf("unexpected publication ExplainGitPolicy: %q", pubExpl)
+	}
+
+	// 5. Save -> LoadRaw -> Resolve -> ResolveEffectiveGitPolicy round-trip and deep-clone isolation.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "pub_git_policy.yaml")
+	if err := Save(cfgPath, &RawConfig{GitPolicy: validGP}); err != nil {
+		t.Fatalf("Save git publication policy: %v", err)
+	}
+	raw, err := LoadRaw(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadRaw git publication policy: %v", err)
+	}
+	resolved, _, err := raw.Resolve()
+	if err != nil {
+		t.Fatalf("Resolve git publication policy: %v", err)
+	}
+	resolved.GitPolicy.AllowedRemoteNames[0] = "mut"
+	resolved.GitPolicy.AllowedBranchPatterns[0] = "mut/*"
+	if raw.GitPolicy.AllowedRemoteNames[0] != "origin" || raw.GitPolicy.AllowedBranchPatterns[0] != "feat/*" {
+		t.Fatalf("mutating resolved GitPolicy publication slices affected RawConfig")
+	}
+	eff, err := ResolveEffectiveGitPolicy(cfgPath)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveGitPolicy: %v", err)
+	}
+	if !eff.AutoCommitFeatureBranches || !eff.AutoPushFeatureBranches ||
+		!reflect.DeepEqual(eff.AllowedRemoteNames, []string{"origin", "fork-1"}) ||
+		!reflect.DeepEqual(eff.AllowedBranchPatterns, []string{"feat/*", "feat/**", "fix/*", "p10/zero-friction"}) {
+		t.Fatalf("ResolveEffectiveGitPolicy lost publication fields: %+v", eff.GitPolicyConfig)
 	}
 }

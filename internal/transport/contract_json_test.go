@@ -1455,3 +1455,145 @@ func TestContractJSONPhase9ProjectResponseAndTasksRequest(t *testing.T) {
 		t.Fatalf("unknown bucket should stay trimmed for fail-closed validation, got %q", unknownBucketReq.RecommendationBucket)
 	}
 }
+
+func TestContractJSONPhase10TasksRequestAndProjectResponse(t *testing.T) {
+	ts := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	exp := ts.Add(4 * time.Hour)
+
+	// 1. TasksRequest with ObjectiveGrantID round-trips with exact keys and normalizes whitespace.
+	req := TasksRequest{
+		Action:           "create",
+		AuditID:          "aud_obj_1234567890ab",
+		Title:            "Apply scoped config refactor",
+		ObjectiveGrantID: "objg_1234567890ab",
+	}
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal Phase 10 TasksRequest: %v", err)
+	}
+	assertExactObjectKeys(t, "TasksRequest(phase10)", rawReq, []string{
+		"action", "audit_id", "title", "objective_grant_id",
+	})
+	var decReq TasksRequest
+	if err := json.Unmarshal(rawReq, &decReq); err != nil {
+		t.Fatalf("unmarshal Phase 10 TasksRequest: %v", err)
+	}
+	if !reflect.DeepEqual(decReq, req) {
+		t.Fatalf("TasksRequest(phase10) round-trip mismatch:\n got:  %+v\n want: %+v", decReq, req)
+	}
+
+	untrimmed := TasksRequest{
+		Action:           "  EXECUTE ",
+		AuditID:          " aud_obj_1234567890ab ",
+		ObjectiveGrantID: "  objg_1234567890ab  ",
+	}
+	untrimmed.Normalize()
+	if untrimmed.ObjectiveGrantID != "objg_1234567890ab" {
+		t.Fatalf("TasksRequest.Normalize() ObjectiveGrantID = %q, want %q", untrimmed.ObjectiveGrantID, "objg_1234567890ab")
+	}
+
+	// 2. ProjectResponse with LocalReview and 11-field WorkspaceWorkflowStatus round-trips with exact keys.
+	lr := &types.WorkflowLocalReviewView{
+		Freshness:           "FRESH",
+		DigestVerified:      true,
+		Status:              "completed",
+		ReasoningStatus:     types.ReasoningStatusMultiModel,
+		ReasoningWhy:        "2 external models ran",
+		ModelsUsed:          []string{"codex-gpt", "claude-opus"},
+		ProviderFamilies:    []string{"openai", "anthropic"},
+		CostUSD:             0.03,
+		DurationMs:          1200,
+		PendingGeneration:   1,
+		CompletedGeneration: 1,
+	}
+	wsStatus := &types.WorkspaceWorkflowStatus{
+		WorkspacePath: "/repo/p10",
+		WorkspaceHash: "ws_hash_p10",
+		GeneratedAt:   ts,
+		CurrentObjective: types.WorkflowObjectiveView{
+			Status:         "active",
+			GrantID:        "objg_1234567890ab",
+			DefaultAuditID: "aud_obj_1234567890ab",
+			Summary:        "Zero-friction workflow",
+			ScopePaths:     []string{"internal/**"},
+			IssuedBy:       "operator_tty",
+			ExpiresAt:      &exp,
+		},
+		LocalChanges: types.WorkflowLocalChangesView{
+			CanonicalSnapshotID: "revsnap_v1:abc",
+			Branch:              "feat/p10",
+			HeadSHA:             "deadbeef",
+			Clean:               false,
+			StagedFiles:         []string{"a.go"},
+		},
+		ParticipatingModels: types.WorkflowModelsView{
+			HostFamily:               "google",
+			ConfiguredExternalModels: []string{"codex-gpt"},
+			ExternalFamilies:         []string{"openai"},
+		},
+		LocalReview: *lr,
+		ConfirmedIssues: []types.WorkflowIssueItem{
+			{Source: "local_review", ID: "AR-1", Severity: "HIGH", Title: "Check nil", FilePath: "a.go", Line: 10, Grounded: true},
+		},
+		SuggestedImprovements: []types.WorkflowImprovementItem{},
+		Disagreements:         []types.WorkflowDisagreementItem{},
+		TestsExecuted: []types.WorkflowTestRecord{
+			{Source: "task_verify", Command: "go test ./...", ExitCode: 0, Passed: true, Freshness: "FRESH", RecordedAt: &ts},
+		},
+		RepairsCompleted: types.WorkflowRepairsView{
+			Total:    1,
+			Verified: 1,
+		},
+		VerificationStatus: types.WorkflowVerificationBadges{
+			LocalAdvisoryReview:         "FRESH_ISSUES_FOUND",
+			WriteAuthorization:          "WORKSPACE_SCOPED_GRANT",
+			WriteScopePaths:             []string{"internal/**"},
+			PendingConfirmations:        0,
+			IndependentTaskVerification: "VERIFIED",
+			ProtectedGitDeliveryAuth:    "NOT_REQUIRED_FEATURE_BRANCH",
+		},
+		GitPublication: types.WorkflowGitPublicationView{
+			CurrentBranch:             "feat/p10",
+			IsProtectedBranch:         false,
+			AutoCommitFeatureBranches: false,
+			AutoPushFeatureBranches:   false,
+			Status:                    "not_published",
+			NextAction:                "run crossverify publish",
+		},
+	}
+
+	resp := ProjectResponse{
+		Action:         ProjectActionWorkflowStatus,
+		WorkspaceHash:  "ws_hash_p10",
+		LocalReview:    lr,
+		WorkflowStatus: wsStatus,
+	}
+	rawResp, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal Phase 10 ProjectResponse: %v", err)
+	}
+	respMap := assertExactObjectKeys(t, "ProjectResponse(phase10)", rawResp, []string{
+		"action", "workspace_hash", "local_review", "workflow_status",
+	})
+	wsRaw, _ := json.Marshal(respMap["workflow_status"])
+	wsMap := assertExactObjectKeys(t, "WorkspaceWorkflowStatus(11-fields)", wsRaw, []string{
+		"workspace_path", "workspace_hash", "generated_at",
+		"current_objective", "local_changes", "participating_models",
+		"local_review", "confirmed_issues", "suggested_improvements",
+		"disagreements", "tests_executed", "repairs_completed",
+		"verification_status", "git_publication",
+	})
+	badgeRaw, _ := json.Marshal(wsMap["verification_status"])
+	assertExactObjectKeys(t, "WorkflowVerificationBadges", badgeRaw, []string{
+		"local_advisory_review", "write_authorization", "write_scope_paths",
+		"pending_confirmations", "independent_task_verification", "protected_git_delivery_auth",
+	})
+
+	var decResp ProjectResponse
+	if err := json.Unmarshal(rawResp, &decResp); err != nil {
+		t.Fatalf("unmarshal Phase 10 ProjectResponse: %v", err)
+	}
+	if !reflect.DeepEqual(decResp, resp) {
+		t.Fatalf("ProjectResponse(phase10) round-trip mismatch:\n got:  %+v\n want: %+v", decResp, resp)
+	}
+}

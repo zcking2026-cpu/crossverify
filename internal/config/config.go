@@ -114,6 +114,7 @@ type RawConfig struct {
 	Defaults   DefaultsConfig            `yaml:"defaults"`
 	GitPolicy  GitPolicyConfig           `yaml:"git_policy,omitempty"`
 	Autonomy   AutonomyConfig            `yaml:"autonomy,omitempty"`
+	AutoReview AutoReviewConfig          `yaml:"auto_review,omitempty"`
 	PromptsDir string                    `yaml:"prompts_dir,omitempty"`
 	Models     []types.ModelConfig       `yaml:"models"`
 	Projects   map[string]ProjectConfig  `yaml:"projects,omitempty"`
@@ -126,6 +127,7 @@ type Config struct {
 	Defaults   DefaultsConfig            `yaml:"defaults"`
 	GitPolicy  GitPolicyConfig           `yaml:"git_policy,omitempty"`
 	Autonomy   AutonomyConfig            `yaml:"autonomy,omitempty"`
+	AutoReview AutoReviewConfig          `yaml:"auto_review,omitempty"`
 	PromptsDir string                    `yaml:"prompts_dir,omitempty"`
 	Models     []types.ModelConfig       `yaml:"models"`
 	Projects   map[string]ProjectConfig  `yaml:"projects,omitempty"`
@@ -360,6 +362,12 @@ func applyDefaults(cfg *Config) []string {
 	for i := range cfg.GitPolicy.ProtectedRefPatterns {
 		cfg.GitPolicy.ProtectedRefPatterns[i] = strings.TrimSpace(cfg.GitPolicy.ProtectedRefPatterns[i])
 	}
+	for i := range cfg.GitPolicy.AllowedRemoteNames {
+		cfg.GitPolicy.AllowedRemoteNames[i] = strings.TrimSpace(cfg.GitPolicy.AllowedRemoteNames[i])
+	}
+	for i := range cfg.GitPolicy.AllowedBranchPatterns {
+		cfg.GitPolicy.AllowedBranchPatterns[i] = strings.TrimSpace(cfg.GitPolicy.AllowedBranchPatterns[i])
+	}
 	cfg.Autonomy.Mode = strings.ToLower(strings.TrimSpace(cfg.Autonomy.Mode))
 	if cfg.Autonomy.Mode == "" {
 		cfg.Autonomy.Mode = AutonomyModeCollaborative
@@ -369,6 +377,25 @@ func applyDefaults(cfg *Config) []string {
 	}
 	for i := range cfg.Autonomy.RestrictedPaths {
 		cfg.Autonomy.RestrictedPaths[i] = strings.TrimSpace(cfg.Autonomy.RestrictedPaths[i])
+	}
+	for i := range cfg.Autonomy.AuthorizedWorkspaces {
+		cfg.Autonomy.AuthorizedWorkspaces[i].WorkspacePath = strings.TrimSpace(cfg.Autonomy.AuthorizedWorkspaces[i].WorkspacePath)
+		cfg.Autonomy.AuthorizedWorkspaces[i].WorkspaceHash = strings.ToLower(strings.TrimSpace(cfg.Autonomy.AuthorizedWorkspaces[i].WorkspaceHash))
+		cfg.Autonomy.AuthorizedWorkspaces[i].GrantedAt = strings.TrimSpace(cfg.Autonomy.AuthorizedWorkspaces[i].GrantedAt)
+		cfg.Autonomy.AuthorizedWorkspaces[i].Note = strings.TrimSpace(cfg.Autonomy.AuthorizedWorkspaces[i].Note)
+		for j := range cfg.Autonomy.AuthorizedWorkspaces[i].AllowedScopePaths {
+			cfg.Autonomy.AuthorizedWorkspaces[i].AllowedScopePaths[j] = strings.TrimSpace(cfg.Autonomy.AuthorizedWorkspaces[i].AllowedScopePaths[j])
+		}
+	}
+	for i := range cfg.Autonomy.TrustedHookHosts {
+		cfg.Autonomy.TrustedHookHosts[i] = strings.ToLower(strings.TrimSpace(cfg.Autonomy.TrustedHookHosts[i]))
+	}
+	cfg.Autonomy.TrustedHookAuthSHA256 = strings.ToLower(strings.TrimSpace(cfg.Autonomy.TrustedHookAuthSHA256))
+	if cfg.AutoReview.MaxBudgetUSDPerReview == 0 {
+		cfg.AutoReview.MaxBudgetUSDPerReview = 0 // normalize -0.0 to +0.0
+	}
+	for i := range cfg.AutoReview.ExcludeGlobs {
+		cfg.AutoReview.ExcludeGlobs[i] = strings.TrimSpace(cfg.AutoReview.ExcludeGlobs[i])
 	}
 
 	if cfg.Projects == nil {
@@ -412,6 +439,7 @@ func (raw *RawConfig) Resolve() (*Config, []string, error) {
 		Defaults:   cloned.Defaults,
 		GitPolicy:  cloned.GitPolicy,
 		Autonomy:   cloned.Autonomy,
+		AutoReview: cloned.AutoReview,
 		PromptsDir: cloned.PromptsDir,
 		Models:     cloned.Models,
 		Projects:   cloned.Projects,
@@ -493,6 +521,9 @@ func validateDefaults(cfg *Config) error {
 		return err
 	}
 	if err := ValidateAutonomy(&cfg.Autonomy); err != nil {
+		return err
+	}
+	if err := ValidateAutoReview(&cfg.AutoReview); err != nil {
 		return err
 	}
 	for name, p := range cfg.Providers {

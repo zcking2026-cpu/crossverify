@@ -11,23 +11,25 @@ import (
 	"crossverify/internal/types"
 )
 
-// ProjectAction constants identify the 7 actions supported by both MCP `verify_project`
+// ProjectAction constants identify the 9 actions supported by both MCP `verify_project`
 // and CLI `crossverify project`.
 const (
-	ProjectActionSync       = "sync"
-	ProjectActionInvalidate = "invalidate"
-	ProjectActionQuery      = "query"
-	ProjectActionUnderstand = "understand"
-	ProjectActionDiscover   = "discover"
-	ProjectActionImpact     = "impact"
-	ProjectActionImprove    = "improve"
+	ProjectActionSync           = "sync"
+	ProjectActionInvalidate     = "invalidate"
+	ProjectActionQuery          = "query"
+	ProjectActionUnderstand     = "understand"
+	ProjectActionDiscover       = "discover"
+	ProjectActionImpact         = "impact"
+	ProjectActionImprove        = "improve"
+	ProjectActionReview         = "review"
+	ProjectActionWorkflowStatus = "workflow_status"
 )
 
 // IsStaticOnlyProjectAction reports whether action is strictly static ($0) and
 // does not support model reasoning options.
 func IsStaticOnlyProjectAction(action string) bool {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery:
+	case ProjectActionSync, ProjectActionInvalidate, ProjectActionQuery, ProjectActionReview, ProjectActionWorkflowStatus:
 		return true
 	default:
 		return false
@@ -215,6 +217,8 @@ type ProjectResponse struct {
 	SuppressedRecommendations  []types.SuppressedRecommendation `json:"suppressed_recommendations,omitempty"`
 	Impact                     *types.SystemImpactReport        `json:"impact,omitempty"`
 	Improvement                *types.ImprovementReport         `json:"improvement,omitempty"`
+	LocalReview                *types.WorkflowLocalReviewView   `json:"local_review,omitempty"`
+	WorkflowStatus             *types.WorkspaceWorkflowStatus   `json:"workflow_status,omitempty"`
 	KnowledgeQuality           *types.KnowledgeQualityReport    `json:"knowledge_quality,omitempty"`
 	ModelReasoning             *types.ModelReasoningSummary     `json:"model_reasoning,omitempty"`
 	ReasoningTrace             []types.ReasoningLayerRecord     `json:"reasoning_trace,omitempty"`
@@ -243,9 +247,11 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 		ProjectActionUnderstand,
 		ProjectActionDiscover,
 		ProjectActionImpact,
-		ProjectActionImprove:
+		ProjectActionImprove,
+		ProjectActionReview,
+		ProjectActionWorkflowStatus:
 	default:
-		return ProjectRequest{}, fmt.Errorf("unsupported project action %q (expected sync|invalidate|query|understand|discover|impact|improve)", rawAction)
+		return ProjectRequest{}, fmt.Errorf("unsupported project action %q (expected sync|invalidate|query|understand|discover|impact|improve|review|workflow_status)", rawAction)
 	}
 
 	ws := strings.TrimSpace(req.WorkspacePath)
@@ -369,6 +375,12 @@ func NormalizeAndValidateProjectRequest(req ProjectRequest) (ProjectRequest, err
 
 	if IsStaticOnlyProjectAction(action) {
 		if out.UseModel {
+			if action == ProjectActionReview {
+				return ProjectRequest{}, errors.New(`action "review" is strictly observational and does not support use_model=true; run active budgeted local review via ` + "`crossverify review`" + ` or native PostToolUse/Stop hooks`)
+			}
+			if action == ProjectActionWorkflowStatus {
+				return ProjectRequest{}, errors.New(`action "workflow_status" is strictly observational and does not support use_model=true`)
+			}
 			return ProjectRequest{}, fmt.Errorf("action %q is strictly static and does not support use_model=true", action)
 		}
 		if out.AdaptiveReasoning != nil && *out.AdaptiveReasoning {

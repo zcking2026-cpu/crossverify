@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -730,4 +731,70 @@ func TestProjectRequestPhase9DeepModeSetAndFocusPresence(t *testing.T) {
 			t.Fatalf("re-unmarshal did not reset stale presence flags: %+v", req)
 		}
 	})
+}
+
+func TestNormalizeAndValidateProjectRequestPhase10ObservationalActions(t *testing.T) {
+	// 1. Both review and workflow_status are strictly static/observational actions.
+	for _, action := range []string{ProjectActionReview, " REVIEW ", ProjectActionWorkflowStatus, " WORKFLOW_STATUS "} {
+		if !IsStaticOnlyProjectAction(action) {
+			t.Fatalf("IsStaticOnlyProjectAction(%q) = false, want true", action)
+		}
+	}
+
+	// 2. Both actions normalize cleanly when called observationally.
+	for _, tc := range []struct {
+		rawAction  string
+		wantAction string
+	}{
+		{"  REVIEW ", ProjectActionReview},
+		{"  WORKFLOW_STATUS ", ProjectActionWorkflowStatus},
+	} {
+		got, err := NormalizeAndValidateProjectRequest(ProjectRequest{
+			Action:        tc.rawAction,
+			WorkspacePath: " /repo/demo ",
+			Detail:        " COMPACT ",
+		})
+		if err != nil {
+			t.Fatalf("NormalizeAndValidateProjectRequest(%s): %v", tc.rawAction, err)
+		}
+		if got.Action != tc.wantAction || got.WorkspacePath != "/repo/demo" || got.Detail != "compact" {
+			t.Fatalf("unexpected normalized %s request: %+v", tc.wantAction, got)
+		}
+	}
+
+	// 3. action="review" with use_model=true is rejected with explicit observational explanation.
+	_, err := NormalizeAndValidateProjectRequest(ProjectRequest{
+		Action:        ProjectActionReview,
+		WorkspacePath: "/repo/demo",
+		UseModel:      true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "strictly observational") || !strings.Contains(err.Error(), "crossverify review") {
+		t.Fatalf("expected explicit observational error for review use_model=true, got %v", err)
+	}
+
+	// 4. action="workflow_status" with use_model=true is rejected with explicit observational explanation.
+	_, err = NormalizeAndValidateProjectRequest(ProjectRequest{
+		Action:        ProjectActionWorkflowStatus,
+		WorkspacePath: "/repo/demo",
+		UseModel:      true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "strictly observational") {
+		t.Fatalf("expected explicit observational error for workflow_status use_model=true, got %v", err)
+	}
+
+	// 5. Both observational actions reject deep_mode, adaptive_reasoning=true, and max_model_calls>0.
+	for _, action := range []string{ProjectActionReview, ProjectActionWorkflowStatus} {
+		for _, tc := range []struct {
+			name string
+			req  ProjectRequest
+		}{
+			{"deep_mode", ProjectRequest{Action: action, WorkspacePath: "/repo/demo", DeepMode: true}},
+			{"adaptive_true", ProjectRequest{Action: action, WorkspacePath: "/repo/demo", AdaptiveReasoning: boolPtr(true)}},
+			{"max_model_calls", ProjectRequest{Action: action, WorkspacePath: "/repo/demo", MaxModelCalls: 1}},
+		} {
+			if _, err := NormalizeAndValidateProjectRequest(tc.req); err == nil {
+				t.Fatalf("expected rejection for %s with %s", action, tc.name)
+			}
+		}
+	}
 }

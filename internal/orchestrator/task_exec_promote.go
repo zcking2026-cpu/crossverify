@@ -140,9 +140,9 @@ func (tc *tasksCoordinator) rollbackTask(
 			return buildExecTasksResponse(auditID, preCS, replayedTask, detailMode, true, nil, nil, activeOut, false, entries), nil
 		}
 
-		// Operator Autonomy Ceiling (F-011): MCP verify_tasks(rollback) cannot mutate workspace files
-		// when effective autonomy is advisory or allow_writes is false; only Go-internal interactive CLI
-		// operator rollback bypasses this agent write ceiling.
+		// Operator Autonomy Ceiling (F-011, Phase 10 F-003): MCP verify_tasks(rollback) cannot mutate
+		// workspace files when effective autonomy is advisory or workspace writes are unauthorized;
+		// only Go-internal interactive CLI operator rollback bypasses this agent write ceiling.
 		if !operatorAuthorized {
 			effectiveMode, err := resolveEffectiveTaskAutonomyMode(tc.cfg, sess, req.AutonomyMode)
 			if err != nil {
@@ -152,9 +152,26 @@ func (tc *tasksCoordinator) rollbackTask(
 				return nil, fmt.Errorf("task rollback denied in Read-only (%q) autonomy mode: workspace writes require collaborative or autonomous mode (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
 					effectiveMode, auditID, taskID)
 			}
-			if !tc.cfg.Autonomy.AllowWrites {
-				return nil, fmt.Errorf("task rollback denied: autonomy.allow_writes must be true in operator global config (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
-					auditID, taskID)
+		}
+
+		ws := session.ResolveSessionWorkspace(sess)
+		if ws == "" {
+			return nil, fmt.Errorf("audit %s has no workspace_path for task rollback", auditID)
+		}
+		sessionsDir := tc.effectiveSessionsDir()
+		if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
+			return nil, err
+		}
+		sb, pol, _, warnings, err := buildStrictWorkspaceSandboxForTasks(ws, tc.cfg)
+		if err != nil {
+			return nil, err
+		}
+		var wsWriteAuth config.WorkspaceWriteAuth
+		if !operatorAuthorized {
+			wsWriteAuth = config.ResolveWorkspaceWriteAuthorization(tc.cfg, pol.CanonicalWorkspace)
+			if !wsWriteAuth.Authorized {
+				return nil, fmt.Errorf("task rollback denied: workspace %q is not authorized for writes (set autonomy.allow_writes: true in operator global config, run one-time scoped `crossverify init --workspace %q`, or run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
+					pol.CanonicalWorkspace, pol.CanonicalWorkspace, auditID, taskID)
 			}
 		}
 
@@ -170,18 +187,6 @@ func (tc *tasksCoordinator) rollbackTask(
 			return nil, fmt.Errorf("%w: task %s has revision %d, expected %d", collab.ErrTaskRevisionMismatch, targetTask.ID, targetTask.Revision, req.ExpectedRevision)
 		}
 
-		ws := session.ResolveSessionWorkspace(sess)
-		if ws == "" {
-			return nil, fmt.Errorf("audit %s has no workspace_path for task rollback", auditID)
-		}
-		sessionsDir := tc.effectiveSessionsDir()
-		if err := config.ValidateNoWorkspaceStoreOverlap(ws, sessionsDir); err != nil {
-			return nil, err
-		}
-		sb, pol, _, warnings, err := buildStrictWorkspaceSandboxForTasks(ws, tc.cfg)
-		if err != nil {
-			return nil, err
-		}
 		wsHash := pol.WorkspaceHash
 		execLease := tc.effectiveExecLeaseStore()
 
@@ -214,6 +219,12 @@ func (tc *tasksCoordinator) rollbackTask(
 		}
 		if intent == nil {
 			return nil, fmt.Errorf("no promotion intent found to roll back for task %s", targetTask.ID)
+		}
+		if !operatorAuthorized && len(wsWriteAuth.ScopePaths) > 0 {
+			if serr := validateRollbackPathsWithinWorkspaceScope(intent, wsWriteAuth.ScopePaths); serr != nil {
+				return nil, fmt.Errorf("task rollback denied: %w for workspace %q (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
+					serr, pol.CanonicalWorkspace, auditID, taskID)
+			}
 		}
 		targetAttemptID := intent.AttemptID
 		if execLease == nil {
@@ -318,6 +329,20 @@ func (tc *tasksCoordinator) rollbackTask(
 			for i := range t.ExecutionHistory {
 				if t.ExecutionHistory[i].AttemptID == targetAttemptID && t.ExecutionHistory[i].Status == types.TaskExecRolledBack {
 					return fmt.Errorf("attempt %s for task %s is already rolled back", targetAttemptID, t.ID)
+				}
+			}
+
+			if !operatorAuthorized {
+				reWSWriteAuth := config.ResolveWorkspaceWriteAuthorization(tc.cfg, pol.CanonicalWorkspace)
+				if !reWSWriteAuth.Authorized {
+					return fmt.Errorf("task rollback denied: workspace %q is no longer authorized for writes (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
+						pol.CanonicalWorkspace, auditID, taskID)
+				}
+				if len(reWSWriteAuth.ScopePaths) > 0 {
+					if serr := validateRollbackPathsWithinWorkspaceScope(intent, reWSWriteAuth.ScopePaths); serr != nil {
+						return fmt.Errorf("task rollback denied: %w for workspace %q (run `crossverify tasks rollback --audit %s --task %s` in an interactive terminal)",
+							serr, pol.CanonicalWorkspace, auditID, taskID)
+					}
 				}
 			}
 
@@ -552,6 +577,34 @@ type taskMutationGraphMeta struct {
 	attemptID  string
 	changeKind string
 	patchSHA   string
+}
+
+func validateRollbackPathsWithinWorkspaceScope(intent *types.PromotionIntent, scopePaths []string) error {
+	if intent == nil || len(scopePaths) == 0 {
+		return nil
+	}
+	check := func(raw string) error {
+		if !config.MatchAllowedScopePaths(raw, scopePaths) {
+			return fmt.Errorf("rollback target path %q is outside authorized workspace scope_paths %v", raw, scopePaths)
+		}
+		return nil
+	}
+	for _, tp := range intent.TargetFiles {
+		if err := check(tp); err != nil {
+			return err
+		}
+	}
+	for tp := range intent.PreWriteHashes {
+		if err := check(tp); err != nil {
+			return err
+		}
+	}
+	for tp := range intent.ExpectedPostWriteHashes {
+		if err := check(tp); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (tc *tasksCoordinator) refreshKnowledgeGraphAfterTaskMutation(

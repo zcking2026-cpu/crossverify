@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,35 @@ type Server struct {
 	inFlightSeq      map[string]uint64
 	nextCallSeq      uint64
 	onBeforeToolCall func(ctx context.Context, idKey string) // package-internal test seam
+}
+
+// CallerSessionIDEnvVar is the trusted launcher-supplied environment variable
+// binding an MCP stdio server instance to a host session identifier for
+// container-bound objective grant enforcement.
+const CallerSessionIDEnvVar = "CROSSVERIFY_CALLER_SESSION_ID"
+
+// BindCallerSessionFromEnv binds the trusted launcher-supplied caller session ID
+// from getenv(CallerSessionIDEnvVar) (defaulting to os.Getenv when getenv is nil)
+// onto svc. An empty/unset value clears any caller session binding so interactive
+// workspace-bound TTY grants (HostSessionID == "") remain usable while session-bound
+// grants (HostSessionID != "") fail closed.
+func BindCallerSessionFromEnv(svc *orchestrator.Service, getenv func(string) string) string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	callerSessionID := strings.TrimSpace(getenv(CallerSessionIDEnvVar))
+	if svc != nil {
+		svc.SetCallerSessionID(callerSessionID)
+	}
+	return callerSessionID
+}
+
+// NewProductionServer binds the trusted launcher-supplied caller session ID from
+// getenv(CallerSessionIDEnvVar) (defaulting to os.Getenv when getenv is nil) onto
+// svc and constructs the stdio MCP Server ready to serve.
+func NewProductionServer(svc *orchestrator.Service, version string, getenv func(string) string) *Server {
+	BindCallerSessionFromEnv(svc, getenv)
+	return NewServer(svc, version)
 }
 
 func NewServer(svc *orchestrator.Service, version string) *Server {
@@ -917,6 +947,7 @@ func toolDefinitions() []map[string]any {
 					"affected_files":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Workspace-relative file paths expected to be modified and monitored for drift."},
 					"accepted_solution_keys":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional creation-only (action='create') accepted solution or recommendation keys tracked by this improvement task; requires a linked decision_id (validated against that decision's accepted_recommendations or auto-inferred when singular) and is ignored on action='update'."},
 					"source_opportunity_id":        map[string]any{"type": "string", "description": "Optional creation-only originating discovery/improvement opportunity ID for end-to-end traceability."},
+					"objective_grant_id":           map[string]any{"type": "string", "description": "Optional trusted container-bound objective grant ID authorizing ordinary scoped task execution under an approved user objective."},
 					"recommendation_bucket":        map[string]any{"type": "string", "enum": []string{"mandatory_correction", "valuable_improvement", "product_opportunity", "speculative_idea"}, "description": "Optional creation-only canonical recommendation bucket classifying this improvement task."},
 					"optional_product_opportunity": map[string]any{"type": "boolean", "description": "Optional creation-only classification signal marking this task as an optional product opportunity (server-derived optional lineage also enforces this automatically; execution still requires separate out-of-band operator TTY opt-in via `crossverify tasks approve --opt-in-optional`)."},
 					"verification_mode":        map[string]any{"type": "string", "enum": []string{"server_command_and_review", "independent_review_only"}, "description": "Server-verification mode governing whether trusted commands are executed alongside independent re-review."},
@@ -951,11 +982,11 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "verify_project",
-			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery with 4-bucket / 7-factor opportunity ranking, 9-dimension System Impact Analysis, Continuous Improvement Scan (with opt-in Deep Improvement Mode via deep_mode=true), and 7 structured Graph Queries (actions: sync, invalidate, query, understand, discover, impact, improve). Model reasoning on understand/discover/impact follows the operator-controlled default: fresh Collaborative/Autonomous `crossverify init` enables defaults.adaptive_project_reasoning=true with a $0.25 per-request budget (defaults.project_reasoning_budget_usd), while legacy configs omitting it and read-only mode remain $0 static-first. Callers can explicitly force zero-call $0 static-only execution via disable_model=true, use_model=false, or adaptive_reasoning=false (adaptive_reasoning=false takes precedence over use_model=true and returns static_only with disabled_by_caller). When configured, both the operator per-request ceiling (defaults.project_reasoning_budget_usd) and caller durable workspace ceiling (cost_budget_usd) apply atomically. Actions sync/invalidate/query are strictly static-only ($0); action='improve' defaults to $0 static read-only with in-memory auto-sync (never writes persistent graph state) while supporting opt-in deep_mode=true or use_model=true (respecting disable_model/adaptive_reasoning=false) without modifying workspace files or KG. Strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
+			"description": "Read-only workspace Project Knowledge Graph, epistemically stratified Deep Understanding, 10-perspective Feature Discovery with 4-bucket / 7-factor opportunity ranking, 9-dimension System Impact Analysis, Continuous Improvement Scan (with opt-in Deep Improvement Mode via deep_mode=true), 7 structured Graph Queries, and strictly observational local review & workflow status queries (actions: sync, invalidate, query, understand, discover, impact, improve, review, workflow_status). Model reasoning on understand/discover/impact follows the operator-controlled default: fresh Collaborative/Autonomous `crossverify init` enables defaults.adaptive_project_reasoning=true with a $0.25 per-request budget (defaults.project_reasoning_budget_usd), while legacy configs omitting it and read-only mode remain $0 static-first. Callers can explicitly force zero-call $0 static-only execution via disable_model=true, use_model=false, or adaptive_reasoning=false (adaptive_reasoning=false takes precedence over use_model=true and returns static_only with disabled_by_caller). When configured, both the operator per-request ceiling (defaults.project_reasoning_budget_usd) and caller durable workspace ceiling (cost_budget_usd) apply atomically. Actions sync/invalidate/query are strictly static-only ($0); actions review and workflow_status are strictly observational read-only queries ($0, zero workspace/sessionsDir writes, zero model calls); action='improve' defaults to $0 static read-only with in-memory auto-sync (never writes persistent graph state) while supporting opt-in deep_mode=true or use_model=true (respecting disable_model/adaptive_reasoning=false) without modifying workspace files or KG. Strictly advisory (INV-1) and never modifies workspace files or Git/Gate PassBindings.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":                  map[string]any{"type": "string", "enum": []string{"sync", "invalidate", "query", "understand", "discover", "impact", "improve"}, "description": "Project intelligence action to execute (sync/invalidate/query are strictly static-only $0; improve defaults to $0 static read-only with in-memory auto-sync and supports opt-in deep_mode/use_model without modifying workspace files or KG)."},
+					"action":                  map[string]any{"type": "string", "enum": []string{"sync", "invalidate", "query", "understand", "discover", "impact", "improve", "review", "workflow_status"}, "description": "Project intelligence action to execute (sync/invalidate/query are strictly static-only $0; review and workflow_status are strictly observational read-only queries with zero writes and zero model calls; improve defaults to $0 static read-only with in-memory auto-sync and supports opt-in deep_mode/use_model without modifying workspace files or KG)."},
 					"workspace_path":          map[string]any{"type": "string", "description": "Absolute path to the target repository/workspace root."},
 					"verify_content":          map[string]any{"type": "boolean", "description": "When true (default), verify file content digests during sync to detect same-mtime edits."},
 					"force_full":              map[string]any{"type": "boolean", "description": "When true, bypass incremental cache and perform a full workspace graph sync."},

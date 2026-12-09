@@ -192,6 +192,23 @@ func joinConsequentialOperationKind(reasons []string) string {
 	return strings.Join(clean, ",")
 }
 
+func explainTaskApprovalWhyRequired(originClass string, hasExpandedScope bool) string {
+	var reasons []string
+	switch originClass {
+	case types.TaskOriginOptionalProductOpportunity:
+		reasons = append(reasons, "optional_product_opportunity (optional feature/opportunity requires explicit --opt-in-optional)")
+	case types.TaskOriginUnclassifiedAgent:
+		reasons = append(reasons, "unclassified_agent (task lacks verified finding or active user objective authorization)")
+	}
+	if hasExpandedScope {
+		reasons = append(reasons, "expanded scope beyond declared affected_files")
+	}
+	if len(reasons) == 0 {
+		reasons = append(reasons, "operator pre-approval policy (require_task_approval=true) or explicit scope authorization")
+	}
+	return strings.Join(reasons, "; ") + " — ordinary user_authorized_request objectives do not require crossverify tasks approve"
+}
+
 // runTasksApprove implements `crossverify tasks approve --audit <id> --task <id> --reason "..." [--opt-in-optional] [--scope-files <csv>] [--ttl 60m] [--config ...] [--sessions-dir ...]`,
 // an interactive TTY-only out-of-band operator approval for collaborative/optional/unclassified/expanded-scope task execution (F-011, Phase 9 F-001/F-002).
 func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -294,7 +311,8 @@ func runTasksApprove(ctx context.Context, args []string, stdin io.Reader, stdout
 	originClass := resolveTaskOriginClassForApprovalCLI(task, cs)
 	optInOptional := *optInOptionalFlag
 
-	writeRedacted(stdout, "CrossVerify Collaborative Task Execution Approval\n")
+	writeRedacted(stdout, "CrossVerify Exceptional Task Authorization\n")
+	writeRedactedf(stdout, "  Why Required:          %s\n", explainTaskApprovalWhyRequired(originClass, len(extraScopeFiles) > 0))
 	writeRedactedf(stdout, "  Audit ID:              %s\n", auditID)
 	writeRedactedf(stdout, "  Task ID:               %s (rev %d, status=%s)\n", task.ID, task.Revision, task.Status)
 	writeRedactedf(stdout, "  Title:                 %s\n", fallbackDash(singleLineRedacted(task.Title)))
@@ -520,7 +538,8 @@ func runTasksConfirm(ctx context.Context, args []string, stdin io.Reader, stdout
 	targetPathsDigest := session.ComputeAffectedFilesDigest(ae.TargetFiles)
 	opKind := joinConsequentialOperationKind(ae.ConsequentialReasons)
 
-	writeRedacted(stdout, "CrossVerify Consequential Operation Confirmation\n")
+	writeRedacted(stdout, "CrossVerify Consequential Patch Confirmation\n")
+	writeRedactedf(stdout, "  Consequential Reasons:      %s\n", opKind)
 	writeRedactedf(stdout, "  Audit ID:                   %s\n", auditID)
 	writeRedactedf(stdout, "  Task ID:                    %s (rev %d)\n", task.ID, task.Revision)
 	writeRedactedf(stdout, "  Attempt ID:                 %s (status=%s)\n", attemptID, fallbackDash(string(ae.Status)))

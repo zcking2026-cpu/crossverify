@@ -61,9 +61,6 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if effectiveMode == config.AutonomyModeAdvisory {
 		return nil, fmt.Errorf("task execution denied in Read-only (%q) autonomy mode: workspace writes require collaborative or autonomous mode", effectiveMode)
 	}
-	if !tc.cfg.Autonomy.AllowWrites {
-		return nil, errors.New("task execution denied: autonomy.allow_writes must be true in operator global config")
-	}
 
 	// 2. Policy & Sandbox.
 	ws := session.ResolveSessionWorkspace(sess)
@@ -79,6 +76,11 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		return nil, err
 	}
 	wsHash := pol.WorkspaceHash
+
+	wsWriteAuth := config.ResolveWorkspaceWriteAuthorization(tc.cfg, pol.CanonicalWorkspace)
+	if !wsWriteAuth.Authorized {
+		return nil, fmt.Errorf("task execution denied: workspace %q is not authorized for writes (set autonomy.allow_writes: true in operator global config or run one-time scoped `crossverify init --workspace %q`)", pol.CanonicalWorkspace, pol.CanonicalWorkspace)
+	}
 
 	// 3. Load Task & Check DAG + CAS.
 	if preCS.ActiveAttempt != nil {
@@ -136,10 +138,19 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		}
 	}
 
-	// 4. Authoritative Task Origin Pre-Execution Gate (Phase 9 F-001) & Collaborative Pre-Approval (F-011).
+	// 4. Authoritative Task Origin Pre-Execution Gate (Phase 9 F-001, Phase 10 F-001) & Collaborative Pre-Approval (F-011).
 	// Runs BEFORE lease acquisition, staging, or ANY staged verify command on BOTH execute and resume,
 	// INCLUDING in autonomous mode! Patch-bound consequential confirmation at Step 8 stays independent.
-	effectiveOriginClass := ResolveEffectiveTaskOriginClass(targetTask, preCS)
+	callerSessionID := tc.getCallerSessionID()
+	effectiveOriginClass, activeGrant, grantErr := ResolveEffectiveTaskOriginClassWithGrant(
+		&targetTask,
+		preCS,
+		execLease,
+		wsHash,
+		auditID,
+		callerSessionID,
+		time.Now().UTC(),
+	)
 	isOptionalOpp := effectiveOriginClass == types.TaskOriginOptionalProductOpportunity
 	approvalRequiredByOrigin := isOptionalOpp || effectiveOriginClass == types.TaskOriginUnclassifiedAgent
 	approvalRequiredByScopeExpansion := false
@@ -167,10 +178,14 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		}
 		if isOptionalOpp {
 			if validApprovalRecord == nil || !validApprovalRecord.OptInOptional {
+				if grantErr != nil {
+					return nil, fmt.Errorf("AWAITING_APPROVAL: optional product opportunity task %s (rev %d, origin=%s) requires explicit operator opt-in before execution (objective grant unavailable: %v; even in %s mode): run `crossverify tasks approve --audit %s --task %s --opt-in-optional --reason \"...\"`",
+						targetTask.ID, expectedTaskRev, effectiveOriginClass, grantErr, effectiveMode, auditID, targetTask.ID)
+				}
 				return nil, fmt.Errorf("AWAITING_APPROVAL: optional product opportunity task %s (rev %d, origin=%s) requires explicit operator opt-in before execution (even in %s mode): run `crossverify tasks approve --audit %s --task %s --opt-in-optional --reason \"...\"`",
 					targetTask.ID, expectedTaskRev, effectiveOriginClass, effectiveMode, auditID, targetTask.ID)
 			}
-			if verr := validateTaskApprovalRecord(validApprovalRecord, effectiveOriginClass, targetTask.AffectedFiles, targetTask.OriginScopeFiles, nil, true); verr != nil {
+			if verr := validateTaskApprovalRecordWithGrantFallback(validApprovalRecord, effectiveOriginClass, targetTask.TaskOriginClass, grantErr != nil, targetTask.AffectedFiles, targetTask.OriginScopeFiles, nil, true); verr != nil {
 				return nil, fmt.Errorf("AWAITING_APPROVAL: optional product opportunity task %s (rev %d): %w; run `crossverify tasks approve --audit %s --task %s --opt-in-optional --reason \"...\"`",
 					targetTask.ID, expectedTaskRev, verr, auditID, targetTask.ID)
 			}
@@ -179,10 +194,14 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			optInAt = validApprovalRecord.ApprovedAt.UTC().Format(time.RFC3339)
 		} else if effectiveOriginClass == types.TaskOriginUnclassifiedAgent {
 			if validApprovalRecord == nil {
-				return nil, fmt.Errorf("AWAITING_APPROVAL: unclassified task %s (rev %d, origin=%s) without verified finding or accepted decision lineage requires operator approval before execution (even in %s mode): run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
+				if grantErr != nil {
+					return nil, fmt.Errorf("AWAITING_APPROVAL: task %s (rev %d, origin=%s) objective grant authorization failed (%v) and requires operator approval before execution (even in %s mode): run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
+						targetTask.ID, expectedTaskRev, effectiveOriginClass, grantErr, effectiveMode, auditID, targetTask.ID)
+				}
+				return nil, fmt.Errorf("AWAITING_APPROVAL: unclassified task %s (rev %d, origin=%s) without verified finding, accepted decision, or active objective grant lineage requires operator approval before execution (even in %s mode): run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
 					targetTask.ID, expectedTaskRev, effectiveOriginClass, effectiveMode, auditID, targetTask.ID)
 			}
-			if verr := validateTaskApprovalRecord(validApprovalRecord, effectiveOriginClass, targetTask.AffectedFiles, targetTask.OriginScopeFiles, nil, false); verr != nil {
+			if verr := validateTaskApprovalRecordWithGrantFallback(validApprovalRecord, effectiveOriginClass, targetTask.TaskOriginClass, grantErr != nil, targetTask.AffectedFiles, targetTask.OriginScopeFiles, nil, false); verr != nil {
 				return nil, fmt.Errorf("AWAITING_APPROVAL: unclassified task %s (rev %d): %w; run `crossverify tasks approve --audit %s --task %s --reason \"...\"`",
 					targetTask.ID, expectedTaskRev, verr, auditID, targetTask.ID)
 			}
@@ -201,6 +220,16 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if err != nil {
 		return nil, err
 	}
+	// FIRST (Hard Workspace Write Grant Scope - Phase 10 F-003):
+	// Operator workspace write scope is a hard ceiling across ALL task origins and per-task approvals.
+	if len(wsWriteAuth.ScopePaths) > 0 {
+		for _, tp := range targetPaths {
+			if !config.MatchAllowedScopePaths(tp, wsWriteAuth.ScopePaths) {
+				return nil, fmt.Errorf("workspace write scope denied: staged target path %q is outside authorized workspace scope_paths %v for workspace %q",
+					tp, wsWriteAuth.ScopePaths, pol.CanonicalWorkspace)
+			}
+		}
+	}
 	verifyCmdIDs := normalizeCommandIDList(req.VerifyCommandIDs)
 	if len(verifyCmdIDs) == 0 && canReuseTaskAttemptID(targetTask.ActiveExecution) {
 		verifyCmdIDs = normalizeCommandIDList(targetTask.ActiveExecution.VerifyCommandIDs)
@@ -208,10 +237,11 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 	if len(verifyCmdIDs) == 0 {
 		verifyCmdIDs = normalizeCommandIDList(targetTask.VerifyCommandIDs)
 	}
-	// Enforce staged target scope against operator approval / verified origin scope BEFORE staging or commands
-	// on BOTH execute and resume (Phase 9 F-002).
+	// SECOND (Grant & Declared Scope - Phase 9 F-002, Phase 10 F-001 & F-016):
+	// Enforce staged target scope against operator approval / verified origin / objective grant scope
+	// BEFORE staging or commands on BOTH execute and resume.
 	if approvalRequiredByOrigin {
-		if verr := validateTaskApprovalRecord(validApprovalRecord, effectiveOriginClass, targetTask.AffectedFiles, effectiveOriginScope, targetPaths, isOptionalOpp); verr != nil {
+		if verr := validateTaskApprovalRecordWithGrantFallback(validApprovalRecord, effectiveOriginClass, targetTask.TaskOriginClass, grantErr != nil, targetTask.AffectedFiles, effectiveOriginScope, targetPaths, isOptionalOpp); verr != nil {
 			scopeCSV := strings.Join(targetPaths, ",")
 			if isOptionalOpp {
 				return nil, fmt.Errorf("AWAITING_APPROVAL: optional product opportunity task %s (rev %d): %w; update task scope or re-run `crossverify tasks approve --audit %s --task %s --opt-in-optional --scope-files %q --reason \"...\"`",
@@ -221,9 +251,15 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 				targetTask.ID, expectedTaskRev, verr, auditID, targetTask.ID, scopeCSV)
 		}
 	} else {
-		exceedsOriginScope := len(effectiveOriginScope) > 0 && !affectedFilesWithinOriginScope(targetPaths, effectiveOriginScope)
+		var exceedsOriginScope bool
+		var exceedsGrantScope bool
+		if effectiveOriginClass == types.TaskOriginUserAuthorizedRequest {
+			exceedsGrantScope = activeGrant != nil && len(activeGrant.AllowedScopePaths) > 0 && !affectedFilesWithinGrantScope(targetPaths, activeGrant.AllowedScopePaths)
+		} else {
+			exceedsOriginScope = len(effectiveOriginScope) > 0 && !affectedFilesWithinOriginScope(targetPaths, effectiveOriginScope)
+		}
 		exceedsDeclaredScope := len(targetTask.AffectedFiles) > 0 && !targetPathsWithinDeclaredAffectedFiles(targetPaths, targetTask.AffectedFiles)
-		if exceedsOriginScope || exceedsDeclaredScope {
+		if exceedsOriginScope || exceedsDeclaredScope || exceedsGrantScope {
 			approvalRequiredByScopeExpansion = true
 			if validApprovalRecord == nil && execLease != nil {
 				approval, aerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
@@ -237,6 +273,10 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			}
 			if verr := validateExpandedScopeApproval(validApprovalRecord, effectiveOriginClass, targetPaths); verr != nil {
 				scopeCSV := strings.Join(targetPaths, ",")
+				if exceedsGrantScope && activeGrant != nil {
+					return nil, fmt.Errorf("AWAITING_APPROVAL: staged target paths %v exceed objective grant %s allowed_scope_paths %v (affected_files=%v) for task %s (rev %d, origin=%s): %w; obtain operator approval covering those paths via `crossverify tasks approve --audit %s --task %s --scope-files %q --reason \"...\"`",
+						targetPaths, activeGrant.GrantID, activeGrant.AllowedScopePaths, targetTask.AffectedFiles, targetTask.ID, expectedTaskRev, effectiveOriginClass, verr, auditID, targetTask.ID, scopeCSV)
+				}
 				return nil, fmt.Errorf("AWAITING_APPROVAL: staged target paths %v exceed authorized lineage scope (origin_scope=%v, affected_files=%v) for task %s (rev %d, origin=%s): %w; obtain operator approval covering those paths via `crossverify tasks approve --audit %s --task %s --scope-files %q --reason \"...\"`",
 					targetPaths, effectiveOriginScope, targetTask.AffectedFiles, targetTask.ID, expectedTaskRev, effectiveOriginClass, verr, auditID, targetTask.ID, scopeCSV)
 			}
@@ -714,7 +754,38 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 		confirmationID = conf.ConfirmationID
 	}
 
-	// 9. Revalidate approvals + Pre-Promotion Durable Intent + Verified Backup Bundle + Atomic Promotion (F-013).
+	// 9. Revalidate workspace write authorization, objective grant, approvals + Pre-Promotion Durable Intent + Verified Backup Bundle + Atomic Promotion (F-001, F-003, F-013).
+	reWSWriteAuth := config.ResolveWorkspaceWriteAuthorization(tc.cfg, pol.CanonicalWorkspace)
+	if !reWSWriteAuth.Authorized {
+		return nil, fmt.Errorf("task promotion denied: workspace %q is no longer authorized for writes (set autonomy.allow_writes: true or run `crossverify init --workspace %q`)", pol.CanonicalWorkspace, pol.CanonicalWorkspace)
+	}
+	if len(reWSWriteAuth.ScopePaths) > 0 {
+		for _, tp := range targetPaths {
+			if !config.MatchAllowedScopePaths(tp, reWSWriteAuth.ScopePaths) {
+				return nil, fmt.Errorf("workspace write scope denied before promotion: target path %q is outside authorized workspace scope_paths %v for workspace %q",
+					tp, reWSWriteAuth.ScopePaths, pol.CanonicalWorkspace)
+			}
+		}
+	}
+	if effectiveOriginClass == types.TaskOriginUserAuthorizedRequest {
+		reOrigin, reGrant, reGrantErr := ResolveEffectiveTaskOriginClassWithGrant(
+			&targetTask,
+			preCS,
+			execLease,
+			wsHash,
+			auditID,
+			callerSessionID,
+			time.Now().UTC(),
+		)
+		if reGrantErr != nil || reOrigin != types.TaskOriginUserAuthorizedRequest || reGrant == nil {
+			return nil, fmt.Errorf("AWAITING_APPROVAL: objective grant %s invalidated before promotion for task %s (rev %d): %v",
+				targetTask.ObjectiveGrantID, targetTask.ID, expectedTaskRev, reGrantErr)
+		}
+		if !approvalRequiredByScopeExpansion && len(reGrant.AllowedScopePaths) > 0 && !affectedFilesWithinGrantScope(targetPaths, reGrant.AllowedScopePaths) {
+			return nil, fmt.Errorf("AWAITING_APPROVAL: staged target paths %v exceed revalidated objective grant %s allowed_scope_paths %v before promotion for task %s (rev %d)",
+				targetPaths, reGrant.GrantID, reGrant.AllowedScopePaths, targetTask.ID, expectedTaskRev)
+		}
+	}
 	requirePreApproval := tc.cfg != nil && tc.cfg.Autonomy.RequireTaskApproval != nil && *tc.cfg.Autonomy.RequireTaskApproval
 	if approvalRequiredByOrigin || approvalRequiredByScopeExpansion || (effectiveMode == config.AutonomyModeCollaborative && (requirePreApproval || approvalID != "")) {
 		reApp, rerr := execLease.FindValidTaskApproval(wsHash, auditID, targetTask.ID, int(expectedTaskRev), affDigest, time.Time{})
@@ -728,7 +799,7 @@ func (tc *tasksCoordinator) executeTaskAttempt(
 			return nil, fmt.Errorf("collaborative task approval expired or invalidated before promotion for task %s (rev %d)", targetTask.ID, expectedTaskRev)
 		}
 		if approvalRequiredByOrigin {
-			if verr := validateTaskApprovalRecord(reApp, effectiveOriginClass, targetTask.AffectedFiles, effectiveOriginScope, targetPaths, isOptionalOpp); verr != nil {
+			if verr := validateTaskApprovalRecordWithGrantFallback(reApp, effectiveOriginClass, targetTask.TaskOriginClass, grantErr != nil, targetTask.AffectedFiles, effectiveOriginScope, targetPaths, isOptionalOpp); verr != nil {
 				return nil, fmt.Errorf("AWAITING_APPROVAL: task approval invalid before promotion for task %s (rev %d): %w", targetTask.ID, expectedTaskRev, verr)
 			}
 			if isOptionalOpp {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -1390,8 +1391,16 @@ func TestPhase9CLIEvalHumanAttestTTYGateAndTrustedStateRoot(t *testing.T) {
 	if err := json.Unmarshal(expOut.Bytes(), &expSum); err != nil {
 		t.Fatalf("unmarshal export summary: %v", err)
 	}
-	if expSum.BundleID == "" || !strings.HasPrefix(filepath.Clean(expSum.ExportManifestPath), filepath.Clean(trustedStateDir)) {
-		t.Fatalf("expected export manifest under trustedStateDir=%q, got %+v", trustedStateDir, expSum)
+	canonTrustedStateDir := filepath.Clean(trustedStateDir)
+	if resolved, err := filepath.EvalSymlinks(trustedStateDir); err == nil {
+		canonTrustedStateDir = filepath.Clean(resolved)
+	}
+	canonManifestPath := filepath.Clean(expSum.ExportManifestPath)
+	if resolved, err := filepath.EvalSymlinks(expSum.ExportManifestPath); err == nil {
+		canonManifestPath = filepath.Clean(resolved)
+	}
+	if expSum.BundleID == "" || !strings.HasPrefix(canonManifestPath, canonTrustedStateDir+string(os.PathSeparator)) {
+		t.Fatalf("expected export manifest under trustedStateDir=%q (canonical=%q), got %+v", trustedStateDir, canonTrustedStateDir, expSum)
 	}
 
 	// Write one valid submission.
@@ -1513,5 +1522,171 @@ func TestPhase9CLIEvalHumanAttestTTYGateAndTrustedStateRoot(t *testing.T) {
 	var badP5RecOut, badP5RecErr bytes.Buffer
 	if code := Run(ctx, []string{"eval", "--benchmarks-dir", indDir, "--human-eval-dir", humanDir}, strings.NewReader(""), &badP5RecOut, &badP5RecErr); code != 1 || !strings.Contains(strings.ToLower(badP5RecErr.String()), "missing trusted external operator attestation receipt") {
 		t.Fatalf("expected Phase 5 --human-eval-dir with missing external receipt to fail closed, got code=%d stderr=%q", code, badP5RecErr.String())
+	}
+}
+
+func TestPhase9CLIEvalHumanAttestSymlinkedTrustedStateRoot(t *testing.T) {
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+	realStateDir := filepath.Join(tmpRoot, "real_trusted_state")
+	if err := os.MkdirAll(realStateDir, 0o755); err != nil {
+		t.Fatalf("mkdir realStateDir: %v", err)
+	}
+	symlinkStateDir := filepath.Join(tmpRoot, "symlink_trusted_state")
+	if err := os.Symlink(realStateDir, symlinkStateDir); err != nil {
+		low := strings.ToLower(err.Error())
+		if errors.Is(err, os.ErrPermission) || strings.Contains(low, "privilege") || strings.Contains(low, "permission") || strings.Contains(low, "operation not permitted") {
+			t.Skipf("skipping symlinked trusted state root regression test without symlink permission: %v", err)
+		}
+		t.Fatalf("os.Symlink(%q -> %q): %v", symlinkStateDir, realStateDir, err)
+	}
+
+	otherRealStateDir := filepath.Join(tmpRoot, "other_untrusted_state")
+	if err := os.MkdirAll(otherRealStateDir, 0o755); err != nil {
+		t.Fatalf("mkdir otherRealStateDir: %v", err)
+	}
+	untrustedSymlinkDir := filepath.Join(tmpRoot, "symlink_untrusted_state")
+	if err := os.Symlink(otherRealStateDir, untrustedSymlinkDir); err != nil {
+		t.Fatalf("os.Symlink untrusted (%q -> %q): %v", untrustedSymlinkDir, otherRealStateDir, err)
+	}
+
+	// Pass the symlink path as trustedStateDir (and CROSSVERIFY_SESSIONS_DIR) to exercise
+	// filepath.EvalSymlinks canonicalization across export, attest, and import.
+	cfgPath := filepath.Join(tmpRoot, "op_cfg_symlink.yaml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("defaults:\n  human_eval_operator_state_dir: %q\n", symlinkStateDir)), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_CONFIG", cfgPath)
+	t.Setenv("CROSSVERIFY_SESSIONS_DIR", symlinkStateDir)
+
+	indDir := filepath.Join(tmpRoot, "ind_sym")
+	orcDir := filepath.Join(tmpRoot, "ind_sym_oracles")
+	pDir := filepath.Join(indDir, "p1_p9_sym", "pkg")
+	if err := os.MkdirAll(pDir, 0o755); err != nil {
+		t.Fatalf("mkdir pDir: %v", err)
+	}
+	if err := os.MkdirAll(orcDir, 0o755); err != nil {
+		t.Fatalf("mkdir orcDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(indDir, "p1_p9_sym", "go.mod"), []byte("module example.com/p9sym\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pDir, "svc.go"), []byte("package pkg\n\n// TODO: add check\nfunc Run() error { return nil }\n"), 0o600); err != nil {
+		t.Fatalf("write svc.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orcDir, "p1_p9_sym.json"), []byte(`{"project_id":"p1_p9_sym","language":"go","description":"Phase 9 symlink trusted state root fixture"}`), 0o600); err != nil {
+		t.Fatalf("write oracle: %v", err)
+	}
+
+	humanDir := filepath.Join(tmpRoot, "human_bundle_sym")
+
+	// 1. Export via symlinked trustedStateDir succeeds and resolves cleanly via filepath.EvalSymlinks.
+	var expOut, expErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "export", "--out", humanDir, "--benchmarks-dir", indDir, "--operator-state-dir", symlinkStateDir, "--json"}, strings.NewReader(""), &expOut, &expErr); code != 0 {
+		t.Fatalf("export with symlinked trusted state root failed: code=%d stdout=%q stderr=%q", code, expOut.String(), expErr.String())
+	}
+	var expSum eval.HumanEvalExportSummary
+	if err := json.Unmarshal(expOut.Bytes(), &expSum); err != nil {
+		t.Fatalf("unmarshal export summary: %v", err)
+	}
+
+	canonSymlinkStateDir, err := filepath.EvalSymlinks(symlinkStateDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(symlinkStateDir): %v", err)
+	}
+	canonSymlinkStateDir = filepath.Clean(canonSymlinkStateDir)
+	canonRealStateDir, err := filepath.EvalSymlinks(realStateDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(realStateDir): %v", err)
+	}
+	canonRealStateDir = filepath.Clean(canonRealStateDir)
+	if canonSymlinkStateDir != canonRealStateDir {
+		t.Fatalf("expected symlinkStateDir canonical=%q to match realStateDir canonical=%q", canonSymlinkStateDir, canonRealStateDir)
+	}
+	canonManifestPath, err := filepath.EvalSymlinks(expSum.ExportManifestPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(expSum.ExportManifestPath=%q): %v", expSum.ExportManifestPath, err)
+	}
+	canonManifestPath = filepath.Clean(canonManifestPath)
+	if expSum.BundleID == "" || !strings.HasPrefix(canonManifestPath, canonSymlinkStateDir+string(os.PathSeparator)) {
+		t.Fatalf("expected canonical export manifest %q under canonical symlink state root %q, got %+v", canonManifestPath, canonSymlinkStateDir, expSum)
+	}
+	if strings.HasPrefix(canonManifestPath, filepath.Clean(symlinkStateDir)+string(os.PathSeparator)) {
+		t.Fatalf("expected canonical manifest path %q to differ from uncanonicalized symlink prefix %q", canonManifestPath, symlinkStateDir)
+	}
+
+	// Write one valid submission.
+	pktBytes, err := os.ReadFile(filepath.Join(humanDir, "packets", "pkt_p1_p9_sym.json"))
+	if err != nil {
+		t.Fatalf("read packet: %v", err)
+	}
+	var pkt eval.HumanEvalPacket
+	if err := json.Unmarshal(pktBytes, &pkt); err != nil {
+		t.Fatalf("unmarshal packet: %v", err)
+	}
+	accTrue := true
+	sub := eval.HumanEvalSubmission{
+		SchemaVersion:            eval.HumanEvalPacketSchemaVersion,
+		PacketID:                 pkt.PacketID,
+		PacketSHA256:             pkt.PacketSHA256,
+		BlindArmID:               pkt.Arms[0].BlindArmID,
+		EvaluatorType:            "human",
+		EvaluatorID:              "eng_sym_alice",
+		EvaluatedAt:              "2026-12-08T12:00:00Z",
+		CheckedRequirementsTotal: 4,
+		MissedRequirementsCount:  1,
+		Scores: map[string]any{
+			"requirement_omission_relevance": 4,
+			"architecture_tradeoff_quality":  5,
+		},
+		ItemRatings: []eval.HumanEvalItemRating{
+			{
+				ItemRef:       pkt.Arms[0].Items[0].ItemRef,
+				Verdict:       "valid_useful",
+				Useful:        true,
+				Actionable:    true,
+				EvidenceValid: true,
+				Accepted:      &accTrue,
+			},
+		},
+	}
+	subBytes, _ := json.MarshalIndent(sub, "", "  ")
+	if err := os.WriteFile(filepath.Join(humanDir, "submissions", "alice.json"), subBytes, 0o600); err != nil {
+		t.Fatalf("write submission: %v", err)
+	}
+
+	// 2. TTY attest passes cleanly with symlinked --operator-state-dir AND writes receipt under canonical target.
+	prevTTY := isInteractiveTerminalHook
+	isInteractiveTerminalHook = func(io.Reader) bool { return true }
+	defer func() { isInteractiveTerminalHook = prevTTY }()
+
+	var attOut, attErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "attest", "--dir", humanDir, "--by", "ops-lead", "--operator-state-dir", symlinkStateDir, "--json"}, strings.NewReader("yes\n"), &attOut, &attErr); code != 0 {
+		t.Fatalf("attest with symlinked trusted state root failed: code=%d stdout=%q stderr=%q", code, attOut.String(), attErr.String())
+	}
+	receiptPath := filepath.Join(canonRealStateDir, "human_eval_receipts", expSum.BundleID+".receipt.json")
+	if _, statErr := os.Stat(receiptPath); statErr != nil {
+		t.Fatalf("expected external operator receipt under canonical realStateDir %s: %v", receiptPath, statErr)
+	}
+
+	// 3. Import succeeds whether caller supplies canonical realStateDir OR symlinkStateDir,
+	//    while an untrusted symlink pointing elsewhere MUST still fail closed.
+	for _, candidateDir := range []string{realStateDir, symlinkStateDir} {
+		var impOut, impErr bytes.Buffer
+		if code := Run(ctx, []string{"eval", "human", "import", "--dir", humanDir, "--operator-state-dir", candidateDir, "--json"}, strings.NewReader(""), &impOut, &impErr); code != 0 {
+			t.Fatalf("import with --operator-state-dir=%q failed: code=%d stdout=%q stderr=%q", candidateDir, code, impOut.String(), impErr.String())
+		}
+		var he eval.HumanEvaluationReport
+		if err := json.Unmarshal(impOut.Bytes(), &he); err != nil {
+			t.Fatalf("unmarshal HumanEvaluationReport (%q): %v", candidateDir, err)
+		}
+		if !he.Executed || he.Status != "completed" || he.ProvenanceMode != eval.HumanEvalProvenanceModeOperatorAttested {
+			t.Fatalf("unexpected HumanEvaluationReport for %q: %+v", candidateDir, he)
+		}
+	}
+
+	var badImpOut, badImpErr bytes.Buffer
+	if code := Run(ctx, []string{"eval", "human", "import", "--dir", humanDir, "--operator-state-dir", untrustedSymlinkDir, "--json"}, strings.NewReader(""), &badImpOut, &badImpErr); code != 1 || !strings.Contains(strings.ToLower(badImpErr.String()), "does not match trusted operator state root") {
+		t.Fatalf("expected untrusted symlink --operator-state-dir to fail closed, got code=%d stderr=%q", code, badImpErr.String())
 	}
 }

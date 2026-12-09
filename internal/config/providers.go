@@ -203,13 +203,37 @@ func cloneRawConfig(raw *RawConfig) *RawConfig {
 	out := *raw
 	out.GitPolicy.ProtectedBranches = cloneStringSlice(raw.GitPolicy.ProtectedBranches)
 	out.GitPolicy.ProtectedRefPatterns = cloneStringSlice(raw.GitPolicy.ProtectedRefPatterns)
+	out.GitPolicy.AllowedRemoteNames = cloneStringSlice(raw.GitPolicy.AllowedRemoteNames)
+	out.GitPolicy.AllowedBranchPatterns = cloneStringSlice(raw.GitPolicy.AllowedBranchPatterns)
 	out.Autonomy.ExecSandboxWrapper = cloneStringSlice(raw.Autonomy.ExecSandboxWrapper)
 	out.Autonomy.RequireConfirmationFor = cloneStringSlice(raw.Autonomy.RequireConfirmationFor)
 	out.Autonomy.RestrictedPaths = cloneStringSlice(raw.Autonomy.RestrictedPaths)
+	out.Autonomy.TrustedHookHosts = cloneStringSlice(raw.Autonomy.TrustedHookHosts)
+	if raw.Autonomy.AuthorizedWorkspaces != nil {
+		out.Autonomy.AuthorizedWorkspaces = make([]WorkspaceWriteGrant, len(raw.Autonomy.AuthorizedWorkspaces))
+		for i, grant := range raw.Autonomy.AuthorizedWorkspaces {
+			cp := grant
+			cp.AllowedScopePaths = cloneStringSlice(grant.AllowedScopePaths)
+			out.Autonomy.AuthorizedWorkspaces[i] = cp
+		}
+	}
 	if raw.Autonomy.RequireTaskApproval != nil {
 		v := *raw.Autonomy.RequireTaskApproval
 		out.Autonomy.RequireTaskApproval = &v
 	}
+	if raw.AutoReview.Enabled != nil {
+		v := *raw.AutoReview.Enabled
+		out.AutoReview.Enabled = &v
+	}
+	if raw.AutoReview.DebounceSeconds != nil {
+		v := *raw.AutoReview.DebounceSeconds
+		out.AutoReview.DebounceSeconds = &v
+	}
+	if raw.AutoReview.HookWaitSeconds != nil {
+		v := *raw.AutoReview.HookWaitSeconds
+		out.AutoReview.HookWaitSeconds = &v
+	}
+	out.AutoReview.ExcludeGlobs = cloneStringSlice(raw.AutoReview.ExcludeGlobs)
 	if raw.Providers != nil {
 		out.Providers = make(map[string]ProviderConfig, len(raw.Providers))
 		for k, p := range raw.Providers {

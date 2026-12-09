@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/persistence"
@@ -279,6 +281,98 @@ func (s *Store) SaveNew(sess *persistence.Session) error {
 		return err
 	}
 	return s.writeNewAtomic(sess.AuditID, s.sessionPath(sess.AuditID), s.lockPath(sess.AuditID), data)
+}
+
+func sameCanonicalWorkspacePath(a, b string) bool {
+	na, errA := config.NormalizeWorkspacePath(a)
+	nb, errB := config.NormalizeWorkspacePath(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	pa := filepath.FromSlash(na)
+	pb := filepath.FromSlash(nb)
+	fiA, statErrA := os.Stat(pa)
+	fiB, statErrB := os.Stat(pb)
+	if statErrA == nil && statErrB == nil {
+		return os.SameFile(fiA, fiB)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(na, nb)
+	}
+	return false
+}
+
+// BootstrapObjectiveAudit idempotently creates a lightweight, strictly non-passing
+// advisory task container session (auditID must start with "aud_obj_") when it does not
+// already exist. The bootstrapped session always has LatestVerdict=FAIL, PassBinding=nil,
+// and HumanApproval=nil (INV-1 safe: zero Git delivery authority). If an audit with auditID
+// already exists, its canonical WorkspacePath is verified and the existing session is never
+// overwritten or mutated.
+func (s *Store) BootstrapObjectiveAudit(auditID, workspacePath, objectiveSummary string, now time.Time) error {
+	if err := s.requireInit(); err != nil {
+		return err
+	}
+	auditID = strings.TrimSpace(auditID)
+	if err := validateID(auditID); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(auditID, "aud_obj_") || len(auditID) <= len("aud_obj_") {
+		return fmt.Errorf("objective container audit_id %q must start with aud_obj_", auditID)
+	}
+	workspacePath = strings.TrimSpace(workspacePath)
+	if workspacePath == "" {
+		return errors.New("workspace_path is required")
+	}
+	if _, err := config.NormalizeWorkspacePath(workspacePath); err != nil {
+		return fmt.Errorf("invalid workspace_path %q: %w", workspacePath, err)
+	}
+	objectiveSummary = strings.TrimSpace(objectiveSummary)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	sess := &persistence.Session{
+		SchemaVersion: persistence.CurrentSessionSchemaVersion,
+		AuditID:       auditID,
+		Status:        types.JobCompleted,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: workspacePath,
+		Request: persistence.PersistedAuditSpec{
+			WorkspacePath: workspacePath,
+			Objective:     objectiveSummary,
+			AuditType:     types.AuditCodeDelivery,
+		},
+		LatestVerdict: types.VerdictFail,
+		PassBinding:   nil,
+		HumanApproval: nil,
+		Reviewers:     map[string]*persistence.ReviewerState{},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+
+	err := s.SaveNew(sess)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+
+	existing, lerr := s.Load(auditID)
+	if lerr != nil {
+		return lerr
+	}
+	existingWS := ResolveSessionWorkspace(existing)
+	if !sameCanonicalWorkspacePath(existingWS, workspacePath) {
+		return fmt.Errorf("objective container audit %s already exists for workspace %q (cannot reuse for %q)",
+			auditID, existingWS, workspacePath)
+	}
+	return nil
 }
 
 // SessionExists reports whether a non-symlink regular session file exists for auditID.

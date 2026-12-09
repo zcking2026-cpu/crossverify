@@ -56,6 +56,9 @@ type tasksCoordinator struct {
 	intel       *intelCoordinator
 	sessionsDir string
 
+	callerSessionMu sync.RWMutex
+	callerSessionID string
+
 	mu                        sync.RWMutex
 	onBeforeCommitPromotionFn func(auditID, taskID, attemptID string) error
 	onAfterRollbackPrecheckFn func(auditID, taskID, attemptID string) error
@@ -65,6 +68,31 @@ type tasksCoordinator struct {
 	leaseHeartbeatInterval    time.Duration
 
 	inFlight inFlightTracker[*transport.TasksResponse]
+}
+
+func (tc *tasksCoordinator) setCallerSessionID(id string) {
+	if tc == nil {
+		return
+	}
+	tc.callerSessionMu.Lock()
+	tc.callerSessionID = strings.TrimSpace(id)
+	tc.callerSessionMu.Unlock()
+}
+
+func (tc *tasksCoordinator) getCallerSessionID() string {
+	if tc == nil {
+		return ""
+	}
+	tc.callerSessionMu.RLock()
+	defer tc.callerSessionMu.RUnlock()
+	return tc.callerSessionID
+}
+
+func (tc *tasksCoordinator) resolveAuthorizedObjectiveGrant(
+	wsHash, auditID, explicitGrantID, callerSessionID string,
+	now time.Time,
+) (*types.ObjectiveGrantRecord, error) {
+	return resolveAuthorizedObjectiveGrantWithStore(tc.effectiveExecLeaseStore(), wsHash, auditID, explicitGrantID, callerSessionID, now)
 }
 
 func (tc *tasksCoordinator) setLeaseHeartbeatInterval(d time.Duration) {
@@ -724,6 +752,17 @@ func (tc *tasksCoordinator) createTask(
 			oppSource = tc.resolveSourceOpportunityLineage(ctx, sb, pol, req.SourceOpportunityID)
 		}
 
+		boundGrant, grantErr := tc.resolveAuthorizedObjectiveGrant(
+			pol.WorkspaceHash,
+			auditID,
+			req.ObjectiveGrantID,
+			tc.getCallerSessionID(),
+			time.Now().UTC(),
+		)
+		if grantErr != nil {
+			return nil, grantErr
+		}
+
 		var (
 			created  *types.ImprovementTask
 			replayed bool
@@ -820,7 +859,7 @@ func (tc *tasksCoordinator) createTask(
 			if ferr != nil {
 				return ferr
 			}
-			lineage := resolveTaskOriginLineage(req, normAffected, resolvedFindingIDs, linkedDec, oppSource, st)
+			lineage := resolveTaskOriginLineage(req, normAffected, resolvedFindingIDs, linkedDec, oppSource, boundGrant, st)
 
 			taskID := collab.NewTaskID()
 			for findTaskIdxByID(st.Tasks, taskID) >= 0 {
@@ -839,6 +878,9 @@ func (tc *tasksCoordinator) createTask(
 				AffectedFiles:              slices.Clone(normAffected),
 				AcceptedSolutionKeys:       slices.Clone(taskSolutionKeys),
 				TaskOriginClass:            lineage.TaskOriginClass,
+				ObjectiveGrantID:           lineage.ObjectiveGrantID,
+				ObjectiveSummary:           lineage.ObjectiveSummary,
+				UserSelectedOpportunity:    lineage.UserSelectedOpportunity,
 				SourceOpportunityID:        req.SourceOpportunityID,
 				RecommendationBucket:       lineage.RecommendationBucket,
 				OptionalProductOpportunity: lineage.OptionalProductOpportunity,
@@ -939,6 +981,27 @@ func (tc *tasksCoordinator) updateTask(
 		return nil, fmt.Errorf("%w: %s", collab.ErrCallerCannotVerifyTask, targetStatus)
 	}
 
+	reqObjectiveGrantID := strings.TrimSpace(req.ObjectiveGrantID)
+	var (
+		normReqAffected []string
+		updateCanonWS   string
+	)
+	if req.AffectedFiles != nil {
+		ws := session.ResolveSessionWorkspace(sess)
+		if strings.TrimSpace(ws) != "" {
+			canonWS, _, idErr := config.WorkspaceIdentity(ws)
+			if idErr != nil {
+				return nil, fmt.Errorf("resolve workspace identity for task update: %w", idErr)
+			}
+			updateCanonWS = canonWS
+		}
+		var aerr error
+		normReqAffected, aerr = normalizeTaskAffectedFiles(req.AffectedFiles, updateCanonWS)
+		if aerr != nil {
+			return nil, aerr
+		}
+	}
+
 	return tc.withIdempotencyInFlight(ctx, auditID, req, func(opKey, idempFP string) (*transport.TasksResponse, error) {
 		// Capture live implementation snapshot before taking collab.lock when needed (F-006: never swallow capture failures).
 		var liveSB *sandbox.Sandbox
@@ -967,6 +1030,9 @@ func (tc *tasksCoordinator) updateTask(
 						cpExisting := types.CloneImprovementTask(existingCS.Tasks[tidx])
 						existingTask = &cpExisting
 						targetAffected = slices.Clone(cpExisting.AffectedFiles)
+						if len(normReqAffected) > 0 && len(findExpandedAffectedFiles(normReqAffected, cpExisting.AffectedFiles, updateCanonWS)) == 0 {
+							targetAffected = slices.Clone(normReqAffected)
+						}
 						if len(targetAffected) == 0 {
 							recordedExtraPaths = collectRecordedMapPaths(cpExisting.BaselineFileHashes, cpExisting.ImplementedFileHashes)
 						}
@@ -1034,6 +1100,33 @@ func (tc *tasksCoordinator) updateTask(
 			if !isLegalCallerTaskTransition(t.Status, targetStatus) {
 				return fmt.Errorf("illegal task status transition from %s to %s", t.Status, targetStatus)
 			}
+			if reqObjectiveGrantID != "" && reqObjectiveGrantID != strings.TrimSpace(t.ObjectiveGrantID) {
+				return fmt.Errorf("objective_grant_id is immutable on task %s and cannot be changed", t.ID)
+			}
+			affectedMutated := false
+			if req.AffectedFiles != nil {
+				normExisting := normalizeExistingAffectedFiles(t.AffectedFiles, updateCanonWS)
+				if len(normReqAffected) == 0 {
+					if len(normExisting) > 0 {
+						return fmt.Errorf("AWAITING_APPROVAL: agent verify_tasks(action=update) cannot clear declared affected_files %v on task %s; shrinking to a non-empty subset, reordering, and non-scope metadata updates remain allowed, while scope expansion requires Step 5 revision-bound explicit operator approval within workspace write scope", normExisting, t.ID)
+					}
+				} else {
+					if expanded := findExpandedAffectedFiles(normReqAffected, normExisting, updateCanonWS); len(expanded) > 0 {
+						return fmt.Errorf("AWAITING_APPROVAL: agent verify_tasks(action=update) cannot expand affected_files %v with undeclared path(s) %v beyond task %s existing declared scope %v; shrinking, reordering, and non-scope metadata updates remain allowed, while scope expansion requires Step 5 revision-bound explicit operator approval within workspace write scope", normReqAffected, expanded, t.ID, normExisting)
+					}
+					if !slices.Equal(normReqAffected, t.AffectedFiles) {
+						setChanged := !normalizedAffectedFilesEqual(normReqAffected, t.AffectedFiles)
+						t.AffectedFiles = slices.Clone(normReqAffected)
+						if setChanged {
+							affectedMutated = true
+							if t.BaselineSnapshotFormat == taskSnapshotFormatV2Native {
+								t.BaselineSnapshotSHA = computeEffectiveTaskSnapshotSHA(t.AffectedFiles, "", t.BaselineFileHashes)
+								t.BaselineMetadataHashes = extractTrackedMetadataHashes(t.AffectedFiles, t.BaselineMetadataHashes)
+							}
+						}
+					}
+				}
+			}
 
 			prevStatus := t.Status
 			snapSHA := ""
@@ -1050,7 +1143,7 @@ func (tc *tasksCoordinator) updateTask(
 					return fmt.Errorf("failed to compute implementation snapshot SHA for task %s", t.ID)
 				}
 				var deltaErr error
-				if preDeltaComputed && strings.TrimSpace(t.BaselineSnapshotSHA) == preBaselineSHA {
+				if !affectedMutated && preDeltaComputed && strings.TrimSpace(t.BaselineSnapshotSHA) == preBaselineSHA {
 					hasBaselineDelta = preHasBaselineDelta
 					deltaErr = preBaselineDeltaErr
 				} else if liveSB != nil && livePreAugSnap != nil {
@@ -4985,6 +5078,7 @@ func computeTasksRequestFingerprint(req transport.TasksRequest) string {
 		AffectedFiles:              emptyToNil(req.AffectedFiles),
 		AcceptedSolutionKeys:       types.NormalizeStringSliceTrimmedUnique(req.AcceptedSolutionKeys),
 		SourceOpportunityID:        strings.TrimSpace(req.SourceOpportunityID),
+		ObjectiveGrantID:           strings.TrimSpace(req.ObjectiveGrantID),
 		RecommendationBucket:       normBucket,
 		OptionalProductOpportunity: req.OptionalProductOpportunity,
 		VerificationMode:           types.TaskVerificationMode(strings.ToLower(strings.TrimSpace(string(req.VerificationMode)))),
@@ -5013,9 +5107,150 @@ type resolvedOpportunitySource struct {
 
 type resolvedTaskLineage struct {
 	TaskOriginClass            string
+	ObjectiveGrantID           string
+	ObjectiveSummary           string
+	UserSelectedOpportunity    bool
 	RecommendationBucket       types.RecommendationBucket
 	OptionalProductOpportunity bool
 	OriginScopeFiles           []string
+}
+
+func grantAllowsAudit(grant *types.ObjectiveGrantRecord, auditID string) bool {
+	if grant == nil {
+		return false
+	}
+	aid := strings.TrimSpace(auditID)
+	if aid == "" {
+		return false
+	}
+	return grant.DefaultAuditID == aid || slices.Contains(grant.AllowedAuditIDs, aid)
+}
+
+func grantAllowsCallerSession(grant *types.ObjectiveGrantRecord, callerSessionID string) bool {
+	if grant == nil {
+		return false
+	}
+	grantSess := strings.TrimSpace(grant.HostSessionID)
+	if grantSess == "" {
+		return true
+	}
+	callerSess := strings.TrimSpace(callerSessionID)
+	return callerSess != "" && callerSess == grantSess
+}
+
+func grantSelectsOpportunity(grant *types.ObjectiveGrantRecord, rawOppIDs ...string) bool {
+	if grant == nil || len(grant.SelectedOpportunityIDs) == 0 {
+		return false
+	}
+	for _, raw := range rawOppIDs {
+		cand := canonicalOpportunityID(raw)
+		if cand == "" {
+			continue
+		}
+		for _, sel := range grant.SelectedOpportunityIDs {
+			if canonicalOpportunityID(sel) == cand {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func affectedFilesWithinGrantScope(paths, grantAllowedScopePaths []string) bool {
+	if len(grantAllowedScopePaths) == 0 {
+		return true
+	}
+	for _, p := range paths {
+		if !config.MatchAllowedScopePaths(p, grantAllowedScopePaths) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizedAffectedFilesEqual(a, b []string) bool {
+	return slices.Equal(normalizeApprovalScopeFiles(a), normalizeApprovalScopeFiles(b))
+}
+
+func normalizeExistingAffectedFiles(existing []string, canonWS string) []string {
+	if len(existing) == 0 {
+		return nil
+	}
+	norm, err := normalizeTaskAffectedFiles(existing, canonWS)
+	if err != nil {
+		return normalizeApprovalScopeFiles(existing)
+	}
+	return norm
+}
+
+func findExpandedAffectedFiles(normRequested, existing []string, canonWS string) []string {
+	if len(normRequested) == 0 {
+		return nil
+	}
+	normExisting := normalizeExistingAffectedFiles(existing, canonWS)
+	existingSet := make(map[string]struct{}, len(normExisting))
+	for _, p := range normExisting {
+		existingSet[p] = struct{}{}
+	}
+	var expanded []string
+	for _, p := range normRequested {
+		if _, ok := existingSet[p]; !ok {
+			expanded = append(expanded, p)
+		}
+	}
+	return expanded
+}
+
+func resolveAuthorizedObjectiveGrantWithStore(
+	execLease *session.ExecutionLeaseStore,
+	wsHash, auditID, explicitGrantID, callerSessionID string,
+	now time.Time,
+) (*types.ObjectiveGrantRecord, error) {
+	wsHash = strings.TrimSpace(wsHash)
+	auditID = strings.TrimSpace(auditID)
+	explicitGrantID = strings.TrimSpace(explicitGrantID)
+	callerSessionID = strings.TrimSpace(callerSessionID)
+
+	if execLease == nil || wsHash == "" || auditID == "" {
+		if explicitGrantID != "" {
+			return nil, fmt.Errorf("%w: cannot verify objective grant %q without workspace, audit, and lease store", session.ErrInvalidObjectiveGrant, explicitGrantID)
+		}
+		return nil, nil
+	}
+
+	// Audit IDs are selectors, never caller authentication.
+	if explicitGrantID != "" {
+		grant, err := execLease.LoadObjectiveGrantArtifactFree(explicitGrantID)
+		if err != nil {
+			return nil, fmt.Errorf("load objective grant %q: %w", explicitGrantID, err)
+		}
+		if err := session.VerifyObjectiveGrantRecord(grant, wsHash, now); err != nil {
+			return nil, err
+		}
+		if !grantAllowsAudit(grant, auditID) {
+			return nil, fmt.Errorf("%w: objective grant %s does not authorize audit %s", session.ErrInvalidObjectiveGrant, grant.GrantID, auditID)
+		}
+		if !grantAllowsCallerSession(grant, callerSessionID) {
+			return nil, fmt.Errorf("%w: objective grant %s is bound to host session %q and cannot be used by caller session %q", session.ErrInvalidObjectiveGrant, grant.GrantID, grant.HostSessionID, callerSessionID)
+		}
+		return grant, nil
+	}
+
+	// Implicit lookup is strictly scoped to (wsHash, auditID): NEVER auto-bind an unrelated audit's grant.
+	grant, err := execLease.FindObjectiveGrantByAuditIDArtifactFree(wsHash, auditID, now)
+	if err != nil {
+		return nil, err
+	}
+	if grant == nil {
+		return nil, nil
+	}
+	if !grantAllowsAudit(grant, auditID) {
+		return nil, nil
+	}
+	if !grantAllowsCallerSession(grant, callerSessionID) {
+		return nil, nil
+	}
+	return grant, nil
 }
 
 func isOptionalRecommendationBucket(b types.RecommendationBucket) bool {
@@ -5355,6 +5590,7 @@ func resolveTaskOriginLineage(
 	resolvedFindingIDs []string,
 	linkedDec *types.DecisionRecord,
 	oppSource resolvedOpportunitySource,
+	boundGrant *types.ObjectiveGrantRecord,
 	st *persistence.CollabState,
 ) resolvedTaskLineage {
 	findingScope, findingOptional := extractFindingScopeFiles(resolvedFindingIDs, st)
@@ -5386,9 +5622,11 @@ func resolveTaskOriginLineage(
 		}
 	}
 
-	// F-001 Strictest-restriction-wins: any caller or authoritative server-resolved optional
-	// product/speculative signal forces TaskOriginOptionalProductOpportunity + OptionalProductOpportunity=true
-	// independently of finding validation state.
+	hasSourceOpp := strings.TrimSpace(req.SourceOpportunityID) != ""
+	grantCoversAffected := boundGrant != nil && affectedFilesWithinGrantScope(normAffected, boundGrant.AllowedScopePaths)
+	grantSelectedOpp := hasSourceOpp && grantCoversAffected && grantSelectsOpportunity(boundGrant, req.SourceOpportunityID, oppSource.CanonicalID)
+
+	// 1. Optional product/speculative classification (Phase 9 F-001, Phase 10 single-step user selection).
 	if req.OptionalProductOpportunity ||
 		isOptionalRecommendationBucket(req.RecommendationBucket) ||
 		(oppSource.Found && isOptionalRecommendationBucket(oppSource.Bucket)) ||
@@ -5403,6 +5641,20 @@ func resolveTaskOriginLineage(
 				effectiveBucket = types.BucketProductOpportunity
 			}
 		}
+		// Single-step user selection: an explicit user objective grant selecting this canonical
+		// opportunity within grant scope upgrades cleanly to user_authorized_request with zero
+		// redundant second approval while preserving SourceOpportunityID & RecommendationBucket.
+		if grantSelectedOpp {
+			return resolvedTaskLineage{
+				TaskOriginClass:            types.TaskOriginUserAuthorizedRequest,
+				ObjectiveGrantID:           boundGrant.GrantID,
+				ObjectiveSummary:           boundGrant.ObjectiveSummary,
+				UserSelectedOpportunity:    true,
+				RecommendationBucket:       effectiveBucket,
+				OptionalProductOpportunity: false,
+				OriginScopeFiles:           slices.Clone(boundGrant.AllowedScopePaths),
+			}
+		}
 		originScope := unionSortedScopeFiles(oppSource.ScopeFiles, findingScope, decisionScope)
 		if len(originScope) == 0 {
 			originScope = unionSortedScopeFiles(normAffected)
@@ -5415,8 +5667,20 @@ func resolveTaskOriginLineage(
 		}
 	}
 
-	// Unresolved or stale SourceOpportunityID fails safe to unclassified_agent.
-	if strings.TrimSpace(req.SourceOpportunityID) != "" && !oppSource.Found {
+	// Unresolved or stale SourceOpportunityID fails safe to unclassified_agent unless explicitly
+	// selected by a valid bound user objective grant within scope.
+	if hasSourceOpp && !oppSource.Found {
+		if grantSelectedOpp {
+			return resolvedTaskLineage{
+				TaskOriginClass:            types.TaskOriginUserAuthorizedRequest,
+				ObjectiveGrantID:           boundGrant.GrantID,
+				ObjectiveSummary:           boundGrant.ObjectiveSummary,
+				UserSelectedOpportunity:    true,
+				RecommendationBucket:       effectiveBucket,
+				OptionalProductOpportunity: false,
+				OriginScopeFiles:           slices.Clone(boundGrant.AllowedScopePaths),
+			}
+		}
 		return resolvedTaskLineage{
 			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
 			RecommendationBucket: effectiveBucket,
@@ -5433,16 +5697,11 @@ func resolveTaskOriginLineage(
 		}
 	}
 
+	// 2. Existing verified_finding and accepted_decision lineage within scope -> preserved unchanged.
 	// Resolved non-optional opportunity scope check when caller provided SourceOpportunityID.
-	if oppSource.Found && len(oppSource.ScopeFiles) > 0 && !affectedFilesWithinOriginScope(normAffected, oppSource.ScopeFiles) {
-		return resolvedTaskLineage{
-			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
-			RecommendationBucket: effectiveBucket,
-			OriginScopeFiles:     oppSource.ScopeFiles,
-		}
-	}
+	oppScopeBlocked := oppSource.Found && len(oppSource.ScopeFiles) > 0 && !affectedFilesWithinOriginScope(normAffected, oppSource.ScopeFiles)
 
-	if len(resolvedFindingIDs) > 0 && allFindingsVerified {
+	if !oppScopeBlocked && len(resolvedFindingIDs) > 0 && allFindingsVerified {
 		combinedScope := unionSortedScopeFiles(findingScope, decisionScope, oppSource.ScopeFiles)
 		if affectedFilesWithinOriginScope(normAffected, combinedScope) {
 			return resolvedTaskLineage{
@@ -5451,14 +5710,9 @@ func resolveTaskOriginLineage(
 				OriginScopeFiles:     combinedScope,
 			}
 		}
-		return resolvedTaskLineage{
-			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
-			RecommendationBucket: effectiveBucket,
-			OriginScopeFiles:     combinedScope,
-		}
 	}
 
-	if decisionVerifiedAccepted {
+	if !oppScopeBlocked && decisionVerifiedAccepted {
 		combinedScope := unionSortedScopeFiles(decisionScope, oppSource.ScopeFiles)
 		if affectedFilesWithinOriginScope(normAffected, combinedScope) {
 			return resolvedTaskLineage{
@@ -5467,16 +5721,26 @@ func resolveTaskOriginLineage(
 				OriginScopeFiles:     combinedScope,
 			}
 		}
+	}
+
+	// 3. Valid bound ObjectiveGrantRecord within AllowedScopePaths -> user_authorized_request.
+	if grantCoversAffected {
 		return resolvedTaskLineage{
-			TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
-			RecommendationBucket: effectiveBucket,
-			OriginScopeFiles:     combinedScope,
+			TaskOriginClass:            types.TaskOriginUserAuthorizedRequest,
+			ObjectiveGrantID:           boundGrant.GrantID,
+			ObjectiveSummary:           boundGrant.ObjectiveSummary,
+			UserSelectedOpportunity:    grantSelectedOpp,
+			RecommendationBucket:       effectiveBucket,
+			OptionalProductOpportunity: false,
+			OriginScopeFiles:           slices.Clone(boundGrant.AllowedScopePaths),
 		}
 	}
 
+	// 4. Fail-closed safe fallback -> unclassified_agent.
+	fallbackScope := unionSortedScopeFiles(oppSource.ScopeFiles, findingScope, decisionScope)
 	return resolvedTaskLineage{
 		TaskOriginClass:      types.TaskOriginUnclassifiedAgent,
 		RecommendationBucket: effectiveBucket,
-		OriginScopeFiles:     unionSortedScopeFiles(oppSource.ScopeFiles),
+		OriginScopeFiles:     fallbackScope,
 	}
 }

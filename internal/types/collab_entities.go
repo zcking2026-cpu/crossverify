@@ -324,10 +324,11 @@ type TaskWorkflowCoordination struct {
 	PerTaskGuidance  map[string]TaskActionGuidance `json:"per_task_guidance,omitempty"`
 }
 
-// TaskOriginClass constants classify the provenance of an ImprovementTask (Phase 9).
+// TaskOriginClass constants classify the provenance of an ImprovementTask (Phase 9 / Phase 10).
 const (
 	TaskOriginVerifiedFinding            = "verified_finding"
 	TaskOriginAcceptedDecision           = "accepted_decision"
+	TaskOriginUserAuthorizedRequest      = "user_authorized_request"
 	TaskOriginOptionalProductOpportunity = "optional_product_opportunity"
 	TaskOriginUnclassifiedAgent          = "unclassified_agent"
 )
@@ -344,7 +345,10 @@ type ImprovementTask struct {
 	DependsOnTaskIDs                 []string                    `json:"depends_on_task_ids,omitempty"`
 	AffectedFiles                    []string                    `json:"affected_files,omitempty"`
 	AcceptedSolutionKeys             []string                    `json:"accepted_solution_keys,omitempty"`
-	TaskOriginClass                  string                      `json:"task_origin_class,omitempty"` // "verified_finding" | "accepted_decision" | "optional_product_opportunity" | "unclassified_agent"
+	TaskOriginClass                  string                      `json:"task_origin_class,omitempty"` // "verified_finding" | "accepted_decision" | "user_authorized_request" | "optional_product_opportunity" | "unclassified_agent"
+	ObjectiveGrantID                 string                      `json:"objective_grant_id,omitempty"`
+	ObjectiveSummary                 string                      `json:"objective_summary,omitempty"`
+	UserSelectedOpportunity          bool                        `json:"user_selected_opportunity,omitempty"`
 	SourceOpportunityID              string                      `json:"source_opportunity_id,omitempty"`
 	RecommendationBucket             RecommendationBucket        `json:"recommendation_bucket,omitempty"`
 	OptionalProductOpportunity       bool                        `json:"optional_product_opportunity,omitempty"`
@@ -620,4 +624,31 @@ type WorkspaceExecutionLease struct {
 	AcquiredAt         time.Time                     `json:"acquired_at"`
 	HeartbeatAt        time.Time                     `json:"heartbeat_at"`
 	LeaseTTLSeconds    int                           `json:"lease_ttl_seconds"`
+}
+
+// ObjectiveGrantSchemaVersion identifies the on-disk schema version of ObjectiveGrantRecord (Phase 10).
+const ObjectiveGrantSchemaVersion = "objective_grant_v1"
+
+// ObjectiveGrantRecord records a trusted, container- and session-bound user objective grant
+// authorizing ordinary scoped task work without repeated per-task approval (Phase 10, W1).
+type ObjectiveGrantRecord struct {
+	SchemaVersion          string     `json:"schema_version"`
+	GrantID                string     `json:"grant_id"`
+	DefaultAuditID         string     `json:"default_audit_id"`
+	AllowedAuditIDs        []string   `json:"allowed_audit_ids,omitempty"`
+	HostSessionID          string     `json:"host_session_id,omitempty"`
+	WorkspaceHash          string     `json:"workspace_hash"`
+	WorkspacePath          string     `json:"workspace_path"`
+	ObjectiveSummary       string     `json:"objective_summary"`
+	PromptDigest           string     `json:"prompt_digest"`
+	AllowedScopePaths      []string   `json:"allowed_scope_paths,omitempty"`
+	SelectedOpportunityIDs []string   `json:"selected_opportunity_ids,omitempty"`
+	IssuedBy               string     `json:"issued_by"`   // host_authenticated_launcher | operator_tty
+	HostFormat             string     `json:"host_format"` // antigravity | claude | codex | tty
+	IssuedAt               time.Time  `json:"issued_at"`
+	ExpiresAt              time.Time  `json:"expires_at"`
+	Revoked                bool       `json:"revoked,omitempty"`
+	RevokedAt              *time.Time `json:"revoked_at,omitempty"`
+	RevokeReason           string     `json:"revoke_reason,omitempty"`
+	RecordDigest           string     `json:"record_digest"`
 }

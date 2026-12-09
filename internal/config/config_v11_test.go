@@ -4,6 +4,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -245,5 +247,158 @@ func TestPhase9DeepImproveDefaultAndHumanEvalOperatorStateDir(t *testing.T) {
 	// RawConfig must remain unmutated after Resolve.
 	if rawLoaded.Defaults.HumanEvalOperatorStateDir != "  ${CV_TEST_HUMAN_EVAL_DIR}  " {
 		t.Fatalf("Resolve mutated RawConfig.Defaults.HumanEvalOperatorStateDir: got %q", rawLoaded.Defaults.HumanEvalOperatorStateDir)
+	}
+}
+
+func TestPhase10AutoReviewConfigDefaultsValidationAndRoundTrip(t *testing.T) {
+	// 1. DefaultAutoReviewConfig and legacy omitted YAML preserve Enabled=nil -> false.
+	defAR := DefaultAutoReviewConfig()
+	if defAR.Enabled != nil || defAR.EffectiveAutoReviewEnabled() {
+		t.Fatalf("DefaultAutoReviewConfig().Enabled = %v, want nil / false", defAR.Enabled)
+	}
+	if defAR.EffectiveDebounceSeconds() != 15 ||
+		defAR.MinChangedLines != 10 ||
+		defAR.MaxReviewers != 2 ||
+		defAR.MaxDiffBytes != 49152 ||
+		defAR.MaxBudgetUSDPerReview != 0.15 ||
+		defAR.EffectiveHookWaitSeconds() != 8 ||
+		defAR.MaxConcurrentWorkspaces != 3 {
+		t.Fatalf("unexpected DefaultAutoReviewConfig: %+v", defAR)
+	}
+
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "legacy_no_autoreview.yaml")
+	if err := os.WriteFile(legacyPath, []byte("defaults:\n  max_rounds: 3\n"), 0o600); err != nil {
+		t.Fatalf("write legacy: %v", err)
+	}
+	legacyCfg, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if legacyCfg.AutoReview.Enabled != nil || legacyCfg.AutoReview.EffectiveAutoReviewEnabled() {
+		t.Fatalf("omitted auto_review.enabled must decode nil/false, got %+v", legacyCfg.AutoReview)
+	}
+	resolvedAR := legacyCfg.AutoReview.ResolveAutoReviewConfig()
+	if resolvedAR.EffectiveAutoReviewEnabled() ||
+		resolvedAR.EffectiveDebounceSeconds() != 15 ||
+		resolvedAR.MinChangedLines != 10 ||
+		resolvedAR.MaxReviewers != 2 ||
+		resolvedAR.MaxDiffBytes != 49152 ||
+		resolvedAR.MaxBudgetUSDPerReview != 0.15 ||
+		resolvedAR.EffectiveHookWaitSeconds() != 8 ||
+		resolvedAR.MaxConcurrentWorkspaces != 3 {
+		t.Fatalf("unexpected ResolveAutoReviewConfig defaults: %+v", resolvedAR)
+	}
+
+	// 2. Explicit false and explicit 0 for pointer fields survive Save -> LoadRaw -> Resolve -> ResolveAutoReviewConfig.
+	explicitPath := filepath.Join(dir, "explicit_autoreview.yaml")
+	rawOrig := &RawConfig{
+		AutoReview: AutoReviewConfig{
+			Enabled:                 BoolPtr(false),
+			DebounceSeconds:         IntPtr(0),
+			MinChangedLines:         5,
+			MaxReviewers:            1,
+			MaxDiffBytes:            8192,
+			MaxBudgetUSDPerReview:   0.25,
+			HookWaitSeconds:         IntPtr(0),
+			ExcludeGlobs:            []string{"  vendor/** ", "dist/"},
+			MaxConcurrentWorkspaces: 4,
+		},
+	}
+	if err := Save(explicitPath, rawOrig); err != nil {
+		t.Fatalf("Save explicit auto_review: %v", err)
+	}
+	rawLoaded, err := LoadRaw(explicitPath)
+	if err != nil {
+		t.Fatalf("LoadRaw explicit auto_review: %v", err)
+	}
+	cfgLoaded, _, err := rawLoaded.Resolve()
+	if err != nil {
+		t.Fatalf("Resolve explicit auto_review: %v", err)
+	}
+	if cfgLoaded.AutoReview.Enabled == nil || *cfgLoaded.AutoReview.Enabled ||
+		cfgLoaded.AutoReview.DebounceSeconds == nil || *cfgLoaded.AutoReview.DebounceSeconds != 0 ||
+		cfgLoaded.AutoReview.HookWaitSeconds == nil || *cfgLoaded.AutoReview.HookWaitSeconds != 0 ||
+		!reflect.DeepEqual(cfgLoaded.AutoReview.ExcludeGlobs, []string{"vendor/**", "dist/"}) {
+		t.Fatalf("unexpected resolved explicit auto_review: %+v", cfgLoaded.AutoReview)
+	}
+	effAR := cfgLoaded.AutoReview.ResolveAutoReviewConfig()
+	if effAR.EffectiveAutoReviewEnabled() ||
+		effAR.EffectiveDebounceSeconds() != 0 ||
+		effAR.EffectiveHookWaitSeconds() != 0 ||
+		effAR.MinChangedLines != 5 ||
+		effAR.MaxReviewers != 1 ||
+		effAR.MaxDiffBytes != 8192 ||
+		effAR.MaxBudgetUSDPerReview != 0.25 ||
+		effAR.MaxConcurrentWorkspaces != 4 {
+		t.Fatalf("ResolveAutoReviewConfig clobbered explicit overrides: %+v", effAR)
+	}
+
+	// Verify deep-clone isolation from RawConfig.
+	*cfgLoaded.AutoReview.Enabled = true
+	*cfgLoaded.AutoReview.DebounceSeconds = 99
+	*cfgLoaded.AutoReview.HookWaitSeconds = 20
+	cfgLoaded.AutoReview.ExcludeGlobs[0] = "mut/**"
+	if *rawLoaded.AutoReview.Enabled ||
+		*rawLoaded.AutoReview.DebounceSeconds != 0 ||
+		*rawLoaded.AutoReview.HookWaitSeconds != 0 ||
+		rawLoaded.AutoReview.ExcludeGlobs[0] != "  vendor/** " {
+		t.Fatalf("mutating resolved AutoReview mutated RawConfig: %+v", rawLoaded.AutoReview)
+	}
+
+	// 3. Strict YAML unknown key rejection on auto_review.
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"misspelled_key", "auto_review:\n  enable: true\n", `unknown configuration key "enable"`},
+		{"scalar_node", "auto_review: true\n", "expected a YAML mapping"},
+		{"merge_unknown", "x: &bad\n  max_reviewer: 2\nauto_review:\n  <<: *bad\n", `unknown configuration key "max_reviewer"`},
+	} {
+		p := filepath.Join(dir, "ar_"+tc.name+".yaml")
+		if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", tc.name, err)
+		}
+		if _, err := LoadRaw(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("LoadRaw(%s) err = %v, want substring %q", tc.name, err, tc.wantErr)
+		}
+	}
+
+	// 4. Bounds validation for every AutoReviewConfig field.
+	badARs := []struct {
+		name string
+		ar   AutoReviewConfig
+	}{
+		{"debounce_negative", AutoReviewConfig{DebounceSeconds: IntPtr(-1)}},
+		{"debounce_too_high", AutoReviewConfig{DebounceSeconds: IntPtr(301)}},
+		{"min_lines_negative", AutoReviewConfig{MinChangedLines: -5}},
+		{"min_lines_too_high", AutoReviewConfig{MinChangedLines: 10001}},
+		{"max_reviewers_negative", AutoReviewConfig{MaxReviewers: -1}},
+		{"max_reviewers_too_high", AutoReviewConfig{MaxReviewers: 3}},
+		{"max_diff_too_low", AutoReviewConfig{MaxDiffBytes: 4095}},
+		{"max_diff_too_high", AutoReviewConfig{MaxDiffBytes: 131073}},
+		{"budget_negative", AutoReviewConfig{MaxBudgetUSDPerReview: -0.01}},
+		{"budget_too_high", AutoReviewConfig{MaxBudgetUSDPerReview: 10.01}},
+		{"budget_nan", AutoReviewConfig{MaxBudgetUSDPerReview: math.NaN()}},
+		{"budget_inf", AutoReviewConfig{MaxBudgetUSDPerReview: math.Inf(1)}},
+		{"hook_wait_negative", AutoReviewConfig{HookWaitSeconds: IntPtr(-1)}},
+		{"hook_wait_too_high", AutoReviewConfig{HookWaitSeconds: IntPtr(31)}},
+		{"max_concurrent_negative", AutoReviewConfig{MaxConcurrentWorkspaces: -1}},
+		{"max_concurrent_too_high", AutoReviewConfig{MaxConcurrentWorkspaces: 9}},
+		{"exclude_empty", AutoReviewConfig{ExcludeGlobs: []string{"  "}}},
+		{"exclude_traversal", AutoReviewConfig{ExcludeGlobs: []string{"../out"}}},
+		{"exclude_abs", AutoReviewConfig{ExcludeGlobs: []string{"/etc/**"}}},
+		{"exclude_bad_glob", AutoReviewConfig{ExcludeGlobs: []string{"dist/["}}},
+	}
+	for _, tc := range badARs {
+		if err := ValidateAutoReview(&tc.ar); err == nil {
+			t.Fatalf("ValidateAutoReview(%s): expected error, got nil", tc.name)
+		}
+		cfg := DefaultConfig()
+		cfg.AutoReview = tc.ar
+		if err := Validate(cfg); err == nil {
+			t.Fatalf("Validate(AutoReview %s): expected error, got nil", tc.name)
+		}
 	}
 }

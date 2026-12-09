@@ -146,9 +146,15 @@ type Service struct {
 	baselineStore  *session.BaselineStore
 	idempStore     *session.IdempotencyStore
 	profileStore   *session.ProfileStore
-	knowledgeStore *session.KnowledgeStore
-	execLeaseStore *session.ExecutionLeaseStore
-	engines        *engine.Registry
+	knowledgeStore   *session.KnowledgeStore
+	execLeaseStore   *session.ExecutionLeaseStore
+	autoReviewStore  *session.AutoReviewStore
+	publicationStore *session.PublicationStore
+	sessionsDir      string
+	engines          *engine.Registry
+
+	callerSessionMu sync.RWMutex
+	callerSessionID string
 
 	locks       *session.KeyedMutex
 	jobs        *jobManager
@@ -180,6 +186,8 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 	profileStore := session.NewProfileStore(sessionsDir)
 	knowledgeStore := session.NewKnowledgeStore(sessionsDir)
 	execLeaseStore := session.NewExecutionLeaseStore(sessionsDir)
+	autoReviewStore := session.NewAutoReviewStore(sessionsDir)
+	publicationStore := session.NewPublicationStore(sessionsDir)
 	locks := session.NewKeyedMutex()
 	jobs := newJobManagerWithStore(store)
 	seams := &orchestratorTestSeams{}
@@ -244,6 +252,9 @@ func New(cfg *config.Config, store *session.Store, engines *engine.Registry, pro
 		profileStore:          profileStore,
 		knowledgeStore:        knowledgeStore,
 		execLeaseStore:        execLeaseStore,
+		autoReviewStore:       autoReviewStore,
+		publicationStore:      publicationStore,
+		sessionsDir:           sessionsDir,
 		engines:               engines,
 		locks:                 locks,
 		jobs:                  jobs,
@@ -1031,4 +1042,52 @@ func (s *Service) ListModelsWithRequest(ctx context.Context, req transport.Model
 		})
 	}
 	return out, nil
+}
+
+// AutoReviewStore exposes the workspace-external durable automatic local review store.
+func (s *Service) AutoReviewStore() *session.AutoReviewStore {
+	if s == nil {
+		return nil
+	}
+	return s.autoReviewStore
+}
+
+// PublicationStore exposes the workspace-external durable publication validation/history store.
+func (s *Service) PublicationStore() *session.PublicationStore {
+	if s == nil {
+		return nil
+	}
+	return s.publicationStore
+}
+
+// SessionsDir returns the configured CrossVerify sessions directory outside any target workspace.
+func (s *Service) SessionsDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.sessionsDir
+}
+
+// SetCallerSessionID binds a server-observed caller host session identifier to this Service instance
+// (e.g. from MCP initialize / host launch environment) for container-bound objective grant checks.
+func (s *Service) SetCallerSessionID(id string) {
+	if s == nil {
+		return
+	}
+	s.callerSessionMu.Lock()
+	s.callerSessionID = strings.TrimSpace(id)
+	s.callerSessionMu.Unlock()
+	if s.tasks != nil {
+		s.tasks.setCallerSessionID(strings.TrimSpace(id))
+	}
+}
+
+// CallerSessionID returns the server-observed caller host session identifier bound to this Service.
+func (s *Service) CallerSessionID() string {
+	if s == nil {
+		return ""
+	}
+	s.callerSessionMu.RLock()
+	defer s.callerSessionMu.RUnlock()
+	return s.callerSessionID
 }

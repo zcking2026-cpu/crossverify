@@ -89,28 +89,29 @@ func printUsage(w io.Writer) {
 	writeRedactedf(w, `crossverify %s — Multi-Model AI Software Engineering Intelligence Platform (MCP + CLI)
 
 Usage:
-  crossverify init [flags]                Initialize a fresh config.yaml with git_policy and autonomy defaults
+  crossverify init [flags]                Initialize config.yaml or non-destructively authorize a workspace (--workspace)
+  crossverify authorize [flags]           Interactive TTY scoped objective authorization (--objective, --status, --revoke)
+  crossverify review [flags]              Run explicit budgeted local multi-model review on live workspace changes
+  crossverify publish [flags]             Opt-in feature-branch materialized validation, commit, and single-ref push
   crossverify mcp                         Run Stdio MCP server (for Antigravity, Codex, Claude Desktop)
-  crossverify project <sync|invalidate|query|understand|discover|impact> [flags]  Read-only project intelligence & knowledge graph
+  crossverify project <sync|invalidate|query|understand|discover|impact|improve|review|workflow-status> [flags]  Read-only project intelligence & observational views
   crossverify audit [flags]               Run a 3-stage verification audit from the terminal
   crossverify reverify [flags]            Continue an existing audit session for re-verification
-  crossverify status --id <id> [flags]    Inspect status/report of an audit session
+  crossverify status [--workspace <dir>|--id <id>] [flags]  Consolidated workspace workflow status or single-audit status
   crossverify decisions --id <id> [flags] List advisory decision records for an audit session
   crossverify findings --id <id> [flags]  Inspect enriched findings or replay integrity for an audit session
   crossverify tasks [list|approve|confirm|rollback] [flags]  List, approve, confirm, or roll back improvement tasks
   crossverify models [flags]              List configured models, cross-family eligibility, and provider health
-  crossverify approve --id <id> --reason "..."  Human-only interactive terminal sign-off for an audit
+  crossverify approve --id <id> --reason "..."  Human-only interactive TTY sign-off for gated/protected-branch Git delivery
   crossverify override init [--rotate]    Initialize or rotate human override passphrase (TTY only)
   crossverify override --action <commit|push|merge> --reason "..." [flags]  Issue short-lived human override token (TTY only)
   crossverify override revoke --id <id>   Revoke an issued human override token (TTY only)
   crossverify cancel --id <id> [flags]    Cancel a running audit session
   crossverify gc [flags]                  Run 4-root pinned session garbage collection and crash-safe archival
   crossverify eval [flags]                Run deterministic engineering quality & release-gate benchmarks (12 dimensions)
-  crossverify doctor [flags]              Verify config, provider connectivity, and configured models
+  crossverify doctor [flags]              Verify config, provider connectivity, policy, host capabilities, and configured models
   crossverify trust add <workspace_path>  Trust .crossverify.yaml verify_commands for a workspace
-  crossverify hook pre-tool [--format <auto|antigravity|claude|codex>]  PreToolUse commit/push/merge gate (Antigravity / Codex / Claude Code)
-  crossverify hook git-pre-commit [dir]   Universal Git pre-commit hook check
-  crossverify hook git-pre-push [dir]     Universal Git pre-push hook check
+  crossverify hook <pre-tool|user-prompt|pre-invocation|post-tool|stop|auto-review-worker|install|git-pre-commit|git-pre-push>  Host lifecycle & Git hooks
   crossverify --help | --version
 `, Version)
 }
@@ -134,7 +135,13 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		writeRedactedf(stdout, "crossverify %s\n", Version)
 		return 0
 	case "init":
-		return runInit(rest, stdout, stderr)
+		return runInit(ctx, rest, stdin, stdout, stderr)
+	case "authorize":
+		return runAuthorize(ctx, rest, stdin, stdout, stderr)
+	case "review":
+		return runReview(ctx, rest, stdout, stderr)
+	case "publish":
+		return runPublish(ctx, rest, stdout, stderr)
 	case "mcp", "--stdio":
 		return runMCP(ctx, stdin, stdout, stderr)
 	case "project":
@@ -146,7 +153,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "trust":
 		return runTrust(rest, stdout, stderr)
 	case "hook":
-		return runHook(rest, stdin, stdout, stderr)
+		return runHook(ctx, rest, stdin, stdout, stderr)
 	case "audit":
 		return runAudit(ctx, rest, stdout, stderr)
 	case "reverify":
@@ -215,6 +222,10 @@ func parseFlagSetRedacted(fs *flag.FlagSet, args []string, stderr io.Writer) err
 }
 
 func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runMCPWithEnv(ctx, stdin, stdout, stderr, os.Getenv)
+}
+
+func runMCPWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	_, svc, warnings, err := buildServiceLazyWithWarnings(config.DefaultConfigPath())
 	if err != nil {
 		writeRedactedErrf(stderr, "crossverify mcp init error: %v\n", err)
@@ -240,7 +251,7 @@ func runMCP(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int 
 				fallbackDash(singleLineRedacted(lease.QuarantinedReason)))
 		}
 	}
-	srv := mcp.NewServer(svc, Version)
+	srv := mcp.NewProductionServer(svc, Version, getenv)
 	if err := srv.Serve(ctx, stdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
 		writeRedactedErrf(stderr, "crossverify mcp error: %v\n", err)
 		return 1
@@ -390,6 +401,82 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 	writeRedactedf(stdout, "  Autonomy:      %s\n", autonomySummaryLine)
 	writeRedactedf(stdout, "  Autonomy info: %s\n", config.ExplainAutonomyPolicy(cfg.Autonomy))
+
+	resolvedAR := cfg.AutoReview.ResolveAutoReviewConfig()
+	writeRedactedf(stdout, "  Auto-review:   enabled=%t, debounce=%ds, min_changed_lines=%d, max_reviewers=%d, max_budget_usd=%.2f, hook_wait=%ds\n",
+		resolvedAR.EffectiveAutoReviewEnabled(),
+		resolvedAR.EffectiveDebounceSeconds(),
+		resolvedAR.MinChangedLines,
+		resolvedAR.MaxReviewers,
+		resolvedAR.MaxBudgetUSDPerReview,
+		resolvedAR.EffectiveHookWaitSeconds(),
+	)
+
+	if len(cfg.Autonomy.AuthorizedWorkspaces) == 0 {
+		if cfg.Autonomy.AllowWrites {
+			writeRedacted(stdout, "  Authorized workspaces: (global allow_writes=true)\n")
+		} else {
+			writeRedacted(stdout, "  Authorized workspaces: (none; run `crossverify init --workspace <dir>` to authorize scoped writes)\n")
+		}
+	} else {
+		wsLabels := make([]string, 0, len(cfg.Autonomy.AuthorizedWorkspaces))
+		for _, g := range cfg.Autonomy.AuthorizedWorkspaces {
+			label := strings.TrimSpace(g.WorkspacePath)
+			if label == "" {
+				label = strings.TrimSpace(g.WorkspaceHash)
+			}
+			if len(g.AllowedScopePaths) > 0 {
+				label += fmt.Sprintf(" [scope=%s]", strings.Join(g.AllowedScopePaths, ","))
+			}
+			wsLabels = append(wsLabels, label)
+		}
+		writeRedactedf(stdout, "  Authorized workspaces: %d (%s)\n", len(wsLabels), strings.Join(wsLabels, "; "))
+	}
+
+	pubRemotes := "none"
+	if len(cfg.GitPolicy.AllowedRemoteNames) > 0 {
+		pubRemotes = strings.Join(cfg.GitPolicy.AllowedRemoteNames, ",")
+	}
+	pubBranches := "none"
+	if len(cfg.GitPolicy.AllowedBranchPatterns) > 0 {
+		pubBranches = strings.Join(cfg.GitPolicy.AllowedBranchPatterns, ",")
+	}
+	writeRedactedf(stdout, "  Git publication: auto_commit_feature_branches=%t, auto_push_feature_branches=%t, allowed_remotes=[%s], allowed_branches=[%s]\n",
+		cfg.GitPolicy.AutoCommitFeatureBranches,
+		cfg.GitPolicy.AutoPushFeatureBranches,
+		pubRemotes,
+		pubBranches,
+	)
+
+	effectiveGitModeForMigration := gpModeEffective
+	if opErr == nil && denialCode == hook.DenialNone && strings.TrimSpace(effPolicy.Mode) != "" {
+		effectiveGitModeForMigration = effPolicy.Mode
+	}
+	if effectiveGitModeForMigration == config.GitPolicyModeLegacy {
+		writeRedacted(stdout, "  Migration hint: effective git_policy.mode is legacy (gates all git pushes); switch to git_policy.mode: protected so feature-branch commits/pushes proceed freely while protected branches remain guarded.\n")
+	}
+
+	writeRedacted(stdout, "  Host capabilities:\n")
+	for _, capSpec := range hook.SupportedHostCapabilities() {
+		expSuffix := ""
+		if len(capSpec.ExperimentalEvents) > 0 {
+			expSuffix = fmt.Sprintf(" | experimental=[%s]", strings.Join(capSpec.ExperimentalEvents, ","))
+		}
+		writeRedactedf(stdout, "    - %-11s verified=[%s]%s | config=%s | fallback=%s\n",
+			capSpec.DisplayName,
+			strings.Join(capSpec.VerifiedDefaultEvents, ","),
+			expSuffix,
+			capSpec.DefaultConfigPath,
+			capSpec.UnsupportedFallback,
+		)
+	}
+
+	writeRedacted(stdout, "  Approval & confirmation guide:\n")
+	writeRedacted(stdout, "    1. crossverify approve:       Protected-branch / gated Git delivery sign-off ONLY (not needed for local review or feature branches in protected mode).\n")
+	writeRedacted(stdout, "    2. crossverify tasks approve: Exceptional task authorization (unclassified_agent, optional_product_opportunity, or expanded scope; not needed for authorized user objectives).\n")
+	writeRedacted(stdout, "    3. crossverify tasks confirm: Patch-bound Step 8 confirmation for consequential edits (destructive_ops, irreversible_migrations, major_architecture_changes, external_publish_or_deploy, outside_workspace).\n")
+	writeRedacted(stdout, "    4. GitHub / remote PR review: Team merge approval on your remote Git platform (independent of CrossVerify local advisory review).\n")
+
 	for _, w := range warnings {
 		writeRedactedf(stdout, "  Config warn:   %s\n", w)
 	}
@@ -587,9 +674,9 @@ func runTrust(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		writeRedactedErr(stderr, "Usage: crossverify hook <pre-tool [--format auto|antigravity|claude|codex]|git-pre-commit [workspace_dir]|git-pre-push [workspace_dir]>\n")
+		writeRedactedErr(stderr, "Usage: crossverify hook <pre-tool|user-prompt|pre-invocation|post-tool|stop|auto-review-worker|install|git-pre-commit|git-pre-push> [flags]\n")
 		return 2
 	}
 	switch args[0] {
@@ -630,6 +717,18 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Format:           format,
 			PolicyConfigPath: opPath,
 		})
+	case "user-prompt":
+		return runHookUserPrompt(ctx, args[1:], stdin, stdout, stderr)
+	case "pre-invocation":
+		return runHookPreInvocation(ctx, args[1:], stdin, stdout, stderr)
+	case "post-tool":
+		return runHookPostTool(ctx, args[1:], stdin, stdout, stderr)
+	case "stop":
+		return runHookStop(ctx, args[1:], stdin, stdout, stderr)
+	case "auto-review-worker":
+		return runHookAutoReviewWorker(ctx, args[1:], stdout, stderr)
+	case "install":
+		return runHookInstall(ctx, args[1:], stdout, stderr)
 	case "git-pre-commit":
 		ws := ""
 		if len(args) > 1 {
@@ -659,7 +758,7 @@ func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			PolicyConfigPath: opPath,
 		})
 	default:
-		writeRedactedErrf(stderr, "unknown hook mode %q (expected pre-tool, git-pre-commit, or git-pre-push)\n", args[0])
+		writeRedactedErrf(stderr, "unknown hook mode %q (expected pre-tool, user-prompt, pre-invocation, post-tool, stop, auto-review-worker, install, git-pre-commit, or git-pre-push)\n", args[0])
 		return 2
 	}
 }
@@ -2572,28 +2671,178 @@ func runTasks(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	return 0
 }
 
+// resolveDefaultWorkspaceRoot canonicalizes explicit when non-empty, or otherwise canonicalizes
+// os.Getwd() and walks upward to the nearest directory containing a .git directory or file
+// so invoking CLI commands from a nested subdirectory resolves the same Git repo root as MCP.
+func resolveDefaultWorkspaceRoot(explicit string) (string, error) {
+	trimmed := strings.TrimSpace(explicit)
+	if trimmed != "" {
+		canon, _, err := config.WorkspaceIdentity(trimmed)
+		if err != nil {
+			return "", err
+		}
+		return canon, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve working directory: %w", err)
+	}
+	canonCWD, _, err := config.WorkspaceIdentity(cwd)
+	if err != nil {
+		return "", err
+	}
+	cur := filepath.FromSlash(canonCWD)
+	for {
+		if _, statErr := os.Lstat(filepath.Join(cur, ".git")); statErr == nil {
+			if canonRoot, _, idErr := config.WorkspaceIdentity(cur); idErr == nil {
+				return canonRoot, nil
+			}
+			return canonCWD, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return canonCWD, nil
+}
+
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	id := fs.String("id", "", "Audit ID")
-	wait := fs.Int("wait", 0, "Seconds to wait if running (0-50)")
+	id := fs.String("id", "", "Audit ID (omit for consolidated workspace workflow status)")
+	wait := fs.Int("wait", 0, "Seconds to wait if running (0-50; used with --id)")
+	var workspaceFlag string
+	fs.StringVar(&workspaceFlag, "workspace", "", "Target workspace directory (defaults to Git repo root / working directory)")
+	fs.StringVar(&workspaceFlag, "w", "", "Target workspace directory (shorthand)")
+	sessionsDirFlag := fs.String("sessions-dir", "", "Optional sessions directory override (defaults to CROSSVERIFY_SESSIONS_DIR or standard path)")
+	cfgPathFlag := fs.String("config", "", "Path to config.yaml (defaults to CROSSVERIFY_CONFIG or standard path)")
+	detailFlag := fs.String("detail", "", "Detail mode (full|compact)")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := parseFlagSetRedacted(fs, args, stderr); err != nil {
 		return 2
 	}
-	_, svc, warnings, err := buildServiceWithWarnings(config.DefaultConfigPath())
-	if err != nil {
-		writeRedactedErrf(stderr, "init error: %v\n", err)
-		return 1
+	if fs.NArg() > 0 {
+		writeRedactedErrf(stderr, "status error: unexpected positional arguments (%d argument(s))\n", fs.NArg())
+		return 2
 	}
-	for _, w := range warnings {
-		writeRedactedErrf(stderr, "Warning: %s\n", w)
+
+	var workspaceVisited, cfgVisited, sessionsDirVisited, detailVisited bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "workspace", "w":
+			workspaceVisited = true
+		case "config":
+			cfgVisited = true
+		case "sessions-dir":
+			sessionsDirVisited = true
+		case "detail":
+			detailVisited = true
+		}
+	})
+	if workspaceVisited && strings.TrimSpace(workspaceFlag) == "" {
+		writeRedactedErr(stderr, "status error: --workspace must not be empty\n")
+		return 2
 	}
-	resp, err := svc.GetStatus(ctx, *id, *wait, nil)
+	if cfgVisited && strings.TrimSpace(*cfgPathFlag) == "" {
+		writeRedactedErr(stderr, "status error: --config must not be empty\n")
+		return 2
+	}
+	if sessionsDirVisited && strings.TrimSpace(*sessionsDirFlag) == "" {
+		writeRedactedErr(stderr, "status error: --sessions-dir must not be empty\n")
+		return 2
+	}
+	detailNorm := strings.ToLower(strings.TrimSpace(*detailFlag))
+	if detailVisited && detailNorm != "full" && detailNorm != "compact" {
+		writeRedactedErrf(stderr, "status error: invalid --detail %q (allowed: full, compact)\n", *detailFlag)
+		return 2
+	}
+
+	// Single-audit status mode: preserve 100% existing behavior when --id is non-empty.
+	auditID := strings.TrimSpace(*id)
+	if auditID != "" {
+		cfgPath := strings.TrimSpace(*cfgPathFlag)
+		if !cfgVisited {
+			cfgPath = config.DefaultConfigPath()
+		}
+		cfg, warnings, err := config.LoadWithWarnings(cfgPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && !cfgVisited {
+				cfg = config.DefaultConfig()
+				warnings = nil
+			} else {
+				writeRedactedErrf(stderr, "init error: %v\n", err)
+				return 1
+			}
+		}
+		for _, w := range warnings {
+			writeRedactedErrf(stderr, "Warning: %s\n", w)
+		}
+		sessDir := resolveEffectiveSessionsDir(*sessionsDirFlag, sessionsDirVisited)
+		store, err := session.NewStore(sessDir)
+		if err != nil {
+			writeRedactedErrf(stderr, "init error: %v\n", err)
+			return 1
+		}
+		svc := buildServiceWithStore(cfg, store)
+		var resp *transport.AuditResponse
+		if detailVisited {
+			resp, err = svc.GetStatusWithDetail(ctx, auditID, *wait, detailNorm, nil)
+		} else {
+			resp, err = svc.GetStatus(ctx, auditID, *wait, nil)
+		}
+		if err != nil {
+			writeRedactedErrf(stderr, "status error: %v\n", err)
+			return 1
+		}
+		printAuditResult(stdout, resp, *asJSON)
+		return 0
+	}
+
+	// Consolidated 11-field workspace workflow status mode: strictly observational (zero writes, F-010/F-011).
+	wsRoot, err := resolveDefaultWorkspaceRoot(workspaceFlag)
 	if err != nil {
 		writeRedactedErrf(stderr, "status error: %v\n", err)
 		return 1
 	}
-	printAuditResult(stdout, resp, *asJSON)
+	cfgPath := strings.TrimSpace(*cfgPathFlag)
+	if !cfgVisited {
+		cfgPath = config.DefaultConfigPath()
+	}
+	cfg, warnings, err := config.LoadWithWarnings(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !cfgVisited {
+			cfg = config.DefaultConfig()
+			warnings = nil
+		} else {
+			writeRedactedErrf(stderr, "status config error: %v\n", err)
+			return 1
+		}
+	}
+	for _, w := range warnings {
+		writeRedactedErrf(stderr, "Warning: %s\n", w)
+	}
+	sessDir := resolveEffectiveSessionsDir(*sessionsDirFlag, sessionsDirVisited)
+	if err := config.ValidateNoWorkspaceStoreOverlap(wsRoot, sessDir); err != nil {
+		writeRedactedErrf(stderr, "status error: %v\n", err)
+		return 1
+	}
+	store := session.NewStoreLazy(sessDir)
+	svc := buildServiceWithStore(cfg, store)
+	status, err := svc.GetWorkspaceWorkflowStatus(ctx, wsRoot)
+	if err != nil {
+		writeRedactedErrf(stderr, "status error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(redactWorkspaceWorkflowStatusForCLI(status), "", "  ")
+		fmt.Fprintln(stdout, string(b))
+		return 0
+	}
+	printWorkspaceWorkflowStatus(stdout, status)
 	return 0
 }
 
@@ -2684,7 +2933,8 @@ func runApprove(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
-	writeRedacted(stdout, "CrossVerify Human Sign-Off\n")
+	writeRedacted(stdout, "CrossVerify Protected Git Delivery Sign-Off (CrossVerify Human Sign-Off)\n")
+	writeRedacted(stdout, "  Applies To:       Gated / protected-branch Git delivery ONLY (NOT needed for local multi-model review or ordinary feature-branch work in protected mode).\n")
 	writeRedactedf(stdout, "  Audit ID:         %s\n", preview.AuditID)
 	writeRedactedf(stdout, "  Workspace:        %s\n", preview.WorkspacePath)
 	writeRedactedf(stdout, "  Original Verdict: %s\n", preview.LatestVerdict)

@@ -1012,7 +1012,7 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	assertEnum("verify_tasks", "status", []string{"OPEN", "IN_PROGRESS", "IMPLEMENTED", "RE_REVIEW_PENDING", "VERIFIED", "REGRESSED", "DEFERRED"})
 	assertEnum("verify_tasks", "detail", []string{"compact", "full"})
 	assertEnum("verify_tasks", "autonomy_mode", []string{"advisory", "collaborative", "autonomous"})
-	for _, field := range []string{"action", "audit_id", "task_id", "title", "description", "decision_id", "verification_mode", "status", "reason", "re_review_audit_id", "detail", "idempotency_key", "attempt_id", "autonomy_mode"} {
+	for _, field := range []string{"action", "audit_id", "task_id", "title", "description", "decision_id", "objective_grant_id", "verification_mode", "status", "reason", "re_review_audit_id", "detail", "idempotency_key", "attempt_id", "autonomy_mode"} {
 		assertPropType(t, tasksProps, field, "string", "verify_tasks.properties")
 	}
 	assertPropType(t, tasksProps, "reconcile", "boolean", "verify_tasks.properties")
@@ -1081,9 +1081,9 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 		assertPropType(t, propsByTool["verify_start"], field, "boolean", "verify_start.properties")
 	}
 
-	// Phase 2 + Phase 7 additive verify_project enums, types, and bounds parity.
+	// Phase 2 + Phase 7 + Phase 10 additive verify_project enums, types, and bounds parity.
 	projectProps := propsByTool["verify_project"]
-	assertEnum("verify_project", "action", []string{"sync", "invalidate", "query", "understand", "discover", "impact", "improve"})
+	assertEnum("verify_project", "action", []string{"sync", "invalidate", "query", "understand", "discover", "impact", "improve", "review", "workflow_status"})
 	assertPropType(t, propsByTool["verify_decide"], "proposal_dispositions", "object", "verify_decide.properties")
 	assertPropType(t, propsByTool["verify_decide"], "evaluation", "object", "verify_decide.properties")
 	wantQueryKinds := make([]string, 0, len(types.AllGraphQueryKinds()))
@@ -1156,6 +1156,7 @@ func TestMCPAllFiveToolSchemasMatchContract(t *testing.T) {
 	for propName, wants := range map[string][]string{
 		"action": {
 			"sync/invalidate/query are strictly static-only",
+			"review and workflow_status are strictly observational",
 			"deep_mode/use_model",
 		},
 		"deep_mode": {
@@ -2586,5 +2587,179 @@ func TestPhase8MCPUnifiedCompactionSchemaAndRedaction(t *testing.T) {
 		if strings.Contains(redactedOut, secret) {
 			t.Fatalf("Phase 8 MCP payload leaked secret %q:\n%s", secret, redactedOut)
 		}
+	}
+}
+
+func TestMCPProductionCallerSessionBindingObjectiveGrants(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOST_FAMILY", "")
+
+	cases := []struct {
+		name               string
+		grantHostSessionID string
+		envCallerSessionID string
+		wantBoundSessionID string
+		wantExplicitAllow  bool
+	}{
+		{
+			name:               "matching_env_session_binds_session_grant",
+			grantHostSessionID: "sess_prod_mcp_01",
+			envCallerSessionID: "  sess_prod_mcp_01  ",
+			wantBoundSessionID: "sess_prod_mcp_01",
+			wantExplicitAllow:  true,
+		},
+		{
+			name:               "mismatched_env_session_rejects_session_grant",
+			grantHostSessionID: "sess_prod_mcp_01",
+			envCallerSessionID: "sess_other_mcp_02",
+			wantBoundSessionID: "sess_other_mcp_02",
+			wantExplicitAllow:  false,
+		},
+		{
+			name:               "missing_env_session_rejects_session_grant",
+			grantHostSessionID: "sess_prod_mcp_01",
+			envCallerSessionID: "",
+			wantBoundSessionID: "",
+			wantExplicitAllow:  false,
+		},
+		{
+			name:               "missing_env_session_preserves_workspace_bound_tty_grant",
+			grantHostSessionID: "",
+			envCallerSessionID: "",
+			wantBoundSessionID: "",
+			wantExplicitAllow:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(CallerSessionIDEnvVar, tc.envCallerSessionID)
+
+			ws := makeSyntheticGoRepo(t)
+			appPath := filepath.Join(ws, "app.go")
+			if err := os.WriteFile(appPath, []byte("package app\nfunc Run() string { return \"v1\" }\n"), 0o600); err != nil {
+				t.Fatalf("write app.go: %v", err)
+			}
+			canonWS, wsHash, err := config.WorkspaceIdentity(ws)
+			if err != nil {
+				t.Fatalf("WorkspaceIdentity: %v", err)
+			}
+
+			sessionsDir := filepath.Join(t.TempDir(), "mcp_f001_sessions")
+			store, err := session.NewStore(sessionsDir)
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+			const auditID = "aud_mcp_f001_session_bind"
+			now := time.Now().UTC()
+			if err := store.Save(&persistence.Session{
+				AuditID:       auditID,
+				AuditType:     types.AuditCodeDelivery,
+				WorkspacePath: canonWS,
+				Status:        types.JobCompleted,
+				LatestVerdict: types.VerdictFail,
+				TotalRounds:   1,
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			}); err != nil {
+				t.Fatalf("save audit session: %v", err)
+			}
+
+			svc := makeLazyMCPTestService(t, "http://127.0.0.1:1/v1", sessionsDir)
+			grant, err := svc.ExecutionLeaseStore().SaveObjectiveGrant(&types.ObjectiveGrantRecord{
+				DefaultAuditID:    auditID,
+				HostSessionID:     tc.grantHostSessionID,
+				WorkspaceHash:     wsHash,
+				WorkspacePath:     canonWS,
+				ObjectiveSummary:  "Update app.go under MCP stdio production caller session binding",
+				PromptDigest:      types.SHA256Hex([]byte("Update app.go under MCP stdio production caller session binding")),
+				AllowedScopePaths: []string{"app.go"},
+				IssuedBy:          "host_authenticated_launcher",
+				HostFormat:        "codex",
+				IssuedAt:          now,
+				ExpiresAt:         now.Add(2 * time.Hour),
+			})
+			if err != nil {
+				t.Fatalf("SaveObjectiveGrant: %v", err)
+			}
+
+			// Exercise the exact production binding path used by `crossverify mcp` (`runMCP`).
+			srv := NewProductionServer(svc, "2.0.0-contract", nil)
+			if got := svc.CallerSessionID(); got != tc.wantBoundSessionID {
+				t.Fatalf("CallerSessionID() = %q, want %q", got, tc.wantBoundSessionID)
+			}
+
+			h := startRawMCPHarness(t, srv)
+
+			// 1. Real MCP initialize handshake over stdio.
+			h.writeJSON(t, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "initialize",
+				"params": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"clientInfo":      map[string]any{"name": "codex", "version": "1.0"},
+				},
+			})
+			initFrame, ok := h.readFrame(t)
+			if !ok {
+				t.Fatalf("expected initialize response, got EOF")
+			}
+			if initFrame.RawID != "1" || initFrame.Raw["error"] != nil {
+				t.Fatalf("unexpected initialize frame: %+v", initFrame.Raw)
+			}
+			if got := svc.CallerSessionID(); got != tc.wantBoundSessionID {
+				t.Fatalf("initialize mutated CallerSessionID(): got %q, want %q", got, tc.wantBoundSessionID)
+			}
+
+			// 2. Explicit objective_grant_id via MCP tools/call verify_tasks(action="create").
+			explicitFrame := callMCPToolSync(t, h, 2, "verify_tasks", map[string]any{
+				"action":             "create",
+				"audit_id":           auditID,
+				"title":              "Explicit grant task over stdio MCP",
+				"objective_grant_id": grant.GrantID,
+				"affected_files":     []string{"app.go"},
+				"verification_mode":  string(types.TaskVerifyIndependentReviewOnly),
+			})
+			resExplicit, _ := explicitFrame.Raw["result"].(map[string]any)
+			isErrExplicit, _ := resExplicit["isError"].(bool)
+			if tc.wantExplicitAllow {
+				if isErrExplicit {
+					t.Fatalf("expected explicit verify_tasks(create) to succeed, got isError=true: %+v", explicitFrame.Raw)
+				}
+				resp, _ := parseTasksResp(t, explicitFrame.Raw)
+				if resp.Task == nil ||
+					resp.Task.TaskOriginClass != types.TaskOriginUserAuthorizedRequest ||
+					resp.Task.ObjectiveGrantID != grant.GrantID {
+					t.Fatalf("expected user_authorized_request bound to %s, got %+v", grant.GrantID, resp.Task)
+				}
+			} else {
+				txt := extractMCPText(t, explicitFrame.Raw)
+				if !isErrExplicit || !strings.Contains(strings.ToLower(txt), "host session") {
+					t.Fatalf("expected isError=true citing host session rejection, got isError=%v text=%q raw=%+v", isErrExplicit, txt, explicitFrame.Raw)
+				}
+			}
+
+			// 3. Implicit audit-scoped lookup (omitting objective_grant_id) over stdio MCP.
+			implicitFrame := callMCPToolSync(t, h, 3, "verify_tasks", map[string]any{
+				"action":            "create",
+				"audit_id":          auditID,
+				"title":             "Implicit grant lookup task over stdio MCP",
+				"affected_files":    []string{"app.go"},
+				"verification_mode": string(types.TaskVerifyIndependentReviewOnly),
+			})
+			impResp, _ := parseTasksResp(t, implicitFrame.Raw)
+			if impResp.Task == nil {
+				t.Fatalf("expected task in implicit verify_tasks(create) response: %+v", implicitFrame.Raw)
+			}
+			if tc.wantExplicitAllow {
+				if impResp.Task.TaskOriginClass != types.TaskOriginUserAuthorizedRequest || impResp.Task.ObjectiveGrantID != grant.GrantID {
+					t.Fatalf("expected implicit lookup to bind %s as user_authorized_request, got %+v", grant.GrantID, impResp.Task)
+				}
+			} else {
+				if impResp.Task.TaskOriginClass != types.TaskOriginUnclassifiedAgent || impResp.Task.ObjectiveGrantID != "" {
+					t.Fatalf("expected implicit lookup not to auto-bind session grant %s, got %+v", grant.GrantID, impResp.Task)
+				}
+			}
+		})
 	}
 }

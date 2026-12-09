@@ -117,3 +117,52 @@ func TestRunVerifyCommandConfinedRawOutputObserver(t *testing.T) {
 		t.Fatalf("expected capped output with nil RawOutputObserver, got len=%d", len(resNil.Output))
 	}
 }
+
+func TestSanitizeVerifyEnvStripsHookAuthSecret(t *testing.T) {
+	rawEnv := []string{
+		"PATH=/usr/bin",
+		"CROSSVERIFY_HOST_FAMILY=google",
+		"CROSSVERIFY_HOOK_AUTH_SECRET=supersecret",
+		"crossverify_hook_auth_secret=lower-supersecret",
+		"CROSSVERIFY_OVERRIDE_TOKEN=ovr_abc123",
+		"CROSSVERIFY_CALLER_SESSION_ID=sess_launcher_upper",
+		"crossverify_caller_session_id=sess_launcher_lower",
+	}
+
+	sanitized := SanitizeVerifyEnv(rawEnv)
+	for _, kv := range sanitized {
+		if strings.HasPrefix(strings.ToUpper(kv), "CROSSVERIFY_HOOK_AUTH_SECRET=") {
+			t.Fatalf("SanitizeVerifyEnv failed to strip CROSSVERIFY_HOOK_AUTH_SECRET: %v", sanitized)
+		}
+		if strings.HasPrefix(strings.ToUpper(kv), "CROSSVERIFY_OVERRIDE_TOKEN=") {
+			t.Fatalf("SanitizeVerifyEnv failed to strip CROSSVERIFY_OVERRIDE_TOKEN: %v", sanitized)
+		}
+		if strings.HasPrefix(strings.ToUpper(kv), "CROSSVERIFY_CALLER_SESSION_ID=") {
+			t.Fatalf("SanitizeVerifyEnv failed to strip CROSSVERIFY_CALLER_SESSION_ID: %v", sanitized)
+		}
+	}
+	wantKept := map[string]bool{
+		"PATH=/usr/bin":                  false,
+		"CROSSVERIFY_HOST_FAMILY=google": false,
+	}
+	for _, kv := range sanitized {
+		if _, ok := wantKept[kv]; ok {
+			wantKept[kv] = true
+		}
+	}
+	for kv, seen := range wantKept {
+		if !seen {
+			t.Fatalf("SanitizeVerifyEnv dropped benign env entry %q: got %v", kv, sanitized)
+		}
+	}
+
+	confined := buildConfinedVerifyEnv(rawEnv, "/tmp/staging")
+	for _, kv := range confined {
+		if strings.HasPrefix(strings.ToUpper(kv), "CROSSVERIFY_HOOK_AUTH_SECRET=") {
+			t.Fatalf("buildConfinedVerifyEnv failed to strip CROSSVERIFY_HOOK_AUTH_SECRET: %v", confined)
+		}
+		if strings.HasPrefix(strings.ToUpper(kv), "CROSSVERIFY_CALLER_SESSION_ID=") {
+			t.Fatalf("buildConfinedVerifyEnv failed to strip CROSSVERIFY_CALLER_SESSION_ID: %v", confined)
+		}
+	}
+}
