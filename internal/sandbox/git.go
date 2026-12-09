@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -284,6 +285,224 @@ func execHardenedGitCmd(ctx context.Context, workDir string, env []string, stdin
 	return stdout.String(), stderr.String(), code, nil
 }
 
+const defaultShadowIndexMaxBytes int64 = 64 * 1024 * 1024
+
+var shadowIndexMaxBytes = defaultShadowIndexMaxBytes
+
+// copyShadowIndexFile copies an existing regular Git index file into dst using a single open
+// file descriptor for both Stat (size, type, mtime) and content reads, preserving exact mtime
+// so Git's racy-git stat detection matches the live index bit-for-bit. Returns (false, nil)
+// without creating dst when src does not exist (unborn repo or absent candidate). Fails closed
+// on non-regular files, oversized indexes, I/O errors, or timestamp failures so the live index
+// is never passed to Git.
+func copyShadowIndexFile(src, dst string, maxBytes int64) (bool, error) {
+	linfo, lerr := os.Lstat(src)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lstat git index %q for shadow copy: %w", src, lerr)
+	}
+	if !linfo.Mode().IsRegular() {
+		return false, fmt.Errorf("git index %q is not a regular file (mode=%s)", src, linfo.Mode())
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open git index %q for shadow copy: %w", src, err)
+	}
+	defer in.Close()
+
+	info, err := in.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat open git index %q: %w", src, err)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("git index %q is not a regular file (mode=%s)", src, info.Mode())
+	}
+	if info.Size() > maxBytes {
+		return false, fmt.Errorf("git index %q exceeds shadow copy limit (%d > %d bytes)", src, info.Size(), maxBytes)
+	}
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, fmt.Errorf("create shadow git index %q: %w", dst, err)
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, maxBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(dst)
+		return false, fmt.Errorf("copy git index %q into shadow dir: %w", src, copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(dst)
+		return false, fmt.Errorf("close shadow git index %q: %w", dst, closeErr)
+	}
+	if n > maxBytes {
+		_ = os.Remove(dst)
+		return false, fmt.Errorf("git index %q grew past shadow copy limit (%d bytes)", src, maxBytes)
+	}
+	if err := os.Chtimes(dst, info.ModTime(), info.ModTime()); err != nil {
+		_ = os.Remove(dst)
+		return false, fmt.Errorf("preserve shadow git index mtime for %q: %w", dst, err)
+	}
+	return true, nil
+}
+
+// parseGitSplitIndexBaseOID inspects a copied Git index file (v2, v3, or v4; SHA-1 or SHA-256)
+// in O(1) memory and returns the lowercase hex OID referenced by its "link" split-index extension,
+// or "" when the index is non-split, uses the all-zero null base OID, or cannot be parsed.
+func parseGitSplitIndexBaseOID(indexPath string, hashSize int) (string, error) {
+	if hashSize != 20 && hashSize != 32 {
+		return "", fmt.Errorf("unsupported git hash size %d", hashSize)
+	}
+	f, err := os.Open(indexPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if info.Size() < int64(12+hashSize) {
+		return "", nil
+	}
+	end := info.Size() - int64(hashSize)
+	br := bufio.NewReader(f)
+	var pos int64
+
+	readFull := func(buf []byte) bool {
+		if pos+int64(len(buf)) > end {
+			return false
+		}
+		if _, rerr := io.ReadFull(br, buf); rerr != nil {
+			return false
+		}
+		pos += int64(len(buf))
+		return true
+	}
+	discard := func(n int64) bool {
+		if n < 0 || pos+n > end {
+			return false
+		}
+		if n == 0 {
+			return true
+		}
+		copied, derr := io.CopyN(io.Discard, br, n)
+		pos += copied
+		return derr == nil && copied == n
+	}
+	readByte := func() (byte, bool) {
+		if pos >= end {
+			return 0, false
+		}
+		b, rerr := br.ReadByte()
+		if rerr != nil {
+			return 0, false
+		}
+		pos++
+		return b, true
+	}
+
+	var hdr [12]byte
+	if !readFull(hdr[:]) || string(hdr[:4]) != "DIRC" {
+		return "", nil
+	}
+	version := binary.BigEndian.Uint32(hdr[4:8])
+	numEntries := binary.BigEndian.Uint32(hdr[8:12])
+	if version < 2 || version > 4 {
+		return "", nil
+	}
+
+	fixedPrefix := int64(40 + hashSize)
+	var flagsBuf [2]byte
+	for i := uint32(0); i < numEntries; i++ {
+		entryStart := pos
+		if !discard(fixedPrefix) || !readFull(flagsBuf[:]) {
+			return "", nil
+		}
+		flags := binary.BigEndian.Uint16(flagsBuf[:])
+		if version >= 3 && (flags&0x4000) != 0 {
+			if !discard(2) {
+				return "", nil
+			}
+		}
+		if version == 4 {
+			for {
+				b, ok := readByte()
+				if !ok {
+					return "", nil
+				}
+				if b&0x80 == 0 {
+					break
+				}
+			}
+			for {
+				b, ok := readByte()
+				if !ok {
+					return "", nil
+				}
+				if b == 0 {
+					break
+				}
+			}
+		} else {
+			for {
+				b, ok := readByte()
+				if !ok {
+					return "", nil
+				}
+				if b == 0 {
+					break
+				}
+			}
+			if rem := (pos - entryStart) % 8; rem != 0 {
+				if !discard(8 - rem) {
+					return "", nil
+				}
+			}
+		}
+	}
+
+	var extHdr [8]byte
+	for pos < end {
+		if !readFull(extHdr[:]) {
+			return "", nil
+		}
+		extSize := int64(binary.BigEndian.Uint32(extHdr[4:8]))
+		if pos+extSize > end {
+			return "", nil
+		}
+		if string(extHdr[:4]) == "link" {
+			if extSize < int64(hashSize) {
+				return "", nil
+			}
+			baseOID := make([]byte, hashSize)
+			if !readFull(baseOID) {
+				return "", nil
+			}
+			allZero := true
+			for _, b := range baseOID {
+				if b != 0 {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				return "", nil
+			}
+			return hex.EncodeToString(baseOID), nil
+		}
+		if !discard(extSize) {
+			return "", nil
+		}
+	}
+	return "", nil
+}
+
 func copyRegularFileBounded(src, dst string, maxBytes int64) error {
 	linfo, err := os.Lstat(src)
 	if err != nil || !linfo.Mode().IsRegular() || linfo.Size() > maxBytes {
@@ -343,7 +562,7 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 	if opts.WorkTree != "" {
 		discEnv = append(discEnv, "GIT_WORK_TREE="+opts.WorkTree)
 	}
-	runRevParse := func(rpArgs ...string) (string, string, int, error) {
+	runRevParseEnv := func(env []string, rpArgs ...string) (string, string, int, error) {
 		args := []string{
 			"--no-optional-locks",
 			"--no-replace-objects",
@@ -356,7 +575,7 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 		args = append(args, "rev-parse")
 		args = append(args, rpArgs...)
 		c := exec.CommandContext(tctx, "git", args...)
-		c.Env = discEnv
+		c.Env = env
 		var outB, errB bytes.Buffer
 		c.Stdout = &outB
 		c.Stderr = &errB
@@ -367,6 +586,9 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 			return outB.String(), errB.String(), -1, err
 		}
 		return outB.String(), errB.String(), 0, nil
+	}
+	runRevParse := func(rpArgs ...string) (string, string, int, error) {
+		return runRevParseEnv(discEnv, rpArgs...)
 	}
 
 	var realGitDir, realCommonDir, realWorkTree string
@@ -422,7 +644,18 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 		}
 	}
 	if !filepath.IsAbs(realCommonDir) {
-		realCommonDir = filepath.Clean(filepath.Join(s.root, realCommonDir))
+		if cdOut, _, cdCode, cdErr := runRevParse("--path-format=absolute", "--git-common-dir"); cdErr == nil && cdCode == 0 && strings.TrimSpace(cdOut) != "" {
+			realCommonDir = filepath.Clean(filepath.FromSlash(strings.TrimSpace(cdOut)))
+		} else if rawCD, rerr := os.ReadFile(filepath.Join(realGitDir, "commondir")); rerr == nil && strings.TrimSpace(string(rawCD)) != "" {
+			cdVal := filepath.FromSlash(strings.TrimSpace(string(rawCD)))
+			if filepath.IsAbs(cdVal) {
+				realCommonDir = filepath.Clean(cdVal)
+			} else {
+				realCommonDir = filepath.Clean(filepath.Join(realGitDir, cdVal))
+			}
+		} else {
+			realCommonDir = realGitDir
+		}
 	}
 
 	// 2. Snapshot ONLY allowlisted safe config keys via read-only `git config --includes --list -z`.
@@ -567,9 +800,97 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 		}
 	}
 
-	indexFile := opts.IndexFile
+	hashSize := 20
+	for _, e := range extEntries {
+		if e.k == "objectformat" && strings.EqualFold(strings.TrimSpace(e.v), "sha256") {
+			hashSize = 32
+		}
+	}
+
+	indexFile := strings.TrimSpace(opts.IndexFile)
 	if indexFile == "" {
 		indexFile = filepath.Join(realGitDir, "index")
+	} else {
+		nativeIdx := filepath.FromSlash(indexFile)
+		if filepath.IsAbs(nativeIdx) {
+			indexFile = filepath.Clean(nativeIdx)
+		} else {
+			// Resolve relative GIT_INDEX_FILE through Git path discovery with the exact ordered
+			// -C steps so POSIX symlink traversal matches Git's own directory resolution (F-002).
+			idxEnv := append(append([]string(nil), discEnv...), "GIT_INDEX_FILE="+indexFile)
+			idxOut, idxErrOut, idxCode, idxErr := runRevParseEnv(idxEnv, "--path-format=absolute", "--git-path", "index")
+			if idxErr == nil && idxCode == 0 {
+				resolved := strings.TrimRight(idxOut, "\r\n")
+				if resolved == "" {
+					cleanup()
+					return nil, noop, "", -1, fmt.Errorf("resolve relative git index %q: empty --git-path output", opts.IndexFile)
+				}
+				indexFile = filepath.Clean(filepath.FromSlash(resolved))
+			} else if idxErr == nil && strings.Contains(idxErrOut, "path-format") {
+				// Fallback for Git < 2.31 without --path-format=absolute.
+				relOut, relErrOut, relCode, relErr := runRevParseEnv(idxEnv, "--git-path", "index")
+				if relErr != nil || relCode != 0 {
+					cleanup()
+					return nil, noop, "", -1, fmt.Errorf("resolve relative git index %q: code=%d err=%v stderr=%s", opts.IndexFile, relCode, relErr, strings.TrimSpace(relErrOut))
+				}
+				rel := filepath.FromSlash(strings.TrimRight(relOut, "\r\n"))
+				if rel == "" {
+					cleanup()
+					return nil, noop, "", -1, fmt.Errorf("resolve relative git index %q: empty --git-path output", opts.IndexFile)
+				}
+				if filepath.IsAbs(rel) {
+					indexFile = filepath.Clean(rel)
+				} else if realWorkTree != "" {
+					prefOut, prefErrOut, prefCode, prefErr := runRevParseEnv(idxEnv, "--show-prefix")
+					if prefErr != nil || prefCode != 0 {
+						cleanup()
+						return nil, noop, "", -1, fmt.Errorf("resolve relative git index %q prefix: code=%d err=%v stderr=%s", opts.IndexFile, prefCode, prefErr, strings.TrimSpace(prefErrOut))
+					}
+					pref := filepath.FromSlash(strings.TrimRight(prefOut, "\r\n"))
+					baseCwd := realWorkTree
+					if pref != "" {
+						baseCwd = filepath.Join(realWorkTree, pref)
+					}
+					indexFile = filepath.Clean(filepath.Join(baseCwd, rel))
+				} else if len(opts.CSteps) == 0 {
+					indexFile = filepath.Clean(filepath.Join(s.root, rel))
+				} else {
+					cleanup()
+					return nil, noop, "", -1, fmt.Errorf("resolve relative git index %q with -C steps without --path-format=absolute", opts.IndexFile)
+				}
+			} else {
+				cleanup()
+				return nil, noop, "", -1, fmt.Errorf("resolve relative git index %q: code=%d err=%v stderr=%s", opts.IndexFile, idxCode, idxErr, strings.TrimSpace(idxErrOut))
+			}
+		}
+	}
+	shadowIdx := filepath.Join(shadowDir, "index")
+	copiedIdx, cerr := copyShadowIndexFile(indexFile, shadowIdx, shadowIndexMaxBytes)
+	if cerr != nil {
+		cleanup()
+		return nil, noop, "", -1, fmt.Errorf("prepare isolated shadow git index: %w", cerr)
+	}
+	if copiedIdx {
+		baseOID, perr := parseGitSplitIndexBaseOID(shadowIdx, hashSize)
+		if perr != nil {
+			cleanup()
+			return nil, noop, "", -1, fmt.Errorf("inspect shadow git index for split-index base: %w", perr)
+		}
+		if baseOID != "" {
+			sharedName := "sharedindex." + baseOID
+			sharedDst := filepath.Join(shadowDir, sharedName)
+			copiedShared, serr := copyShadowIndexFile(filepath.Join(realGitDir, sharedName), sharedDst, shadowIndexMaxBytes)
+			if serr != nil {
+				cleanup()
+				return nil, noop, "", -1, fmt.Errorf("prepare isolated shadow shared index %s: %w", sharedName, serr)
+			}
+			if !copiedShared && filepath.Clean(filepath.Dir(indexFile)) != filepath.Clean(realGitDir) {
+				if _, serr2 := copyShadowIndexFile(filepath.Join(filepath.Dir(indexFile), sharedName), sharedDst, shadowIndexMaxBytes); serr2 != nil {
+					cleanup()
+					return nil, noop, "", -1, fmt.Errorf("prepare isolated shadow shared index %s: %w", sharedName, serr2)
+				}
+			}
+		}
 	}
 
 	env := sanitizedGitBaseEnv()
@@ -578,7 +899,7 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 		"GIT_CONFIG_SYSTEM="+emptyCfgPath,
 		"GIT_DIR="+shadowDir,
 		"GIT_OBJECT_DIRECTORY="+filepath.Join(realCommonDir, "objects"),
-		"GIT_INDEX_FILE="+indexFile,
+		"GIT_INDEX_FILE="+shadowIdx,
 	)
 	if realWorkTree != "" {
 		env = append(env, "GIT_WORK_TREE="+realWorkTree)

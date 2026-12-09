@@ -54,7 +54,7 @@ func initPhase10GoGitRepo(t *testing.T, branch string) string {
 	writePhase10PubFile(t, dir, "app_test.go", "package p10pub\n\nimport \"testing\"\n\nfunc TestCompute(t *testing.T) {\n\tif got := Compute(); got != 1 {\n\t\tt.Fatalf(\"got %d, want 1\", got)\n\t}\n}\n")
 
 	runPhase10Git(t, dir, "add", ".")
-	runPhase10Git(t, dir, "commit", "-m", "initial commit")
+	runPhase10Git(t, dir, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "initial commit")
 
 	if branch != "" && branch != "main" {
 		runPhase10Git(t, dir, "checkout", "-b", branch)
@@ -606,6 +606,25 @@ func snapshotDirTreeForZeroWriteCheck(t *testing.T, root string) map[string]stri
 	return snap
 }
 
+func diffDirTreeSnapshots(before, after map[string]string) string {
+	var diffs []string
+	for k, bv := range before {
+		av, ok := after[k]
+		if !ok {
+			diffs = append(diffs, fmt.Sprintf("  removed:  %s (was %s)", k, bv))
+		} else if av != bv {
+			diffs = append(diffs, fmt.Sprintf("  modified: %s (%s -> %s)", k, bv, av))
+		}
+	}
+	for k, av := range after {
+		if _, ok := before[k]; !ok {
+			diffs = append(diffs, fmt.Sprintf("  added:    %s (%s)", k, av))
+		}
+	}
+	slices.Sort(diffs)
+	return strings.Join(diffs, "\n")
+}
+
 func TestPhase10ObservationalZeroSideEffectsAndRejection_F010(t *testing.T) {
 	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
 	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
@@ -695,7 +714,7 @@ func TestPhase10ObservationalZeroSideEffectsAndRejection_F010(t *testing.T) {
 	}
 	wsAfter := snapshotDirTreeForZeroWriteCheck(t, repo)
 	if !reflect.DeepEqual(wsBefore, wsAfter) {
-		t.Fatalf("F-010 violation: observational queries mutated workspace/git state")
+		t.Fatalf("F-010 violation: observational queries mutated workspace/git state:\n%s", diffDirTreeSnapshots(wsBefore, wsAfter))
 	}
 	if hits := providerHits.Load(); hits != 0 {
 		t.Fatalf("F-010 violation: observational queries made %d provider HTTP calls, want 0", hits)

@@ -1102,6 +1102,326 @@ func TestHardenedGitDiscoveryUsesSnapshotConfigBaselineEnv(t *testing.T) {
 	}
 }
 
+func TestShadowGitIndexIsolationRelativeOverrideAndFailClosedBounds(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	runGitIn := func(dir string, extraEnv []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), extraEnv...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, err, string(out))
+		}
+	}
+	runGitIn(repo, nil, "init", "-b", "main")
+	runGitIn(repo, nil, "config", "user.email", "test@crossverify.local")
+	runGitIn(repo, nil, "config", "user.name", "CrossVerify Test")
+	runGitIn(repo, nil, "config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("write base.txt: %v", err)
+	}
+	runGitIn(repo, nil, "add", "base.txt")
+	runGitIn(repo, nil, "commit", "-m", "init")
+
+	// Create a distinct alternate relative index inside repo (.git/alt.index) staging only alt.txt.
+	if err := os.WriteFile(filepath.Join(repo, "alt.txt"), []byte("staged in alt\n"), 0o644); err != nil {
+		t.Fatalf("write alt.txt: %v", err)
+	}
+	altIdxAbs := filepath.Join(repo, ".git", "alt.index")
+	runGitIn(repo, []string{"GIT_INDEX_FILE=" + altIdxAbs}, "read-tree", "HEAD")
+	runGitIn(repo, []string{"GIT_INDEX_FILE=" + altIdxAbs}, "add", "alt.txt")
+
+	// 1. Direct relative opts.IndexFile MUST resolve against Git's effective -C repo dir,
+	//    NOT the Go process's unrelated working directory (F-002), and always point GIT_INDEX_FILE
+	//    at the temporary shadow copy (never live .git/alt.index).
+	unrelatedCWD := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(unrelatedCWD); err != nil {
+		t.Fatalf("Chdir(%s): %v", unrelatedCWD, err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	sb, err := New(repo, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	env, cleanup, _, nonGitCode, prepErr := sb.prepareIsolatedGitEnv(ctx, GitRunOptions{
+		IndexFile: filepath.Join(".git", "alt.index"),
+	})
+	if prepErr != nil || nonGitCode != 0 {
+		t.Fatalf("prepareIsolatedGitEnv relative override failed: code=%d err=%v", nonGitCode, prepErr)
+	}
+	defer cleanup()
+	var gotIdx string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_INDEX_FILE=") {
+			gotIdx = strings.TrimPrefix(kv, "GIT_INDEX_FILE=")
+		}
+	}
+	if gotIdx == "" || filepath.Clean(gotIdx) == filepath.Clean(altIdxAbs) {
+		t.Fatalf("expected GIT_INDEX_FILE to point to shadow copy, got %q (live=%q)", gotIdx, altIdxAbs)
+	}
+
+	out, errOut, code, runErr := RunHardenedGitWithOptions(ctx, repo, GitRunOptions{
+		IndexFile: filepath.Join(".git", "alt.index"),
+	}, nil, "diff", "--cached", "--name-only")
+	if runErr != nil || code != 0 {
+		t.Fatalf("RunHardenedGitWithOptions relative IndexFile failed: code=%d err=%v stderr=%s", code, runErr, errOut)
+	}
+	if strings.TrimSpace(out) != "alt.txt" {
+		t.Fatalf("expected alt.txt from relative GIT_INDEX_FILE override, got %q", out)
+	}
+
+	// 2. Oversized index MUST fail closed instead of falling back to live index (F-001).
+	prevMax := shadowIndexMaxBytes
+	shadowIndexMaxBytes = 16
+	t.Cleanup(func() { shadowIndexMaxBytes = prevMax })
+	if _, _, _, _, err := sb.prepareIsolatedGitEnv(ctx, GitRunOptions{}); err == nil || !strings.Contains(err.Error(), "exceeds shadow copy limit") {
+		t.Fatalf("expected fail-closed oversized shadow index error, got: %v", err)
+	}
+
+	// 3. Non-regular index path (directory) MUST fail closed (F-001).
+	dirIdx := filepath.Join(repo, ".git", "dir_not_index")
+	if err := os.MkdirAll(dirIdx, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dirIdx, err)
+	}
+	shadowIndexMaxBytes = prevMax
+	if _, _, _, _, err := sb.prepareIsolatedGitEnv(ctx, GitRunOptions{IndexFile: dirIdx}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected fail-closed non-regular index error, got: %v", err)
+	}
+}
+
+func TestShadowGitSplitIndexIsolationAndUntouchedLiveFiles(t *testing.T) {
+	ctx := context.Background()
+	for _, indexVer := range []string{"2", "4"} {
+		t.Run("index_v"+indexVer, func(t *testing.T) {
+			repo := t.TempDir()
+			runGitIn := func(args ...string) {
+				t.Helper()
+				cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+				}
+			}
+			runGitIn("init", "-b", "main")
+			runGitIn("config", "user.email", "test@crossverify.local")
+			runGitIn("config", "user.name", "CrossVerify Test")
+			runGitIn("config", "commit.gpgsign", "false")
+			runGitIn("config", "core.splitIndex", "true")
+			runGitIn("config", "splitIndex.maxPercentChange", "100")
+
+			if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatalf("write base.txt: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "keep.txt"), []byte("keep\n"), 0o644); err != nil {
+				t.Fatalf("write keep.txt: %v", err)
+			}
+			runGitIn("update-index", "--index-version", indexVer)
+			runGitIn("add", "base.txt", "keep.txt")
+			runGitIn("commit", "-m", "init")
+
+			// Force a real split index with a sharedindex.<oid> base and staged delta edits.
+			runGitIn("update-index", "--split-index", "--index-version", indexVer)
+			if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("v2 modified\n"), 0o644); err != nil {
+				t.Fatalf("modify base.txt: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "staged.txt"), []byte("new staged file\n"), 0o644); err != nil {
+				t.Fatalf("write staged.txt: %v", err)
+			}
+			runGitIn("add", "base.txt", "staged.txt")
+
+			gitDir := filepath.Join(repo, ".git")
+			sharedMatches, err := filepath.Glob(filepath.Join(gitDir, "sharedindex.*"))
+			if err != nil || len(sharedMatches) == 0 {
+				t.Fatalf("expected live .git/sharedindex.* file in split-index repo, matches=%v err=%v", sharedMatches, err)
+			}
+			liveIdx := filepath.Join(gitDir, "index")
+			liveShared := sharedMatches[0]
+
+			type fileSnap struct {
+				data  []byte
+				mtime time.Time
+			}
+			snap := func(p string) fileSnap {
+				t.Helper()
+				info, serr := os.Stat(p)
+				if serr != nil {
+					t.Fatalf("stat %s: %v", p, serr)
+				}
+				b, rerr := os.ReadFile(p)
+				if rerr != nil {
+					t.Fatalf("read %s: %v", p, rerr)
+				}
+				return fileSnap{data: b, mtime: info.ModTime()}
+			}
+			idxBefore := snap(liveIdx)
+			sharedBefore := snap(liveShared)
+
+			out, errOut, code, runErr := RunHardenedGit(ctx, repo, "diff", "--cached", "--name-only")
+			if runErr != nil || code != 0 {
+				t.Fatalf("RunHardenedGit diff --cached failed in split-index v%s repo: code=%d err=%v stderr=%s", indexVer, code, runErr, errOut)
+			}
+			gotLines := strings.Fields(strings.TrimSpace(out))
+			if len(gotLines) != 2 || gotLines[0] != "base.txt" || gotLines[1] != "staged.txt" {
+				t.Fatalf("expected staged [base.txt staged.txt] from split-index v%s repo, got %q", indexVer, out)
+			}
+
+			// Verify status also reads split-index cleanly (including untouched keep.txt from shared base).
+			lsOut, lsErr, lsCode, lsRunErr := RunHardenedGit(ctx, repo, "ls-files")
+			if lsRunErr != nil || lsCode != 0 {
+				t.Fatalf("RunHardenedGit ls-files failed in split-index v%s repo: code=%d err=%v stderr=%s", indexVer, lsCode, lsRunErr, lsErr)
+			}
+			lsFiles := strings.Fields(strings.TrimSpace(lsOut))
+			if len(lsFiles) != 3 || lsFiles[0] != "base.txt" || lsFiles[1] != "keep.txt" || lsFiles[2] != "staged.txt" {
+				t.Fatalf("expected [base.txt keep.txt staged.txt] from ls-files in split-index v%s repo, got %q", indexVer, lsOut)
+			}
+
+			// Verify both live index files remained completely untouched.
+			idxAfter := snap(liveIdx)
+			sharedAfter := snap(liveShared)
+			if !bytes.Equal(idxBefore.data, idxAfter.data) || !idxBefore.mtime.Equal(idxAfter.mtime) {
+				t.Fatalf("live .git/index mutated during hardened read (mtime before=%v after=%v)", idxBefore.mtime, idxAfter.mtime)
+			}
+			if !bytes.Equal(sharedBefore.data, sharedAfter.data) || !sharedBefore.mtime.Equal(sharedAfter.mtime) {
+				t.Fatalf("live %s mutated during hardened read (mtime before=%v after=%v)", filepath.Base(liveShared), sharedBefore.mtime, sharedAfter.mtime)
+			}
+
+			// Verify oversized sharedindex.<oid> fails closed.
+			if len(sharedBefore.data) > len(idxBefore.data) {
+				sb, sberr := New(repo, nil, nil)
+				if sberr != nil {
+					t.Fatalf("sandbox.New: %v", sberr)
+				}
+				prevMax := shadowIndexMaxBytes
+				shadowIndexMaxBytes = int64(len(idxBefore.data))
+				t.Cleanup(func() { shadowIndexMaxBytes = prevMax })
+				if _, _, _, _, serr := sb.prepareIsolatedGitEnv(ctx, GitRunOptions{}); serr == nil || !strings.Contains(serr.Error(), "exceeds shadow copy limit") {
+					t.Fatalf("expected fail-closed error when sharedindex exceeds limit, got: %v", serr)
+				}
+				shadowIndexMaxBytes = prevMax
+			}
+		})
+	}
+}
+
+func TestShadowGitRelativeIndexOrderedSymlinkCSteps(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	repoA := filepath.Join(root, "repoA")
+	repoB := filepath.Join(root, "repoB")
+	repoBSub := filepath.Join(repoB, "sub")
+	for _, d := range []string{repoA, repoBSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	linkPath := filepath.Join(repoA, "link")
+	if err := os.Symlink(repoBSub, linkPath); err != nil {
+		t.Skipf("symlinks unavailable on this platform/environment: %v", err)
+	}
+
+	runGitIn := func(dir string, extraEnv []string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), extraEnv...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, err, string(out))
+		}
+	}
+	for _, dir := range []string{repoA, repoB} {
+		runGitIn(dir, nil, "init", "-b", "main")
+		runGitIn(dir, nil, "config", "user.email", "test@crossverify.local")
+		runGitIn(dir, nil, "config", "user.name", "CrossVerify Test")
+		runGitIn(dir, nil, "config", "commit.gpgsign", "false")
+		if err := os.WriteFile(filepath.Join(dir, "base.txt"), []byte("init\n"), 0o644); err != nil {
+			t.Fatalf("write base.txt: %v", err)
+		}
+		runGitIn(dir, nil, "add", "base.txt")
+		runGitIn(dir, nil, "commit", "-m", "init")
+	}
+
+	// Stage distinct files in repoA/alt.idx, repoB/alt.idx, and repoB/sub/sub.idx so the test
+	// verifies exact OS-native Git parity for ordered -C symlink traversal on both POSIX and Windows.
+	if err := os.WriteFile(filepath.Join(repoA, "from_repo_a.txt"), []byte("repoA staged\n"), 0o644); err != nil {
+		t.Fatalf("write from_repo_a.txt: %v", err)
+	}
+	repoAAltIdx := filepath.Join(repoA, "alt.idx")
+	runGitIn(repoA, []string{"GIT_INDEX_FILE=" + repoAAltIdx}, "read-tree", "HEAD")
+	runGitIn(repoA, []string{"GIT_INDEX_FILE=" + repoAAltIdx}, "add", "from_repo_a.txt")
+
+	if err := os.WriteFile(filepath.Join(repoB, "from_repo_b.txt"), []byte("repoB staged\n"), 0o644); err != nil {
+		t.Fatalf("write from_repo_b.txt: %v", err)
+	}
+	repoBAltIdx := filepath.Join(repoB, "alt.idx")
+	runGitIn(repoB, []string{"GIT_INDEX_FILE=" + repoBAltIdx}, "read-tree", "HEAD")
+	runGitIn(repoB, []string{"GIT_INDEX_FILE=" + repoBAltIdx}, "add", "from_repo_b.txt")
+
+	if err := os.WriteFile(filepath.Join(repoB, "from_repo_b_sub.txt"), []byte("repoB sub staged\n"), 0o644); err != nil {
+		t.Fatalf("write from_repo_b_sub.txt: %v", err)
+	}
+	// Real Git resolves relative GIT_INDEX_FILE against the effective worktree root (repoB),
+	// NOT against the subdirectory (-C link -> repoB/sub).
+	repoBSubIdx := filepath.Join(repoB, "sub.idx")
+	runGitIn(repoB, []string{"GIT_INDEX_FILE=" + repoBSubIdx}, "read-tree", "HEAD")
+	runGitIn(repoB, []string{"GIT_INDEX_FILE=" + repoBSubIdx}, "add", "from_repo_b_sub.txt")
+
+	// Cross-platform single-step symlink traversal: -C link + relative sub.idx -> repoB/sub.idx.
+	subOpts := GitRunOptions{
+		CSteps:    []string{"link"},
+		IndexFile: "sub.idx",
+	}
+	subOut, subErrOut, subCode, subRunErr := RunHardenedGitWithOptions(ctx, repoA, subOpts, nil, "diff", "--cached", "--name-only")
+	if subRunErr != nil || subCode != 0 {
+		t.Fatalf("RunHardenedGitWithOptions -C link + relative sub.idx failed: code=%d err=%v stderr=%s", subCode, subRunErr, subErrOut)
+	}
+	if strings.TrimSpace(subOut) != "from_repo_b_sub.txt" {
+		t.Fatalf("expected from_repo_b_sub.txt via -C link + relative sub.idx, got %q", subOut)
+	}
+
+	// Ordered traversal [-C link, -C ..] + relative alt.idx:
+	// POSIX chdir resolves symlink first so ".." lands in repoB (from_repo_b.txt);
+	// Windows SetCurrentDirectory resolves ".." lexically back to repoA (from_repo_a.txt).
+	expectedFile := "from_repo_b.txt"
+	expectedLiveIdx := repoBAltIdx
+	if runtime.GOOS == "windows" {
+		expectedFile = "from_repo_a.txt"
+		expectedLiveIdx = repoAAltIdx
+	}
+	opts := GitRunOptions{
+		CSteps:    []string{"link", ".."},
+		IndexFile: "alt.idx",
+	}
+	sb, err := New(repoA, nil, nil)
+	if err != nil {
+		t.Fatalf("sandbox.New: %v", err)
+	}
+	env, cleanup, _, nonGitCode, prepErr := sb.prepareIsolatedGitEnv(ctx, opts)
+	if prepErr != nil || nonGitCode != 0 {
+		t.Fatalf("prepareIsolatedGitEnv with symlink CSteps failed: code=%d err=%v", nonGitCode, prepErr)
+	}
+	defer cleanup()
+	var gotIdx string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_INDEX_FILE=") {
+			gotIdx = strings.TrimPrefix(kv, "GIT_INDEX_FILE=")
+		}
+	}
+	if gotIdx == "" || filepath.Clean(gotIdx) == filepath.Clean(expectedLiveIdx) {
+		t.Fatalf("expected isolated shadow GIT_INDEX_FILE, got %q (live=%q)", gotIdx, expectedLiveIdx)
+	}
+
+	out, errOut, code, runErr := RunHardenedGitWithOptions(ctx, repoA, opts, nil, "diff", "--cached", "--name-only")
+	if runErr != nil || code != 0 {
+		t.Fatalf("RunHardenedGitWithOptions symlink CSteps + relative IndexFile failed: code=%d err=%v stderr=%s", code, runErr, errOut)
+	}
+	if strings.TrimSpace(out) != expectedFile {
+		t.Fatalf("expected %s via symlink CSteps [link, ..] + relative alt.idx, got %q", expectedFile, out)
+	}
+}
+
 func utf8Valid(s string) bool {
 	for i := 0; i < len(s); {
 		r := []rune(s[i:])[0]
