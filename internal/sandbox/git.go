@@ -644,15 +644,20 @@ func (s *Sandbox) prepareIsolatedGitEnv(ctx context.Context, opts GitRunOptions)
 		}
 	}
 	if !filepath.IsAbs(realCommonDir) {
-		if cdOut, _, cdCode, cdErr := runRevParse("--path-format=absolute", "--git-common-dir"); cdErr == nil && cdCode == 0 && strings.TrimSpace(cdOut) != "" {
-			realCommonDir = filepath.Clean(filepath.FromSlash(strings.TrimSpace(cdOut)))
-		} else if rawCD, rerr := os.ReadFile(filepath.Join(realGitDir, "commondir")); rerr == nil && strings.TrimSpace(string(rawCD)) != "" {
+		// Mirror Git's get_common_dir_noenv without spawning an extra git subprocess on every call:
+		// a worktree stores its relative/absolute common dir in <realGitDir>/commondir; standard,
+		// bare, and submodule repositories have no commondir file and use realGitDir directly.
+		if rawCD, rerr := os.ReadFile(filepath.Join(realGitDir, "commondir")); rerr == nil && strings.TrimSpace(string(rawCD)) != "" {
 			cdVal := filepath.FromSlash(strings.TrimSpace(string(rawCD)))
 			if filepath.IsAbs(cdVal) {
 				realCommonDir = filepath.Clean(cdVal)
 			} else {
 				realCommonDir = filepath.Clean(filepath.Join(realGitDir, cdVal))
 			}
+		} else if os.IsNotExist(rerr) {
+			realCommonDir = realGitDir
+		} else if cdOut, _, cdCode, cdErr := runRevParse("--path-format=absolute", "--git-common-dir"); cdErr == nil && cdCode == 0 && strings.TrimSpace(cdOut) != "" {
+			realCommonDir = filepath.Clean(filepath.FromSlash(strings.TrimSpace(cdOut)))
 		} else {
 			realCommonDir = realGitDir
 		}
