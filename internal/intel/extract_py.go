@@ -12,15 +12,15 @@ import (
 )
 
 var (
-	pyClassHeaderRe   = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:`)
-	pyDefHeaderRe     = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)`)
-	pyImpRe           = regexp.MustCompile(`^import\s+(.+)$`)
-	pyDecoratorRoute  = regexp.MustCompile(`^@[A-Za-z_][A-Za-z0-9_.]*\.(get|post|put|delete|patch|route|api_route)\s*\(\s*['"]([^'"]+)['"]`)
-	pyFieldAssignRe   = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_\[\], .|]*)`)
-	pySelfMutationRe  = regexp.MustCompile(`\bself\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+|-|\*|/)?=[^=]`)
-	pyCallExprRe      = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*\(`)
-	pyHTTPClientRe    = regexp.MustCompile(`\b(?:requests|httpx|session|client)\.(get|post|put|delete|patch|request)\s*\(\s*(?:f)?['"]([^'"]+)['"]`)
-	pyReqLineRe       = regexp.MustCompile(`^\s*([A-Za-z0-9][A-Za-z0-9._-]*)`)
+	pyClassHeaderRe  = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:`)
+	pyDefHeaderRe    = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)`)
+	pyImpRe          = regexp.MustCompile(`^import\s+(.+)$`)
+	pyDecoratorRoute = regexp.MustCompile(`^@[A-Za-z_][A-Za-z0-9_.]*\.(get|post|put|delete|patch|route|api_route)\s*\(\s*['"]([^'"]+)['"]`)
+	pyFieldAssignRe  = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_\[\], .|]*)`)
+	pySelfMutationRe = regexp.MustCompile(`\bself\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+|-|\*|/)?=[^=]`)
+	pyCallExprRe     = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*\(`)
+	pyHTTPClientRe   = regexp.MustCompile(`\b(?:requests|httpx|session|client)\.(get|post|put|delete|patch|request)\s*\(\s*(?:f)?['"]([^'"]+)['"]`)
+	pyReqLineRe      = regexp.MustCompile(`^\s*([A-Za-z0-9][A-Za-z0-9._-]*)`)
 )
 
 var pyReservedCallNames = map[string]bool{

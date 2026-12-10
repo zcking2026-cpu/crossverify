@@ -213,25 +213,25 @@ func FullJitterBackoff(attempt int, base, maxDelay time.Duration, randFloat func
 // RetryOptions configures per-send CostLedger accounting, circuit-breaker protection,
 // and bounded retries around a single ProviderAdapter.Chat operation.
 type RetryOptions struct {
-	Provider            string
-	Model               string
-	AuditID             string
-	AttemptID           string
-	ReviewerAlias       string
-	Phase               string
+	Provider              string
+	Model                 string
+	AuditID               string
+	AttemptID             string
+	ReviewerAlias         string
+	Phase                 string
 	Breaker               *CircuitBreaker
 	Ledger                *CostLedger
 	SecondaryLedger       *CostLedger
 	AdditionalCostLedgers []*CostLedger
 	Bound                 BillableUpperBound
-	Pricing             types.ModelPricing
-	BudgetEnforced      bool
-	ReestimateOnCeiling func() (BillableUpperBound, types.ModelPricing, error)
-	MaxRetries          int
-	BaseDelay           time.Duration
-	MaxDelay            time.Duration
-	RandFloat           func() float64
-	NowFn               func() time.Time
+	Pricing               types.ModelPricing
+	BudgetEnforced        bool
+	ReestimateOnCeiling   func() (BillableUpperBound, types.ModelPricing, error)
+	MaxRetries            int
+	BaseDelay             time.Duration
+	MaxDelay              time.Duration
+	RandFloat             func() float64
+	NowFn                 func() time.Time
 }
 
 func isTransientHTTPRetryError(parentCtx context.Context, err error) bool {

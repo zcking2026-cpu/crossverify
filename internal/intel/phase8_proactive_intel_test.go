@@ -524,15 +524,15 @@ func Run() int { return 1 }
 			RecordedAt: now,
 		},
 		{
-			Kind:               "task",
-			SourceAuditID:      "aud_1",
-			CanonicalID:        "tsk_single_rb",
-			StatusOrOutcome:    string(types.TaskInProgress),
-			ExecutionOutcome:   "ROLLED_BACK",
-			RollbackCount:      1,
-			LastAttemptID:      "att_1",
-			RawPaths:           []string{"core/app.go"},
-			RecordedAt:         now,
+			Kind:             "task",
+			SourceAuditID:    "aud_1",
+			CanonicalID:      "tsk_single_rb",
+			StatusOrOutcome:  string(types.TaskInProgress),
+			ExecutionOutcome: "ROLLED_BACK",
+			RollbackCount:    1,
+			LastAttemptID:    "att_1",
+			RawPaths:         []string{"core/app.go"},
+			RecordedAt:       now,
 		},
 		{
 			Kind:               "task",
@@ -712,9 +712,9 @@ func TestPhase8QualityHistoryTrendDegradationAndCap20(t *testing.T) {
 	// 2. Live SyncGraph quality history progression -> degrading trend emits architectural_degradation ImprovementItem.
 	ws := t.TempDir()
 	writeTestFiles(t, ws, map[string]string{
-		"go.mod":            "module example.com/trend8\n\ngo 1.24\n",
-		"pkg/a/a.go":        "package a\nfunc A() int { return 1 }\n",
-		"pkg/a/a_test.go":   "package a\nimport \"testing\"\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal() } }\n",
+		"go.mod":          "module example.com/trend8\n\ngo 1.24\n",
+		"pkg/a/a.go":      "package a\nfunc A() int { return 1 }\n",
+		"pkg/a/a_test.go": "package a\nimport \"testing\"\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal() } }\n",
 	})
 	sb := newTestSandbox(t, ws, nil)
 	g1, err := SyncGraph(context.Background(), sb, nil, DefaultSyncOptions())
@@ -789,17 +789,17 @@ func TestPhase8QualityHistoryTrendDegradationAndCap20(t *testing.T) {
 func TestPhase8RequirementBaselineOpenAPISwaggerProtoAndDecisionSourceFilesProvenance(t *testing.T) {
 	ws := t.TempDir()
 	writeTestFiles(t, ws, map[string]string{
-		"go.mod":                  "module example.com/spec8\n\ngo 1.24\n",
-		"pkg/svc/svc.go":          "package svc\nfunc Process() int { return 1 }\n",
-		"pkg/svc/extra.go":        "package svc\nfunc Extra() int { return 2 }\n",
-		"openapi.yaml":            "openapi: 3.1.0\ninfo:\n  title: Test\n",
+		"go.mod":                       "module example.com/spec8\n\ngo 1.24\n",
+		"pkg/svc/svc.go":               "package svc\nfunc Process() int { return 1 }\n",
+		"pkg/svc/extra.go":             "package svc\nfunc Extra() int { return 2 }\n",
+		"openapi.yaml":                 "openapi: 3.1.0\ninfo:\n  title: Test\n",
 		"services/orders/swagger.json": `{"swagger":"2.0"}`,
-		"api/orders.proto":        "syntax = \"proto3\"; message Order { string id = 1; }\n",
-		"proto/shared.proto":      "syntax = \"proto3\"; message Shared { string id = 1; }\n",
-		"docs/specs/events.proto": "syntax = \"proto3\"; message Event { string id = 1; }\n",
-		"vendor/ignored.proto":    "syntax = \"proto3\"; message Ignored {}\n",
-		"secret_openapi.yaml":     "should stay excluded if sensitive",
-		".env":                    "SECRET=1",
+		"api/orders.proto":             "syntax = \"proto3\"; message Order { string id = 1; }\n",
+		"proto/shared.proto":           "syntax = \"proto3\"; message Shared { string id = 1; }\n",
+		"docs/specs/events.proto":      "syntax = \"proto3\"; message Event { string id = 1; }\n",
+		"vendor/ignored.proto":         "syntax = \"proto3\"; message Ignored {}\n",
+		"secret_openapi.yaml":          "should stay excluded if sensitive",
+		".env":                         "SECRET=1",
 	})
 	// Create oversized spec (>1 MiB) that should be safely skipped by CollectRequirementBaseline.
 	bigSpec := strings.Repeat("# padding spec\n", 80000) // ~1.2 MB
@@ -1215,11 +1215,11 @@ func TestPhase8Batch1DiscoveryPlaceholderAndServiceLocalProtoBaseline(t *testing
 	t.Run("f006_service_local_proto_baseline_capture_and_drift", func(t *testing.T) {
 		ws := t.TempDir()
 		writeTestFiles(t, ws, map[string]string{
-			"go.mod":                         "module example.com/p8f006\n\ngo 1.24\n",
-			"services/billing/billing.go":    "package billing\nfunc Charge() error { return nil }\n",
+			"go.mod":                          "module example.com/p8f006\n\ngo 1.24\n",
+			"services/billing/billing.go":     "package billing\nfunc Charge() error { return nil }\n",
 			"services/billing/contract.proto": "syntax = \"proto3\";\npackage billing;\nmessage ChargeRequest { string id = 1; }\n",
-			"vendor/thirdparty.proto":        "syntax = \"proto3\";\nmessage Ignored {}\n",
-			"services/billing/secret.proto":  "syntax = \"proto3\";\nmessage Secret {}\n",
+			"vendor/thirdparty.proto":         "syntax = \"proto3\";\nmessage Ignored {}\n",
+			"services/billing/secret.proto":   "syntax = \"proto3\";\nmessage Secret {}\n",
 		})
 		sb := newTestSandbox(t, ws, []string{"*secret*"})
 

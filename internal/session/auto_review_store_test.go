@@ -99,22 +99,40 @@ func TestAutoReviewStoreNilZeroLazyAndArtifactFree(t *testing.T) {
 	t0 := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
 
 	for name, err := range map[string]error{
-		"nil StatePath":                  func() error { _, e := (*AutoReviewStore)(nil).StatePath(wsHash); return e }(),
-		"zero StatePath":                 func() error { _, e := (&AutoReviewStore{}).StatePath(wsHash); return e }(),
-		"nil SlotsPath":                  func() error { _, e := (*AutoReviewStore)(nil).SlotsPath(); return e }(),
-		"nil RecordLocalChange":          func() error { _, e := (*AutoReviewStore)(nil).RecordLocalChange(wsHash, "/ws", "s1", nil, 1, t0); return e }(),
-		"nil RecordLocalChangeWithHost":  func() error { _, e := (*AutoReviewStore)(nil).RecordLocalChangeWithHost(wsHash, "/ws", "s1", nil, 1, "antigravity", "google", t0); return e }(),
-		"nil ClaimPendingReview":         func() error { _, _, _, _, e := (*AutoReviewStore)(nil).ClaimPendingReview(wsHash, "/ws", "s1", 10, time.Minute, t0); return e }(),
-		"nil RenewClaimForInlineFollowUp": func() error { _, _, e := (*AutoReviewStore)(nil).RenewClaimForInlineFollowUp(wsHash, "arw_x", "s2", time.Minute, t0); return e }(),
-		"nil VerifyClaimOwnership":       func() error { _, e := (*AutoReviewStore)(nil).VerifyClaimOwnership(wsHash, "arw_x", t0); return e }(),
-		"nil CompleteClaim":              func() error { _, _, e := (*AutoReviewStore)(nil).CompleteClaim(wsHash, "arw_x", &types.AutoReviewReport{}, t0); return e }(),
-		"nil ReleaseClaim":               (*AutoReviewStore)(nil).ReleaseClaim(wsHash, "arw_x", false, t0),
-		"nil AcquireGlobalSlot":          func() error { _, _, e := (*AutoReviewStore)(nil).AcquireGlobalSlot(wsHash, "/ws", "arw_x", 10, time.Minute, 2, t0); return e }(),
-		"nil ReleaseGlobalSlot":          (*AutoReviewStore)(nil).ReleaseGlobalSlot(wsHash, "arw_x"),
-		"nil FindNextPendingWorkspace":   func() error { _, e := (*AutoReviewStore)(nil).FindNextPendingWorkspace(t0); return e }(),
-		"nil MarkAdvisoryDelivered":      (*AutoReviewStore)(nil).MarkAdvisoryDelivered(wsHash, "s1", t0),
-		"nil LoadStateArtifactFree":      func() error { _, e := (*AutoReviewStore)(nil).LoadStateArtifactFree(wsHash); return e }(),
-		"nil LoadSlotsArtifactFree":      func() error { _, e := (*AutoReviewStore)(nil).LoadSlotsArtifactFree(); return e }(),
+		"nil StatePath":  func() error { _, e := (*AutoReviewStore)(nil).StatePath(wsHash); return e }(),
+		"zero StatePath": func() error { _, e := (&AutoReviewStore{}).StatePath(wsHash); return e }(),
+		"nil SlotsPath":  func() error { _, e := (*AutoReviewStore)(nil).SlotsPath(); return e }(),
+		"nil RecordLocalChange": func() error {
+			_, e := (*AutoReviewStore)(nil).RecordLocalChange(wsHash, "/ws", "s1", nil, 1, t0)
+			return e
+		}(),
+		"nil RecordLocalChangeWithHost": func() error {
+			_, e := (*AutoReviewStore)(nil).RecordLocalChangeWithHost(wsHash, "/ws", "s1", nil, 1, "antigravity", "google", t0)
+			return e
+		}(),
+		"nil ClaimPendingReview": func() error {
+			_, _, _, _, e := (*AutoReviewStore)(nil).ClaimPendingReview(wsHash, "/ws", "s1", 10, time.Minute, t0)
+			return e
+		}(),
+		"nil RenewClaimForInlineFollowUp": func() error {
+			_, _, e := (*AutoReviewStore)(nil).RenewClaimForInlineFollowUp(wsHash, "arw_x", "s2", time.Minute, t0)
+			return e
+		}(),
+		"nil VerifyClaimOwnership": func() error { _, e := (*AutoReviewStore)(nil).VerifyClaimOwnership(wsHash, "arw_x", t0); return e }(),
+		"nil CompleteClaim": func() error {
+			_, _, e := (*AutoReviewStore)(nil).CompleteClaim(wsHash, "arw_x", &types.AutoReviewReport{}, t0)
+			return e
+		}(),
+		"nil ReleaseClaim": (*AutoReviewStore)(nil).ReleaseClaim(wsHash, "arw_x", false, t0),
+		"nil AcquireGlobalSlot": func() error {
+			_, _, e := (*AutoReviewStore)(nil).AcquireGlobalSlot(wsHash, "/ws", "arw_x", 10, time.Minute, 2, t0)
+			return e
+		}(),
+		"nil ReleaseGlobalSlot":        (*AutoReviewStore)(nil).ReleaseGlobalSlot(wsHash, "arw_x"),
+		"nil FindNextPendingWorkspace": func() error { _, e := (*AutoReviewStore)(nil).FindNextPendingWorkspace(t0); return e }(),
+		"nil MarkAdvisoryDelivered":    (*AutoReviewStore)(nil).MarkAdvisoryDelivered(wsHash, "s1", t0),
+		"nil LoadStateArtifactFree":    func() error { _, e := (*AutoReviewStore)(nil).LoadStateArtifactFree(wsHash); return e }(),
+		"nil LoadSlotsArtifactFree":    func() error { _, e := (*AutoReviewStore)(nil).LoadSlotsArtifactFree(); return e }(),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "not initialized") {
 			t.Fatalf("%s error = %v, want initialized error", name, err)

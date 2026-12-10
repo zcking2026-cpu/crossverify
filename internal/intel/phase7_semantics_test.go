@@ -50,8 +50,8 @@ func hasGraphEdge(g *types.ProjectKnowledgeGraph, kind types.GraphEdgeKind, from
 
 func TestPhase7GoDeepSemanticsAndGoWork(t *testing.T) {
 	ws := writePhase7Workspace(t, map[string]string{
-		"go.work": "go 1.24\n\nuse (\n\t./svc\n\t./shared\n)\n",
-		"go.mod":  "module example.com/root\n\ngo 1.24\n",
+		"go.work":       "go 1.24\n\nuse (\n\t./svc\n\t./shared\n)\n",
+		"go.mod":        "module example.com/root\n\ngo 1.24\n",
 		"shared/go.mod": "module example.com/shared\n\ngo 1.24\n",
 		"shared/store.go": `package shared
 
@@ -2092,5 +2092,3 @@ func (IdentLenImpl) Load(buf [DynamicLen]byte) error { return nil }
 		t.Fatalf("F-007 violation: unresolved identifier array length [DynamicLen]byte must NEVER be authoritative: %+v", edge)
 	}
 }
-
-

@@ -8,24 +8,24 @@ import (
 // ReviewerPerformanceProfile tracks cross-session accuracy, efficiency, and Wilson lower-bound
 // reliability metrics for a logical reviewer model (Phase 7, stored in profiles/reviewers.json).
 type ReviewerPerformanceProfile struct {
-	ModelAlias            string    `json:"model_alias"`
-	Provider              string    `json:"provider,omitempty"`
-	CanonicalModelID      string    `json:"canonical_model_id,omitempty"`
-	Family                string    `json:"family,omitempty"`
-	TotalReviews          int       `json:"total_reviews"`
-	TotalFindings         int       `json:"total_findings"`
-	ConfirmedFindings     int       `json:"confirmed_findings"`
-	FalsePositives        int       `json:"false_positives"`
-	UniqueFunctionalGaps  int       `json:"unique_functional_gaps"`
-	ValidRebuttals        int       `json:"valid_rebuttals"`
-	TotalCostUSD          float64   `json:"total_cost_usd,omitempty"`
-	TotalDurationMs       int64     `json:"total_duration_ms,omitempty"`
-	AvgDurationMs         int64     `json:"avg_duration_ms,omitempty"`
-	ConfirmedRate         float64   `json:"confirmed_rate,omitempty"`
-	WilsonLowerBound      float64   `json:"wilson_lower_bound,omitempty"`
-	FalsePositiveRate     float64   `json:"false_positive_rate,omitempty"`
-	ColdStartExploration  bool      `json:"cold_start_exploration,omitempty"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	ModelAlias           string    `json:"model_alias"`
+	Provider             string    `json:"provider,omitempty"`
+	CanonicalModelID     string    `json:"canonical_model_id,omitempty"`
+	Family               string    `json:"family,omitempty"`
+	TotalReviews         int       `json:"total_reviews"`
+	TotalFindings        int       `json:"total_findings"`
+	ConfirmedFindings    int       `json:"confirmed_findings"`
+	FalsePositives       int       `json:"false_positives"`
+	UniqueFunctionalGaps int       `json:"unique_functional_gaps"`
+	ValidRebuttals       int       `json:"valid_rebuttals"`
+	TotalCostUSD         float64   `json:"total_cost_usd,omitempty"`
+	TotalDurationMs      int64     `json:"total_duration_ms,omitempty"`
+	AvgDurationMs        int64     `json:"avg_duration_ms,omitempty"`
+	ConfirmedRate        float64   `json:"confirmed_rate,omitempty"`
+	WilsonLowerBound     float64   `json:"wilson_lower_bound,omitempty"`
+	FalsePositiveRate    float64   `json:"false_positive_rate,omitempty"`
+	ColdStartExploration bool      `json:"cold_start_exploration,omitempty"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 // WilsonScoreLowerBound computes the lower bound of the Wilson score confidence interval

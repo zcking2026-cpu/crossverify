@@ -355,10 +355,10 @@ func main() {
 // Reverify strip live-workspace trusted commands so reviewers rely on host_command_outputs.
 func TestPhase6Audit2F002AdvisoryModeStripsReviewerCommands(t *testing.T) {
 	cases := []struct {
-		name           string
-		cfgAutonomy    string
-		reqAutonomy    string
-		wantStripCmds  bool
+		name          string
+		cfgAutonomy   string
+		reqAutonomy   string
+		wantStripCmds bool
 	}{
 		{
 			name:          "operator_advisory_mode",
@@ -502,9 +502,12 @@ func TestPhase6Audit2F002AdvisoryModeStripsReviewerCommands(t *testing.T) {
 
 // TestPhase6Audit2F003AndF004TaskDecisionScopeValidationAndProjection verifies:
 // (a) A decision-bound task with an existing file + a planned nonexistent file still links the
-//     decision to the existing file in KG (while preserving strict denylist fail-closed checks).
+//
+//	decision to the existing file in KG (while preserving strict denylist fail-closed checks).
+//
 // (b) Project(query: decisions_for_scope) returns the exact decision ID BEFORE Project(sync)
-//     via artifact-free projection, and Project(impact) includes the task-scoped decision.
+//
+//	via artifact-free projection, and Project(impact) includes the task-scoped decision.
 func TestPhase6Audit2F003AndF004TaskDecisionScopeValidationAndProjection(t *testing.T) {
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
@@ -1694,10 +1697,10 @@ func TestPhase6Audit2F002ImmediateDecisionIndexingRejectsUnresolvedProposalAndEv
 // preexisting Knowledge Graph on disk contains cached NodeDecision entries (and incident edges)
 // whose authoritative decision records now fail strict citation validation (unresolved inline
 // citation, denied path, or deleted file):
-// 1. decisions_for_scope BEFORE Project(sync) suppresses the stale cached NodeDecision fallback;
-// 2. Project(sync) evicts the invalid NodeDecision nodes AND all incident edges (both outgoing
-//    EdgeDecidedFor and incoming/outgoing EdgeRelatesTo) from the persisted Knowledge Graph;
-// 3. decisions_for_scope AFTER Project(sync) continues omitting them while preserving valid sibling decisions.
+//  1. decisions_for_scope BEFORE Project(sync) suppresses the stale cached NodeDecision fallback;
+//  2. Project(sync) evicts the invalid NodeDecision nodes AND all incident edges (both outgoing
+//     EdgeDecidedFor and incoming/outgoing EdgeRelatesTo) from the persisted Knowledge Graph;
+//  3. decisions_for_scope AFTER Project(sync) continues omitting them while preserving valid sibling decisions.
 func TestPhase6Audit2F003SyncAndQueryEvictStaleCachedDecisionNodes(t *testing.T) {
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{

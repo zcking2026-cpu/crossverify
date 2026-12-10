@@ -2550,14 +2550,14 @@ func TestPhase3Batch1F004WithdrawalPreservesActivePeerToPeerConflict(t *testing.
 	ctx := context.Background()
 
 	aud, err := svc.StartAudit(ctx, transport.StartAuditRequest{
-		WorkspacePath: ws,
-		Objective:     "Batch 1 F-004 withdrawal preserves active peer-to-peer conflict",
-		AuditType:     types.AuditCodeDelivery,
-		DeliveryMode:  types.DeliveryPreCommit,
-		Models:        []string{"rA", "rB", "rC"},
-		CallerFamily:  "anthropic",
+		WorkspacePath:   ws,
+		Objective:       "Batch 1 F-004 withdrawal preserves active peer-to-peer conflict",
+		AuditType:       types.AuditCodeDelivery,
+		DeliveryMode:    types.DeliveryPreCommit,
+		Models:          []string{"rA", "rB", "rC"},
+		CallerFamily:    "anthropic",
 		AllowSameFamily: true,
-		WaitSeconds:   intPtr(10),
+		WaitSeconds:     intPtr(10),
 	}, "", nil)
 	if err != nil {
 		t.Fatalf("StartAudit: %v", err)

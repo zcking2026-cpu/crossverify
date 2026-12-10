@@ -152,15 +152,15 @@ func TestClassifyTaskCoversAll12ClassesAndFallbacks(t *testing.T) {
 
 func TestPlanWorkflowAll12MatrixDefaults(t *testing.T) {
 	expected := []struct {
-		taskType        types.TaskType
-		depthStr        string
-		discovery       bool
-		discoveryMode   string
-		impact          bool
-		modelReasoning  bool
+		taskType         types.TaskType
+		depthStr         string
+		discovery        bool
+		discoveryMode    string
+		impact           bool
+		modelReasoning   bool
 		multiModelDebate bool
-		roles           []string
-		debateRounds    int
+		roles            []string
+		debateRounds     int
 	}{
 		{
 			types.TaskBugFix, "focused", true, DiscoveryModeFocused, true, false, false,
@@ -477,12 +477,12 @@ func TestResolveProjectReasoningPolicyTruthTableAndSlotBudgets(t *testing.T) {
 
 	// 1. Precedence truth table rows.
 	truthRows := []struct {
-		name         string
-		in           ProjectReasoningPolicyInput
-		wantUse      bool
-		wantMode     string
-		wantDegrade  bool
-		wantSkip     string
+		name        string
+		in          ProjectReasoningPolicyInput
+		wantUse     bool
+		wantMode    string
+		wantDegrade bool
+		wantSkip    string
 	}{
 		{
 			name: "disable_model_true_beats_adaptive_true",
@@ -818,7 +818,7 @@ func TestEstimateStaticScopeBlastRadius(t *testing.T) {
 		addImp(g, "d2a", "d1a", types.EdgeImports)
 		addImp(g, "d3a", "d2a", types.EdgeImports)
 		addImp(g, "d4_too_deep", "d3a", types.EdgeImports) // depth 4: must NOT count
-		addImp(g, "secrets", "core", types.EdgeImports)     // denied by sandbox: must NOT count
+		addImp(g, "secrets", "core", types.EdgeImports)    // denied by sandbox: must NOT count
 
 		direct, total, high := EstimateStaticScopeBlastRadius(sb, g, []string{"core", "secrets/key.txt"})
 		if direct != 2 || total != 4 || high {

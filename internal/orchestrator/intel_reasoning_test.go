@@ -3290,11 +3290,11 @@ func TestIntelModelReasoningFailoverCacheIsolationAndTransientRecoveryF001(t *te
 	})
 
 	for _, tc := range []struct {
-		name         string
-		action       string
-		targets      []string
-		failStatus1  int
-		failStatus2  int
+		name        string
+		action      string
+		targets     []string
+		failStatus1 int
+		failStatus2 int
 	}{
 		{name: "discover_500", action: transport.ProjectActionDiscover, failStatus1: http.StatusInternalServerError, failStatus2: http.StatusForbidden},
 		{name: "discover_403", action: transport.ProjectActionDiscover, failStatus1: http.StatusForbidden, failStatus2: http.StatusForbidden},

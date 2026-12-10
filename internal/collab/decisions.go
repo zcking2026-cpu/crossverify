@@ -52,28 +52,28 @@ func VerifyDecisionDigest(rec types.DecisionRecord) error {
 
 // DecisionInput carries validated inputs for constructing an immutable Phase 3 / Phase 7 DecisionRecord.
 type DecisionInput struct {
-	AuditID                     string
-	ThreadID                    string
-	FindingIDs                  []string
-	ProposalIDs                 []string
-	ProposalDispositions        map[string]string
-	Outcome                     types.DecisionOutcome
-	Rationale                   string
+	AuditID                       string
+	ThreadID                      string
+	FindingIDs                    []string
+	ProposalIDs                   []string
+	ProposalDispositions          map[string]string
+	Outcome                       types.DecisionOutcome
+	Rationale                     string
 	AcceptedRisks                 []string
 	AcceptedRecommendations       []string
 	AcceptedRecommendationReasons map[string]string
 	RejectedAlternatives          []string
 	RejectedAlternativeReasons    map[string]string
-	SnapshotSHA                 string
-	SnapshotFormat              string
-	ContractBaseline            []types.DecisionContractSignature
-	RequirementBaseline         []types.DecisionContractSignature
-	RequirementBaselineCaptured bool
-	CodeInventorySHA256         string
-	Evaluation                  *types.AlternativeEvaluation
-	SupersedesDecisionID        string
-	Author                      string
-	Now                         time.Time
+	SnapshotSHA                   string
+	SnapshotFormat                string
+	ContractBaseline              []types.DecisionContractSignature
+	RequirementBaseline           []types.DecisionContractSignature
+	RequirementBaselineCaptured   bool
+	CodeInventorySHA256           string
+	Evaluation                    *types.AlternativeEvaluation
+	SupersedesDecisionID          string
+	Author                        string
+	Now                           time.Time
 }
 
 // BuildDecisionRecord validates DecisionInput against existing decision history,
@@ -165,16 +165,16 @@ func BuildDecisionRecord(in DecisionInput, existing []types.DecisionRecord) (typ
 		AcceptedRecommendationReasons: acceptedReasonsCopy,
 		RejectedAlternatives:          normalizeInputStringList(in.RejectedAlternatives),
 		RejectedAlternativeReasons:    rejectedReasonsCopy,
-		SnapshotSHA:                 strings.TrimSpace(in.SnapshotSHA),
-		SnapshotFormat:              strings.TrimSpace(in.SnapshotFormat),
-		ContractBaseline:            baselineCopy,
-		RequirementBaseline:         reqBaselineCopy,
-		RequirementBaselineCaptured: in.RequirementBaselineCaptured,
-		CodeInventorySHA256:         strings.TrimSpace(in.CodeInventorySHA256),
-		Evaluation:                  types.CloneAlternativeEvaluation(in.Evaluation),
-		SupersedesDecisionID:        supersedesID,
-		Author:                      strings.TrimSpace(in.Author),
-		CreatedAt:                   ts,
+		SnapshotSHA:                   strings.TrimSpace(in.SnapshotSHA),
+		SnapshotFormat:                strings.TrimSpace(in.SnapshotFormat),
+		ContractBaseline:              baselineCopy,
+		RequirementBaseline:           reqBaselineCopy,
+		RequirementBaselineCaptured:   in.RequirementBaselineCaptured,
+		CodeInventorySHA256:           strings.TrimSpace(in.CodeInventorySHA256),
+		Evaluation:                    types.CloneAlternativeEvaluation(in.Evaluation),
+		SupersedesDecisionID:          supersedesID,
+		Author:                        strings.TrimSpace(in.Author),
+		CreatedAt:                     ts,
 	}
 
 	digest, err := ComputeDecisionDigest(rec)

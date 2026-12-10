@@ -61,10 +61,10 @@ func linkShadowDir(src, dst string) error {
 	binary.LittleEndian.PutUint32(buf[0:4], ioReparseTagMountPoint)
 	binary.LittleEndian.PutUint16(buf[4:6], uint16(reparseDataLen))
 	binary.LittleEndian.PutUint16(buf[6:8], 0)
-	binary.LittleEndian.PutUint16(buf[8:10], 0)                      // SubstituteNameOffset
-	binary.LittleEndian.PutUint16(buf[10:12], uint16(subBytes))      // SubstituteNameLength
-	binary.LittleEndian.PutUint16(buf[12:14], uint16(subBytes+2))    // PrintNameOffset
-	binary.LittleEndian.PutUint16(buf[14:16], uint16(printBytes))    // PrintNameLength
+	binary.LittleEndian.PutUint16(buf[8:10], 0)                   // SubstituteNameOffset
+	binary.LittleEndian.PutUint16(buf[10:12], uint16(subBytes))   // SubstituteNameLength
+	binary.LittleEndian.PutUint16(buf[12:14], uint16(subBytes+2)) // PrintNameOffset
+	binary.LittleEndian.PutUint16(buf[14:16], uint16(printBytes)) // PrintNameLength
 
 	off := 16
 	for _, u := range subName {

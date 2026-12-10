@@ -1315,151 +1315,151 @@ func TestBatchAF001YAMLNullPolicyListItemsFailClosed(t *testing.T) {
 		}{
 			// projects.<path>.deny_globs
 			{
-				name: "project_deny_globs_bare_dash",
+				name:    "project_deny_globs_bare_dash",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      -\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_explicit_null",
+				name:    "project_deny_globs_explicit_null",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - null\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_flow_null",
+				name:    "project_deny_globs_flow_null",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs: [null]\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_tilde",
+				name:    "project_deny_globs_tilde",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - ~\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_blank_string",
+				name:    "project_deny_globs_blank_string",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - \"   \"\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_non_scalar",
+				name:    "project_deny_globs_non_scalar",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - {glob: \"*.pem\"}\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_aliased_null",
+				name:    "project_deny_globs_aliased_null",
 				content: "x_null: &n null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs:\n      - *n\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_via_project_merge",
+				name:    "project_deny_globs_via_project_merge",
 				content: "x_proj: &p\n  deny_globs:\n    -\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    <<: *p\n",
 				wantErr: "deny_globs[0]",
 			},
 			{
-				name: "project_deny_globs_via_projects_merge",
+				name:    "project_deny_globs_via_projects_merge",
 				content: "x_projs: &ps\n  " + `"` + wsYAMLKey + `"` + ":\n    deny_globs: [null]\nprojects:\n  <<: *ps\n",
 				wantErr: "deny_globs[0]",
 			},
 
 			// projects.<path>.egress_policy.allowed_providers
 			{
-				name: "allowed_providers_bare_dash",
+				name:    "allowed_providers_bare_dash",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        -\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_explicit_null",
+				name:    "allowed_providers_explicit_null",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - null\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_flow_null",
+				name:    "allowed_providers_flow_null",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers: [null]\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_mixed_valid_and_bare_dash",
+				name:    "allowed_providers_mixed_valid_and_bare_dash",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - ollama\n        -\n",
 				wantErr: "egress_policy.allowed_providers[1]",
 			},
 			{
-				name: "allowed_providers_tilde",
+				name:    "allowed_providers_tilde",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - ~\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_blank_string",
+				name:    "allowed_providers_blank_string",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - \"\"\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_non_scalar",
+				name:    "allowed_providers_non_scalar",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - {name: ollama}\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_aliased_null",
+				name:    "allowed_providers_aliased_null",
 				content: "x_null: &n null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers:\n        - *n\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_aliased_list",
+				name:    "allowed_providers_aliased_list",
 				content: "x_list: &l\n  -\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_providers: *l\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 			{
-				name: "allowed_providers_via_egress_merge",
+				name:    "allowed_providers_via_egress_merge",
 				content: "x_ep: &ep\n  allowed_providers:\n    - null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      <<: *ep\n      local_only: true\n",
 				wantErr: "egress_policy.allowed_providers[0]",
 			},
 
 			// projects.<path>.egress_policy.allowed_hosts
 			{
-				name: "allowed_hosts_bare_dash",
+				name:    "allowed_hosts_bare_dash",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        -\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_explicit_null",
+				name:    "allowed_hosts_explicit_null",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - null\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_flow_null",
+				name:    "allowed_hosts_flow_null",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts: [null]\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_mixed_valid_and_null",
+				name:    "allowed_hosts_mixed_valid_and_null",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - 127.0.0.1:11434\n        - null\n",
 				wantErr: "egress_policy.allowed_hosts[1]",
 			},
 			{
-				name: "allowed_hosts_tilde",
+				name:    "allowed_hosts_tilde",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - ~\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_blank_string",
+				name:    "allowed_hosts_blank_string",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - \"   \"\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_non_scalar",
+				name:    "allowed_hosts_non_scalar",
 				content: "projects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - [127.0.0.1]\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_aliased_null",
+				name:    "allowed_hosts_aliased_null",
 				content: "x_null: &n null\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      allowed_hosts:\n        - *n\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_via_egress_merge_seq",
+				name:    "allowed_hosts_via_egress_merge_seq",
 				content: "x_ep1: &ep1\n  local_only: true\nx_ep2: &ep2\n  allowed_hosts:\n    -\nprojects:\n  " + `"` + wsYAMLKey + `"` + ":\n    egress_policy:\n      <<: [*ep1, *ep2]\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},
 			{
-				name: "allowed_hosts_via_top_level_merge",
+				name:    "allowed_hosts_via_top_level_merge",
 				content: "x_root: &r\n  projects:\n    " + `"` + wsYAMLKey + `"` + ":\n      egress_policy:\n        allowed_hosts:\n          - null\n<<: *r\n",
 				wantErr: "egress_policy.allowed_hosts[0]",
 			},

@@ -187,11 +187,11 @@ func ParseGoWorkUseDirs(data []byte) []string {
 // WorkspaceResolutionContext aggregates workspace-level manifest resolution rules and
 // SHA-256 digests so manifest-only changes reliably invalidate affected language files.
 type WorkspaceResolutionContext struct {
-	GoModPath        string
-	GoLocalReplaces  map[string]string
-	GoWorkModules    map[string]string // modulePath -> relative dir from go.work use dirs
-	TSJS             TSJSResolutionContext
-	ManifestDigests  map[string]string // manifest relPath -> content SHA-256
+	GoModPath       string
+	GoLocalReplaces map[string]string
+	GoWorkModules   map[string]string // modulePath -> relative dir from go.work use dirs
+	TSJS            TSJSResolutionContext
+	ManifestDigests map[string]string // manifest relPath -> content SHA-256
 }
 
 func collectWorkspaceResolutionContext(sb *sandbox.Sandbox, entries []sandbox.WorkspaceFileEntry) WorkspaceResolutionContext {
@@ -561,11 +561,11 @@ func LinkWorkspaceSemantics(g *types.ProjectKnowledgeGraph, sb *sandbox.Sandbox)
 	}
 
 	// Build deterministic lookup tables for functions, data models, interfaces, and HTTP APIs.
-	funcByExact := map[string][]types.KnowledgeNode{}                   // e.g. "CreateOrder" or "OrderService.create"
-	funcByShort := map[string][]types.KnowledgeNode{}                   // short method/func name
-	modelByName := map[string][]types.KnowledgeNode{}                   // struct/class/interface name
-	goStructMethods := map[string]map[string]types.KnowledgeNode{}      // module::pkg::recv -> method name -> method node
-	goInterfacesByKey := map[string][]types.KnowledgeNode{}             // module::pkg::name -> interface nodes
+	funcByExact := map[string][]types.KnowledgeNode{}              // e.g. "CreateOrder" or "OrderService.create"
+	funcByShort := map[string][]types.KnowledgeNode{}              // short method/func name
+	modelByName := map[string][]types.KnowledgeNode{}              // struct/class/interface name
+	goStructMethods := map[string]map[string]types.KnowledgeNode{} // module::pkg::recv -> method name -> method node
+	goInterfacesByKey := map[string][]types.KnowledgeNode{}        // module::pkg::name -> interface nodes
 	goInterfaces := []types.KnowledgeNode{}
 	goStructs := []types.KnowledgeNode{}
 	apiByRoute := map[string][]types.KnowledgeNode{} // normalized route -> API nodes

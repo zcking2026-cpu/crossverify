@@ -221,7 +221,7 @@ func exeBaseName(raw string) string {
 
 // exeBaseNameForDialect extracts the lowercased executable base name from an already-tokenized
 // shellToken.val. POSIX and PowerShell tokenizers strip syntactic quotes, so remaining quotes
-// are literal filename characters; DialectCmd treats only '"' as a quoting delimiter (never '\'').
+// are literal filename characters; DialectCmd treats only '"' as a quoting delimiter (never single quotes).
 func exeBaseNameForDialect(tokVal string, dialect ShellDialect) string {
 	s := strings.TrimSpace(tokVal)
 	if dialect == DialectCmd {

@@ -106,23 +106,23 @@ func TestPhase9DecisionJudgmentFrameworkValidationAndFingerprint(t *testing.T) {
 			AffectedFiles: []string{"orders/service.go"},
 			Evaluation: &types.AlternativeEvaluation{
 				Dimensions: types.AlternativeDimensionScores{
-					FunctionalCompleteness:       5,
-					UserExperience:               3,
-					UserImpact:                   5, // explicit Phase 9 override over UserExperience=3
-					Complexity:                   2,
-					Simplicity:                   5,
-					LongTermComplexity:           5,
-					Maintainability:              5,
-					Performance:                  5,
-					Reliability:                  5,
-					Compatibility:                5,
-					Extensibility:                4,
-					ImplementationCost:           1,
-					LongTermOperationalCost:      1,
-					OperationalCost:              5,
-					MigrationRequirements:        5,
-					Reversibility:                5,
-					EvidenceQuality:              4,
+					FunctionalCompleteness:  5,
+					UserExperience:          3,
+					UserImpact:              5, // explicit Phase 9 override over UserExperience=3
+					Complexity:              2,
+					Simplicity:              5,
+					LongTermComplexity:      5,
+					Maintainability:         5,
+					Performance:             5,
+					Reliability:             5,
+					Compatibility:           5,
+					Extensibility:           4,
+					ImplementationCost:      1,
+					LongTermOperationalCost: 1,
+					OperationalCost:         5,
+					MigrationRequirements:   5,
+					Reversibility:           5,
+					EvidenceQuality:         4,
 				},
 				ExistingAlternativesConsidered: []string{"Reuse existing request validator"},
 				MigrationPlan:                  "Zero migration needed; pure in-process guard.",
@@ -447,21 +447,21 @@ func TestPhase9ResolveImproveModeConflictFirstPrecedence(t *testing.T) {
 		}
 		writeChatJSONResponse(w, map[string]any{
 			"proposals": []map[string]any{{
-				"id":                    "p_op_1",
-				"title":                 "Release lease during order cancellation",
-				"perspective":           "reliability",
-				"recommendation_bucket": "valuable_improvement",
-				"problem":               "CancelOrder ignores lm",
-				"why_worth_handling":    "Prevents lease leak",
-				"impact_scope":          "pkg/orders/cancel.go",
-				"recommended_solution":  "Invoke lm.Release(o.ID) in CancelOrder.",
-				"alternatives":          []string{"Background lease reaper"},
-				"estimated_cost":        "low",
+				"id":                     "p_op_1",
+				"title":                  "Release lease during order cancellation",
+				"perspective":            "reliability",
+				"recommendation_bucket":  "valuable_improvement",
+				"problem":                "CancelOrder ignores lm",
+				"why_worth_handling":     "Prevents lease leak",
+				"impact_scope":           "pkg/orders/cancel.go",
+				"recommended_solution":   "Invoke lm.Release(o.ID) in CancelOrder.",
+				"alternatives":           []string{"Background lease reaper"},
+				"estimated_cost":         "low",
 				"potential_side_effects": []string{"Handle nil lm"},
-				"verification_method":   "go test ./pkg/orders",
-				"evidence_refs":         []string{"pkg/orders/cancel.go:11-18"},
-				"epistemic_tier":        "INFERRED",
-				"confidence":            0.85,
+				"verification_method":    "go test ./pkg/orders",
+				"evidence_refs":          []string{"pkg/orders/cancel.go:11-18"},
+				"epistemic_tier":         "INFERRED",
+				"confidence":             0.85,
 			}},
 		})
 	}))
@@ -782,9 +782,9 @@ func TestPhase9SinglePointInvalidFocusGuard(t *testing.T) {
 
 	// Positive control: omitted focus_paths (FocusPaths: nil) scans workspace normally.
 	posResp, err := svc.ProjectWithHost(ctx, transport.ProjectRequest{
-		Action:       transport.ProjectActionUnderstand,
+		Action:        transport.ProjectActionUnderstand,
 		WorkspacePath: ws,
-		DisableModel: true,
+		DisableModel:  true,
 	}, "anthropic-host", nil)
 	if err != nil {
 		t.Fatalf("positive control understand failed: %v", err)

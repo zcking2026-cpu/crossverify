@@ -30,15 +30,15 @@ func seedPhase7AuditSession(t *testing.T, svc *Service, ws, auditID string, find
 	t.Helper()
 	now := time.Now().UTC()
 	sess := &persistence.Session{
-		AuditID:        auditID,
-		AuditType:      types.AuditCodeDelivery,
-		WorkspacePath:  ws,
-		Status:         types.JobCompleted,
-		LatestVerdict:  types.VerdictFail,
-		TotalRounds:    1,
-		ReviewerOrder:  []string{"revA"},
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		AuditID:       auditID,
+		AuditType:     types.AuditCodeDelivery,
+		WorkspacePath: ws,
+		Status:        types.JobCompleted,
+		LatestVerdict: types.VerdictFail,
+		TotalRounds:   1,
+		ReviewerOrder: []string{"revA"},
+		CreatedAt:     now,
+		UpdatedAt:     now,
 		Reviewers: map[string]*persistence.ReviewerState{
 			"revA": {
 				Model: types.ModelConfig{Alias: "revA"},

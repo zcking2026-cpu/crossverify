@@ -201,11 +201,11 @@ func newBaseProvider(name, provType string, cfg config.ProviderConfig) baseProvi
 	}
 }
 
-func (bp *baseProvider) Name() string          { return bp.name }
-func (bp *baseProvider) Type() string          { return bp.provType }
-func (bp *baseProvider) BaseURL() string       { return bp.baseURL }
-func (bp *baseProvider) IsExternal() bool      { return !IsLoopbackURL(bp.baseURL) }
-func (bp *baseProvider) CircuitState() string  { return bp.breaker.State() }
+func (bp *baseProvider) Name() string         { return bp.name }
+func (bp *baseProvider) Type() string         { return bp.provType }
+func (bp *baseProvider) BaseURL() string      { return bp.baseURL }
+func (bp *baseProvider) IsExternal() bool     { return !IsLoopbackURL(bp.baseURL) }
+func (bp *baseProvider) CircuitState() string { return bp.breaker.State() }
 func (bp *baseProvider) circuitBreaker() *CircuitBreaker {
 	return bp.breaker
 }

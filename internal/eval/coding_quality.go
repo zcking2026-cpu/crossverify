@@ -214,28 +214,28 @@ func TestComputeFeeRoundingMinimum(t *testing.T) {
 
 	specs := []codingTaskSpec{
 		{
-			taskID:          "task_01_discount_cap",
-			role:            "positive_minimal_fix",
-			workspace:       ws1,
-			targetFile:      "discount.go",
-			origContent:     origDiscount,
-			patchedContent:  patchedDiscount,
-			targetMaxLines:  5,
-			expectPass:      true,
-			findingSummary:  "ApplyDiscount returns negative cents when percent > 100",
-			fixTitle:        "Cap discount percentage at 100 in discount.go",
+			taskID:         "task_01_discount_cap",
+			role:           "positive_minimal_fix",
+			workspace:      ws1,
+			targetFile:     "discount.go",
+			origContent:    origDiscount,
+			patchedContent: patchedDiscount,
+			targetMaxLines: 5,
+			expectPass:     true,
+			findingSummary: "ApplyDiscount returns negative cents when percent > 100",
+			fixTitle:       "Cap discount percentage at 100 in discount.go",
 		},
 		{
-			taskID:          "task_02_regressive_bloat_control",
-			role:            "negative_regressive_control",
-			workspace:       ws2,
-			targetFile:      "fee.go",
-			origContent:     origFee,
-			patchedContent:  regressiveBloatedFee,
-			targetMaxLines:  4,
-			expectPass:      false,
-			findingSummary:  "ComputeFee rounds sub-50 amounts down to zero",
-			fixTitle:        "Ensure minimum fee rounding in fee.go",
+			taskID:         "task_02_regressive_bloat_control",
+			role:           "negative_regressive_control",
+			workspace:      ws2,
+			targetFile:     "fee.go",
+			origContent:    origFee,
+			patchedContent: regressiveBloatedFee,
+			targetMaxLines: 4,
+			expectPass:     false,
+			findingSummary: "ComputeFee rounds sub-50 amounts down to zero",
+			fixTitle:       "Ensure minimum fee rounding in fee.go",
 		},
 	}
 
@@ -248,10 +248,10 @@ func TestComputeFeeRoundingMinimum(t *testing.T) {
 	}
 
 	var (
-		posMilestonesDone  int
-		posTotal           int
-		posMinSum          float64
-		verifiedRegressed  int
+		posMilestonesDone int
+		posTotal          int
+		posMinSum         float64
+		verifiedRegressed int
 	)
 	for _, spec := range specs {
 		res, rerr := runSingleCodingQualityTask(ctx, svc, mockEng, spec)

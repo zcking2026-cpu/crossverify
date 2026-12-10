@@ -1126,8 +1126,8 @@ func TestPhase4FullLifecyclePlanExecutePromoteVerifyAndKnowledgeGraphSync(t *tes
 
 	// 1. Plan edits adding a new exported symbol RotateToken in app.go.
 	edits := []types.FileEditOp{{
-		Path:   "app.go",
-		Action: "modify",
+		Path:    "app.go",
+		Action:  "modify",
 		Content: "package app\nfunc Run() string { return \"fixed_v2\" }\nfunc RotateToken(tok string) string { return tok + \"-new\" }\n",
 	}}
 	planResp, err := svc.Tasks(ctx, transport.TasksRequest{

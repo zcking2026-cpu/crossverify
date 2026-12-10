@@ -391,20 +391,20 @@ type humanEvalTemplateItemRating struct {
 }
 
 type humanEvalSubmissionTemplate struct {
-	Instructions             string                          `json:"instructions"`
-	SchemaVersion            string                          `json:"schema_version"`
-	PacketID                 string                          `json:"packet_id"`
-	PacketSHA256             string                          `json:"packet_sha256"`
-	BlindArmID               string                          `json:"blind_arm_id"`
-	EvaluatorType            string                          `json:"evaluator_type"`
-	EvaluatorID              string                          `json:"evaluator_id"`
-	EvaluatedAt              string                          `json:"evaluated_at"`
-	Scores                   map[string]any                  `json:"scores"`
-	CheckedRequirementsTotal int                             `json:"checked_requirements_total"`
-	MissedRequirementsCount  int                             `json:"missed_requirements_count"`
-	ItemRatings              []humanEvalTemplateItemRating   `json:"item_ratings,omitempty"`
-	MissedIssueDescriptions  []string                        `json:"missed_issue_descriptions,omitempty"`
-	PreferredBlindArmID      string                          `json:"preferred_blind_arm_id"`
+	Instructions             string                        `json:"instructions"`
+	SchemaVersion            string                        `json:"schema_version"`
+	PacketID                 string                        `json:"packet_id"`
+	PacketSHA256             string                        `json:"packet_sha256"`
+	BlindArmID               string                        `json:"blind_arm_id"`
+	EvaluatorType            string                        `json:"evaluator_type"`
+	EvaluatorID              string                        `json:"evaluator_id"`
+	EvaluatedAt              string                        `json:"evaluated_at"`
+	Scores                   map[string]any                `json:"scores"`
+	CheckedRequirementsTotal int                           `json:"checked_requirements_total"`
+	MissedRequirementsCount  int                           `json:"missed_requirements_count"`
+	ItemRatings              []humanEvalTemplateItemRating `json:"item_ratings,omitempty"`
+	MissedIssueDescriptions  []string                      `json:"missed_issue_descriptions,omitempty"`
+	PreferredBlindArmID      string                        `json:"preferred_blind_arm_id"`
 }
 
 func buildSubmissionTemplatePayload(sample HumanEvalPacket) humanEvalSubmissionTemplate {

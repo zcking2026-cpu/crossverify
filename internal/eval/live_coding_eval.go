@@ -1427,10 +1427,10 @@ func runSingleLiveCodingScenario(
 				failErr = fmt.Errorf("stage 8 iterative_repair did not reach passing confined tests after %d iteration(s) (last exit=%d): %s", res.RepairIterations, currentTestRes.Exec.ExitCode, currentTestRes.FailureReason)
 			}
 			res.Stages = append(res.Stages, LiveCodingStageResult{
-				Index:   8,
-				Name:    LiveCodingStageIterativeRepair,
-				Status:  LiveCodingStageFailed,
-				Error:   failErr.Error(),
+				Index:  8,
+				Name:   LiveCodingStageIterativeRepair,
+				Status: LiveCodingStageFailed,
+				Error:  failErr.Error(),
 				Details: map[string]any{
 					"iterations":                res.RepairIterations,
 					"last_exit_code":            currentTestRes.Exec.ExitCode,
@@ -1573,10 +1573,10 @@ func runSingleLiveCodingScenario(
 	if auditResp.Verdict != types.VerdictPass {
 		gateErr := fmt.Errorf("independent Gate v2.0 review returned verdict=%s (expected PASS)", auditResp.Verdict)
 		res.Stages = append(res.Stages, LiveCodingStageResult{
-			Index:   9,
-			Name:    LiveCodingStageIndependentVerification,
-			Status:  LiveCodingStageFailed,
-			Error:   gateErr.Error(),
+			Index:  9,
+			Name:   LiveCodingStageIndependentVerification,
+			Status: LiveCodingStageFailed,
+			Error:  gateErr.Error(),
 			Details: map[string]any{
 				"audit_id":        auditResp.AuditID,
 				"status":          auditResp.Status,

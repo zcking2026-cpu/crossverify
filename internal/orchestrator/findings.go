@@ -493,12 +493,12 @@ func (fc *findingsCoordinator) validateFindingsInner(
 		SnapshotSHA:             snapshotSHA,
 		DisableSnapshotFallback: snapshotSHA == "",
 		FindingIDs:              targetIDs,
-		Enrichments:     claimedCS.Enrichments,
-		TrustedCommands: trustedCmds,
-		CommandIDs:      req.VerifyCommands,
-		FindingChecks:   slices.Clone(req.FindingChecks),
-		CreatedBy:       "internal-verifier",
-		Now:             time.Now().UTC(),
+		Enrichments:             claimedCS.Enrichments,
+		TrustedCommands:         trustedCmds,
+		CommandIDs:              req.VerifyCommands,
+		FindingChecks:           slices.Clone(req.FindingChecks),
+		CreatedBy:               "internal-verifier",
+		Now:                     time.Now().UTC(),
 	})
 	warnings = appendUniqueWarnings(warnings, verifyRes.Warnings...)
 

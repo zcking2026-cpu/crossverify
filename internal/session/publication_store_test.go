@@ -71,13 +71,19 @@ func TestPublicationStoreNilZeroLazyAndArtifactFree(t *testing.T) {
 	t0 := time.Date(2026, 12, 9, 8, 30, 0, 0, time.UTC)
 
 	for name, err := range map[string]error{
-		"nil ValidationReceiptPath":          func() error { _, e := (*PublicationStore)(nil).ValidationReceiptPath(wsHash); return e }(),
-		"zero ValidationReceiptPath":         func() error { _, e := (&PublicationStore{}).ValidationReceiptPath(wsHash); return e }(),
-		"nil PublicationRecordPath":          func() error { _, e := (*PublicationStore)(nil).PublicationRecordPath(wsHash); return e }(),
-		"nil SaveValidationReceipt":          func() error { _, e := (*PublicationStore)(nil).SaveValidationReceipt(makeSampleValidationReceipt(wsHash, t0)); return e }(),
+		"nil ValidationReceiptPath":  func() error { _, e := (*PublicationStore)(nil).ValidationReceiptPath(wsHash); return e }(),
+		"zero ValidationReceiptPath": func() error { _, e := (&PublicationStore{}).ValidationReceiptPath(wsHash); return e }(),
+		"nil PublicationRecordPath":  func() error { _, e := (*PublicationStore)(nil).PublicationRecordPath(wsHash); return e }(),
+		"nil SaveValidationReceipt": func() error {
+			_, e := (*PublicationStore)(nil).SaveValidationReceipt(makeSampleValidationReceipt(wsHash, t0))
+			return e
+		}(),
 		"nil LoadValidationReceiptArtifactFree": func() error { _, e := (*PublicationStore)(nil).LoadValidationReceiptArtifactFree(wsHash); return e }(),
-		"nil SavePublicationRecord":             func() error { _, e := (*PublicationStore)(nil).SavePublicationRecord(makeSamplePublicationRecord(wsHash, "pval_1", "dig", t0)); return e }(),
-		"nil LoadPublicationRecordArtifactFree": func() error { _, e := (*PublicationStore)(nil).LoadPublicationRecordArtifactFree(wsHash); return e }(),
+		"nil SavePublicationRecord": func() error {
+			_, e := (*PublicationStore)(nil).SavePublicationRecord(makeSamplePublicationRecord(wsHash, "pval_1", "dig", t0))
+			return e
+		}(),
+		"nil LoadPublicationRecordArtifactFree":  func() error { _, e := (*PublicationStore)(nil).LoadPublicationRecordArtifactFree(wsHash); return e }(),
 		"nil ListPublicationRecordsArtifactFree": func() error { _, e := (*PublicationStore)(nil).ListPublicationRecordsArtifactFree(wsHash); return e }(),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "not initialized") {

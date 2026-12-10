@@ -99,7 +99,7 @@ type RoundRequest struct {
 	SecondaryCostLedger   *CostLedger
 	AdditionalCostLedgers []*CostLedger
 	Validator             PostTurnValidator
-	IsCancelled         func() bool
+	IsCancelled           func() bool
 }
 
 type RoundOutcome struct {

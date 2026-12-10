@@ -2090,10 +2090,10 @@ func TestArchiveAuditSessionSyncsParentDirOnFirstArchiveDirCreation(t *testing.T
 		}
 
 		type syncCall struct {
-			dir                string
-			archiveDirExisted  bool
-			firstLiveExists    bool
-			secondLiveExists   bool
+			dir               string
+			archiveDirExisted bool
+			firstLiveExists   bool
+			secondLiveExists  bool
 		}
 		var calls []syncCall
 		origSyncDirFn := syncDirFn
@@ -3155,9 +3155,9 @@ func TestSessionGCProtectsTopicOnlyDiscussionCommittedDuringScan(t *testing.T) {
 		}
 		const maxAge = 30 * 24 * time.Hour
 		const (
-			idExact   = "aud_collab_age_exact"
-			idUnder   = "aud_collab_age_under"
-			idHop     = "aud_collab_age_under_rereview_hop"
+			idExact = "aud_collab_age_exact"
+			idUnder = "aud_collab_age_under"
+			idHop   = "aud_collab_age_under_rereview_hop"
 		)
 		saveGCSessionFixture(t, store, idExact, types.JobCompleted, types.VerdictFail, old)
 		saveGCSessionFixture(t, store, idUnder, types.JobCompleted, types.VerdictFail, old)

@@ -14,14 +14,14 @@ import (
 // ApprovalPreview captures the read-only summary needed to present and staleness-check
 // an interactive human approval prompt without exposing raw Reviewer/Request internals.
 type ApprovalPreview struct {
-	AuditID         string
-	WorkspacePath   string
-	AuditType       types.AuditType
-	Status          types.JobStatus
-	LatestVerdict   types.Verdict
-	TotalRounds     int
-	UpdatedAt       time.Time
-	OpenFindingIDs  []string
+	AuditID        string
+	WorkspacePath  string
+	AuditType      types.AuditType
+	Status         types.JobStatus
+	LatestVerdict  types.Verdict
+	TotalRounds    int
+	UpdatedAt      time.Time
+	OpenFindingIDs []string
 }
 
 // ApproveAuditRequest configures a transactional human approval update.

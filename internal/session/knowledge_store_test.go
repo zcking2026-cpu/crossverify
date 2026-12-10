@@ -124,9 +124,9 @@ func TestKnowledgeStoreValidationNilAndLazyNoArtifacts(t *testing.T) {
 		t.Fatalf("(*Store)(nil).SessionsDir() = %q, want empty", got)
 	}
 	for name, err := range map[string]error{
-		"nil Load": func() error { _, e := (*KnowledgeStore)(nil).Load(validHash); return e }(),
+		"nil Load":  func() error { _, e := (*KnowledgeStore)(nil).Load(validHash); return e }(),
 		"zero Load": func() error { _, e := (&KnowledgeStore{}).Load(validHash); return e }(),
-		"nil Path": func() error { _, e := (*KnowledgeStore)(nil).Path(validHash); return e }(),
+		"nil Path":  func() error { _, e := (*KnowledgeStore)(nil).Path(validHash); return e }(),
 		"nil CommitGraphCAS": func() error {
 			_, e := (*KnowledgeStore)(nil).CommitGraphCAS(validHash, "/ws", 0, makeTestKnowledgeGraph(validHash, "/ws", "a.go"))
 			return e
@@ -136,7 +136,10 @@ func TestKnowledgeStoreValidationNilAndLazyNoArtifacts(t *testing.T) {
 			_, _, e := (*KnowledgeStore)(nil).ReserveBudget(validHash, "/ws", 1, false, types.CostEntry{ReservedUSD: 0.1})
 			return e
 		}(),
-		"nil SettleBudget":        func() error { _, _, e := (*KnowledgeStore)(nil).SettleBudget(validHash, "res_1", 0.1, true, false); return e }(),
+		"nil SettleBudget": func() error {
+			_, _, e := (*KnowledgeStore)(nil).SettleBudget(validHash, "res_1", 0.1, true, false)
+			return e
+		}(),
 		"nil MarkUncertainBudget": func() error { _, e := (*KnowledgeStore)(nil).MarkUncertainBudget(validHash, "res_1"); return e }(),
 		"nil ReleaseBudget":       func() error { _, e := (*KnowledgeStore)(nil).ReleaseBudget(validHash, "res_1"); return e }(),
 		"nil BudgetSnapshot":      func() error { _, e := (*KnowledgeStore)(nil).BudgetSnapshot(validHash); return e }(),

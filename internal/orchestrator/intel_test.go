@@ -62,8 +62,8 @@ func TestStartRequestFingerprintFrozenPhase1Golden(t *testing.T) {
 		CallerFamily:    "anthropic",
 		ReasoningEffort: "high",
 		MaxTurns:        16,
-		WaitSeconds:     intPtr(25),     // excluded from fingerprint
-		Detail:          "compact",      // excluded from fingerprint
+		WaitSeconds:     intPtr(25), // excluded from fingerprint
+		Detail:          "compact",  // excluded from fingerprint
 		Roles:           []string{"correctness_reviewer"},
 		BaselineID:      "bsl_123456",
 		CostBudgetUSD:   1.25,
@@ -153,12 +153,12 @@ func TestStartRequestFingerprintFrozenPhase1Golden(t *testing.T) {
 		idemp := session.NewIdempotencyStore(sessionsDir)
 
 		phase1Req := transport.StartAuditRequest{
-			WorkspacePath: ws,
-			Objective:     "Replay stored Phase 1 receipt",
-			AuditType:     types.AuditCodeDelivery,
-			DeliveryMode:  types.DeliveryPreCommit,
-			CallerFamily:  "anthropic",
-			Models:        []string{"codex-gpt"},
+			WorkspacePath:  ws,
+			Objective:      "Replay stored Phase 1 receipt",
+			AuditType:      types.AuditCodeDelivery,
+			DeliveryMode:   types.DeliveryPreCommit,
+			CallerFamily:   "anthropic",
+			Models:         []string{"codex-gpt"},
 			IdempotencyKey: "phase1-legacy-key",
 		}
 		// Build canonical Phase 1 JSON manually (without Phase 2 fields).
@@ -1044,10 +1044,10 @@ func TestProjectDenyPolicyTighteningReverifyWireScrubAndFailClosed(t *testing.T)
 				DerivedInvariants: testPassInvariants(),
 				Stage1PlanChecks:  []types.Stage1Check{{Requirement: "r1", Status: "IMPLEMENTED", Evidence: "inline:1"}},
 				Stage2CodeAndTests: types.Stage2Result{
-					TestIntegrityStatus: "SOLID",
-					CommandsRun:         []types.ExecutedCommandResult{},
+					TestIntegrityStatus:   "SOLID",
+					CommandsRun:           []types.ExecutedCommandResult{},
 					RequestedHostCommands: []string{},
-					Findings:            []types.Finding{},
+					Findings:              []types.Finding{},
 				},
 				Stage3SecurityInvariants: types.Stage3Result{
 					Findings: []types.Finding{
@@ -3064,13 +3064,13 @@ func TestScrubOutboundFindingsForGraphPolicyEdgeCases(t *testing.T) {
 		GraphContextDenyPolicyDigest: d2,
 		DenyPolicyChanged:            true,
 		FindingDenyDigests: map[string]string{
-			activeFindingDenyKey("m", types.Finding{ID: "F-SAFE-LOC-DRIFT"}):    d1,
-			activeFindingDenyKey("m", types.Finding{ID: "F-DENIED-LOC-DRIFT"}):  d1,
-			activeFindingDenyKey("m", types.Finding{ID: "F-INLINE-DRIFT"}):      d1,
-			activeFindingDenyKey("m", types.Finding{ID: "F-UNVERIFIED-DRIFT"}):  d1,
-			activeFindingDenyKey("m", types.Finding{ID: "F-HIST-DENIED-DRIFT"}): d1,
-			activeFindingDenyKey("m", types.Finding{ID: "F-FRESH-D2"}):          d2,
-			activeFindingDenyKey("m", types.Finding{ID: "F-FRESH-INLINE-D2"}):   d2,
+			activeFindingDenyKey("m", types.Finding{ID: "F-SAFE-LOC-DRIFT"}):               d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-DENIED-LOC-DRIFT"}):             d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-INLINE-DRIFT"}):                 d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-UNVERIFIED-DRIFT"}):             d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-HIST-DENIED-DRIFT"}):            d1,
+			activeFindingDenyKey("m", types.Finding{ID: "F-FRESH-D2"}):                     d2,
+			activeFindingDenyKey("m", types.Finding{ID: "F-FRESH-INLINE-D2"}):              d2,
 			archivedFindingDenyKey("m", types.Finding{ID: "F-ARCH-SAFE", OptionID: "A"}):   d1,
 			archivedFindingDenyKey("m", types.Finding{ID: "F-ARCH-DENIED", OptionID: "A"}): d1,
 		},

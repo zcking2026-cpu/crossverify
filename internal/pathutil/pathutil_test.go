@@ -123,5 +123,3 @@ func TestResolveWorkspacePathAllowsMissingChildUnderRegularFile(t *testing.T) {
 		t.Fatalf("expected missing=true rel=dir/kept.go, got missing=%v rel=%q", missing, rel)
 	}
 }
-
-

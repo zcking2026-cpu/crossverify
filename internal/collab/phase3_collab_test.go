@@ -869,14 +869,14 @@ func TestPhase3ReplayBackwardCompatAndForgedEpistemicConfirmed(t *testing.T) {
 				MaxRounds:    5,
 				Messages: []types.DiscussionMessage{
 					{
-						ID:         "msg_1",
-						ThreadID:   "thr_legacy",
-						Sequence:   1,
-						Round:      1,
-						Author:     "claude",
-						Stance:     types.StanceClaim,
-						Content:    "Missing guard",
-						CreatedAt:  now,
+						ID:        "msg_1",
+						ThreadID:  "thr_legacy",
+						Sequence:  1,
+						Round:     1,
+						Author:    "claude",
+						Stance:    types.StanceClaim,
+						Content:   "Missing guard",
+						CreatedAt: now,
 					},
 				},
 				Summary: &types.ThreadSummary{

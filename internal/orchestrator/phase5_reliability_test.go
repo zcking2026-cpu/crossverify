@@ -1962,8 +1962,8 @@ func TestPhase5NonGitCommandVerifyWithExcludedDirs(t *testing.T) {
 
 	ws := t.TempDir()
 	for rel, body := range map[string]string{
-		"app.go":                   "package app\nfunc Run() string { return \"bug_nongit_v1\" }\n",
-		"vendor/dep/lib.go":        "package dep\nfunc Helper() string { return \"vendor_v1\" }\n",
+		"app.go":                    "package app\nfunc Run() string { return \"bug_nongit_v1\" }\n",
+		"vendor/dep/lib.go":         "package dep\nfunc Helper() string { return \"vendor_v1\" }\n",
 		"node_modules/pkg/index.js": "module.exports = 'nm_v1';\n",
 	} {
 		full := filepath.Join(ws, filepath.FromSlash(rel))
@@ -2414,9 +2414,9 @@ func TestPhase5NonGitCommandVerifyWithExplicitVendorAffectedFile(t *testing.T) {
 
 	ws := t.TempDir()
 	for rel, body := range map[string]string{
-		"app.go":                   "package app\nfunc Run() string { return \"ok\" }\n",
-		"vendor/untouched/dep.go":  "package untouched\nfunc Dep() string { return \"dep_v1\" }\n",
-		"vendor/fix/patch.go":      "package fix\nfunc Patch() string { return \"bug_vendor_v1\" }\n",
+		"app.go":                  "package app\nfunc Run() string { return \"ok\" }\n",
+		"vendor/untouched/dep.go": "package untouched\nfunc Dep() string { return \"dep_v1\" }\n",
+		"vendor/fix/patch.go":     "package fix\nfunc Patch() string { return \"bug_vendor_v1\" }\n",
 	} {
 		full := filepath.Join(ws, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {

@@ -72,27 +72,54 @@ func TestExecutionLeaseStoreNilZeroLazyAndReadOnlyNoArtifacts(t *testing.T) {
 	t0 := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
 
 	for name, err := range map[string]error{
-		"nil LeasePath":                    func() error { _, e := (*ExecutionLeaseStore)(nil).LeasePath(wsHash); return e }(),
-		"zero LeasePath":                   func() error { _, e := (&ExecutionLeaseStore{}).LeasePath(wsHash); return e }(),
-		"nil AcquireLease":                 func() error { _, e := (*ExecutionLeaseStore)(nil).AcquireLease(wsHash, "/ws", "aud", "t1", "att", 60); return e }(),
-		"zero HeartbeatLease":              func() error { _, e := (&ExecutionLeaseStore{}).HeartbeatLease(wsHash, "att", "own_x"); return e }(),
-		"nil BeginPromotion":               func() error { _, e := (*ExecutionLeaseStore)(nil).BeginPromotionIntent(wsHash, "att", "own_x", types.PromotionIntent{}); return e }(),
-		"nil CommitPromotion":              func() error { _, e := (*ExecutionLeaseStore)(nil).CommitPromotionIntent(wsHash, "att", "own_x"); return e }(),
-		"nil QuarantineLease":              func() error { _, e := (*ExecutionLeaseStore)(nil).QuarantineLease(wsHash, "att", "own_x", "r", ""); return e }(),
-		"nil ClaimRecoveryLease":           func() error { _, _, e := (*ExecutionLeaseStore)(nil).ClaimRecoveryLease(wsHash, "aud", "t1", "att", 1); return e }(),
+		"nil LeasePath":  func() error { _, e := (*ExecutionLeaseStore)(nil).LeasePath(wsHash); return e }(),
+		"zero LeasePath": func() error { _, e := (&ExecutionLeaseStore{}).LeasePath(wsHash); return e }(),
+		"nil AcquireLease": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).AcquireLease(wsHash, "/ws", "aud", "t1", "att", 60)
+			return e
+		}(),
+		"zero HeartbeatLease": func() error { _, e := (&ExecutionLeaseStore{}).HeartbeatLease(wsHash, "att", "own_x"); return e }(),
+		"nil BeginPromotion": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).BeginPromotionIntent(wsHash, "att", "own_x", types.PromotionIntent{})
+			return e
+		}(),
+		"nil CommitPromotion": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).CommitPromotionIntent(wsHash, "att", "own_x")
+			return e
+		}(),
+		"nil QuarantineLease": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).QuarantineLease(wsHash, "att", "own_x", "r", "")
+			return e
+		}(),
+		"nil ClaimRecoveryLease": func() error {
+			_, _, e := (*ExecutionLeaseStore)(nil).ClaimRecoveryLease(wsHash, "aud", "t1", "att", 1)
+			return e
+		}(),
 		"nil CompleteRecoveryLease":         (*ExecutionLeaseStore)(nil).CompleteRecoveryLease(wsHash, "aud", "t1", "att", "rec_x", true, ""),
 		"nil ReconcileQuarantineForAttempt": (*ExecutionLeaseStore)(nil).ReconcileQuarantineForAttempt(wsHash, "aud", "t1", "att", "rec_x"),
 		"nil FinalizePromotedLeaseIfUnchanged": func() error {
 			_, e := (*ExecutionLeaseStore)(nil).FinalizePromotedLeaseIfUnchanged(wsHash, "aud", "t1", "att", t0, "r")
 			return e
 		}(),
-		"nil ReleaseLease":                 (*ExecutionLeaseStore)(nil).ReleaseLease(wsHash, "att", "own_x"),
-		"nil LoadArtifactFree":             func() error { _, e := (*ExecutionLeaseStore)(nil).LoadLeaseArtifactFree(wsHash); return e }(),
-		"nil RecoverAllLeases":             func() error { _, _, e := (*ExecutionLeaseStore)(nil).RecoverAllLeases(); return e }(),
-		"nil SaveTaskApproval":             func() error { _, e := (*ExecutionLeaseStore)(nil).SaveTaskApproval(makeValidTaskApproval(wsHash, t0)); return e }(),
-		"nil FindTaskApproval":             func() error { _, e := (*ExecutionLeaseStore)(nil).FindValidTaskApproval(wsHash, "a", "t", 1, "d", t0); return e }(),
-		"nil SaveConfirm":                  func() error { _, e := (*ExecutionLeaseStore)(nil).SaveConsequentialConfirmation(makeValidConsequentialConfirmation(wsHash, t0)); return e }(),
-		"nil FindConfirm":                  func() error { _, e := (*ExecutionLeaseStore)(nil).FindValidConsequentialConfirmation(wsHash, "a", "t", 1, "att", "b", "p", "d", t0); return e }(),
+		"nil ReleaseLease":     (*ExecutionLeaseStore)(nil).ReleaseLease(wsHash, "att", "own_x"),
+		"nil LoadArtifactFree": func() error { _, e := (*ExecutionLeaseStore)(nil).LoadLeaseArtifactFree(wsHash); return e }(),
+		"nil RecoverAllLeases": func() error { _, _, e := (*ExecutionLeaseStore)(nil).RecoverAllLeases(); return e }(),
+		"nil SaveTaskApproval": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).SaveTaskApproval(makeValidTaskApproval(wsHash, t0))
+			return e
+		}(),
+		"nil FindTaskApproval": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).FindValidTaskApproval(wsHash, "a", "t", 1, "d", t0)
+			return e
+		}(),
+		"nil SaveConfirm": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).SaveConsequentialConfirmation(makeValidConsequentialConfirmation(wsHash, t0))
+			return e
+		}(),
+		"nil FindConfirm": func() error {
+			_, e := (*ExecutionLeaseStore)(nil).FindValidConsequentialConfirmation(wsHash, "a", "t", 1, "att", "b", "p", "d", t0)
+			return e
+		}(),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "not initialized") {
 			t.Fatalf("%s error = %v, want initialized error", name, err)
@@ -661,11 +688,21 @@ func TestExecutionLeaseStoreTaskApprovalBindingTamperAndExpiry(t *testing.T) {
 
 	// Mismatched revision, affectedFilesDigest, taskID, auditID, wsHash -> nil, nil.
 	for label, call := range map[string]func() (*types.TaskApprovalRecord, error){
-		"wrong wsHash":   func() (*types.TaskApprovalRecord, error) { return store.FindValidTaskApproval(testExecWorkspaceHash("other"), "aud_exec_1", "task_1", 2, digA, t0.Add(10*time.Minute)) },
-		"wrong auditID":  func() (*types.TaskApprovalRecord, error) { return store.FindValidTaskApproval(wsHash, "aud_other", "task_1", 2, digA, t0.Add(10*time.Minute)) },
-		"wrong taskID":   func() (*types.TaskApprovalRecord, error) { return store.FindValidTaskApproval(wsHash, "aud_exec_1", "task_other", 2, digA, t0.Add(10*time.Minute)) },
-		"wrong revision": func() (*types.TaskApprovalRecord, error) { return store.FindValidTaskApproval(wsHash, "aud_exec_1", "task_1", 3, digA, t0.Add(10*time.Minute)) },
-		"wrong digest":   func() (*types.TaskApprovalRecord, error) { return store.FindValidTaskApproval(wsHash, "aud_exec_1", "task_1", 2, ComputeAffectedFilesDigest([]string{"other.go"}), t0.Add(10*time.Minute)) },
+		"wrong wsHash": func() (*types.TaskApprovalRecord, error) {
+			return store.FindValidTaskApproval(testExecWorkspaceHash("other"), "aud_exec_1", "task_1", 2, digA, t0.Add(10*time.Minute))
+		},
+		"wrong auditID": func() (*types.TaskApprovalRecord, error) {
+			return store.FindValidTaskApproval(wsHash, "aud_other", "task_1", 2, digA, t0.Add(10*time.Minute))
+		},
+		"wrong taskID": func() (*types.TaskApprovalRecord, error) {
+			return store.FindValidTaskApproval(wsHash, "aud_exec_1", "task_other", 2, digA, t0.Add(10*time.Minute))
+		},
+		"wrong revision": func() (*types.TaskApprovalRecord, error) {
+			return store.FindValidTaskApproval(wsHash, "aud_exec_1", "task_1", 3, digA, t0.Add(10*time.Minute))
+		},
+		"wrong digest": func() (*types.TaskApprovalRecord, error) {
+			return store.FindValidTaskApproval(wsHash, "aud_exec_1", "task_1", 2, ComputeAffectedFilesDigest([]string{"other.go"}), t0.Add(10*time.Minute))
+		},
 	} {
 		got, err := call()
 		if err != nil || got != nil {

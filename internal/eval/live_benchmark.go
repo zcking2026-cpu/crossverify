@@ -149,17 +149,17 @@ func RunLiveIndependentIntelligenceBenchmark(
 	}
 
 	var (
-		budgetExhausted       bool
-		boundViolated         bool
-		succeededAnyArm       int
-		singleAttempted       int
-		multiAttempted        int
-		firstActionableErr    error
-		singleQualifiedByID   = make(map[string]IndependentProjectResult)
-		multiQualifiedByID    = make(map[string]IndependentProjectResult)
-		diagRecorded          = make(map[string]bool)
-		degradedRecorded      = make(map[string]bool)
-		skippedRecorded       = make(map[string]bool)
+		budgetExhausted     bool
+		boundViolated       bool
+		succeededAnyArm     int
+		singleAttempted     int
+		multiAttempted      int
+		firstActionableErr  error
+		singleQualifiedByID = make(map[string]IndependentProjectResult)
+		multiQualifiedByID  = make(map[string]IndependentProjectResult)
+		diagRecorded        = make(map[string]bool)
+		degradedRecorded    = make(map[string]bool)
+		skippedRecorded     = make(map[string]bool)
 	)
 	recordProjectDiagnostic := func(projectID, diag string) {
 		trimmed := strings.TrimSpace(diag)

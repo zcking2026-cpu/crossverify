@@ -47,12 +47,12 @@ func TestDecisionEnginePureNonMutatingAndOrderIndependent(t *testing.T) {
 			ok      bool
 		}{
 			false: {
-				"app.go":         {rel: "app.go", missing: false, ok: true},
-				"other.go":       {rel: "other.go", missing: false, ok: true},
-				"docs/plan.md":   {rel: "docs/plan.md", missing: false, ok: true},
+				"app.go":          {rel: "app.go", missing: false, ok: true},
+				"other.go":        {rel: "other.go", missing: false, ok: true},
+				"docs/plan.md":    {rel: "docs/plan.md", missing: false, ok: true},
 				"docs/missing.md": {rel: "docs/missing.md", missing: true, ok: true},
-				"staged_a.go":    {rel: "staged_a.go", missing: false, ok: true},
-				"staged_b.go":    {rel: "staged_b.go", missing: false, ok: true},
+				"staged_a.go":     {rel: "staged_a.go", missing: false, ok: true},
+				"staged_b.go":     {rel: "staged_b.go", missing: false, ok: true},
 			},
 			true: {
 				"app.go":   {rel: "app.go", missing: false, ok: true},

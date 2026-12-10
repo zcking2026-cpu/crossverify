@@ -953,14 +953,40 @@ func TestPhase5ReplayStrictProofQualificationAndDigestSensitivity(t *testing.T) 
 		{name: "ev_cmd_check_digest", mutate: func(in *ReplayInput) { in.Evidence[1].CheckDigest = strings.Repeat("b", 64) }},
 		{name: "ev_summary", mutate: func(in *ReplayInput) { in.Evidence[0].Summary = "altered summary" }},
 		{name: "ev_created_by", mutate: func(in *ReplayInput) { in.Evidence[0].CreatedBy = "other-verifier" }},
-		{name: "finding_claim_location", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.Lineage.ClaimLocation = "pkg/auth.go:10-21"; in.Enrichments[fid] = enr }},
-		{name: "finding_expected_behavior", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.ExpectedBehavior = "Altered expected"; in.Enrichments[fid] = enr }},
-		{name: "finding_actual_behavior", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.ActualBehavior = "Altered actual"; in.Enrichments[fid] = enr }},
-		{name: "finding_root_cause", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.RootCause = "Altered cause"; in.Enrichments[fid] = enr }},
-		{name: "finding_user_impact", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.UserImpact = "Altered impact"; in.Enrichments[fid] = enr }},
-		{name: "finding_raw_id", mutate: func(in *ReplayInput) { enr := in.Enrichments[fid]; enr.Lineage.RawID = "F-999"; in.Enrichments[fid] = enr }},
+		{name: "finding_claim_location", mutate: func(in *ReplayInput) {
+			enr := in.Enrichments[fid]
+			enr.Lineage.ClaimLocation = "pkg/auth.go:10-21"
+			in.Enrichments[fid] = enr
+		}},
+		{name: "finding_expected_behavior", mutate: func(in *ReplayInput) {
+			enr := in.Enrichments[fid]
+			enr.ExpectedBehavior = "Altered expected"
+			in.Enrichments[fid] = enr
+		}},
+		{name: "finding_actual_behavior", mutate: func(in *ReplayInput) {
+			enr := in.Enrichments[fid]
+			enr.ActualBehavior = "Altered actual"
+			in.Enrichments[fid] = enr
+		}},
+		{name: "finding_root_cause", mutate: func(in *ReplayInput) {
+			enr := in.Enrichments[fid]
+			enr.RootCause = "Altered cause"
+			in.Enrichments[fid] = enr
+		}},
+		{name: "finding_user_impact", mutate: func(in *ReplayInput) {
+			enr := in.Enrichments[fid]
+			enr.UserImpact = "Altered impact"
+			in.Enrichments[fid] = enr
+		}},
+		{name: "finding_raw_id", mutate: func(in *ReplayInput) {
+			enr := in.Enrichments[fid]
+			enr.Lineage.RawID = "F-999"
+			in.Enrichments[fid] = enr
+		}},
 		{name: "thread_topic", mutate: func(in *ReplayInput) { in.Threads[0].Topic = "Altered topic" }},
-		{name: "thread_finding_ids", mutate: func(in *ReplayInput) { in.Threads[0].FindingIDs = append(in.Threads[0].FindingIDs, "fnd:r1:claude:F-011#1") }},
+		{name: "thread_finding_ids", mutate: func(in *ReplayInput) {
+			in.Threads[0].FindingIDs = append(in.Threads[0].FindingIDs, "fnd:r1:claude:F-011#1")
+		}},
 		{name: "thread_message_content", mutate: func(in *ReplayInput) { in.Threads[0].Messages[0].Content = "Altered debate message" }},
 		{name: "thread_summary_claim", mutate: func(in *ReplayInput) { in.Threads[0].Summary.OriginalClaim = "Altered claim" }},
 		{name: "thread_summary_counterarguments", mutate: func(in *ReplayInput) { in.Threads[0].Summary.KeyCounterarguments = []string{"altered counter"} }},

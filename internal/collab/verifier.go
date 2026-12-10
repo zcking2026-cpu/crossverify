@@ -24,12 +24,12 @@ type VerifyRequest struct {
 	SnapshotSHA             string
 	DisableSnapshotFallback bool
 	FindingIDs              []string
-	Enrichments     map[string]types.FindingEnrichment
-	TrustedCommands map[string]types.VerifyCommand
-	CommandIDs      []string
-	FindingChecks   []types.FindingValidationCheck
-	CreatedBy       string
-	Now             time.Time
+	Enrichments             map[string]types.FindingEnrichment
+	TrustedCommands         map[string]types.VerifyCommand
+	CommandIDs              []string
+	FindingChecks           []types.FindingValidationCheck
+	CreatedBy               string
+	Now                     time.Time
 }
 
 // VerifyResult contains newly observed EvidenceReferences, updated FindingEnrichments,
@@ -54,16 +54,16 @@ type fileCheckOutcome struct {
 }
 
 var (
-	boilerplatePackageRe    = regexp.MustCompile(`^package\s+[A-Za-z_][A-Za-z0-9_]*$`)
-	boilerplateImportRe     = regexp.MustCompile(`^import(?:\s+\(|\s+"[^"]*")$`)
-	boilerplateFuncDeclRe   = regexp.MustCompile(`^func\s+(?:\([^)]*\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)(?:\s*[^\{]*)(?:\{\s*\}|\{)?\s*$`)
-	boilerplateTypeDeclRe   = regexp.MustCompile(`^type\s+[A-Za-z_][A-Za-z0-9_]*\s+(?:struct|interface)\s*(?:\{\s*\}|\{)?\s*$`)
-	boilerplateCommentRe    = regexp.MustCompile(`^(?://|/\*)`)
+	boilerplatePackageRe       = regexp.MustCompile(`^package\s+[A-Za-z_][A-Za-z0-9_]*$`)
+	boilerplateImportRe        = regexp.MustCompile(`^import(?:\s+\(|\s+"[^"]*")$`)
+	boilerplateFuncDeclRe      = regexp.MustCompile(`^func\s+(?:\([^)]*\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)(?:\s*[^\{]*)(?:\{\s*\}|\{)?\s*$`)
+	boilerplateTypeDeclRe      = regexp.MustCompile(`^type\s+[A-Za-z_][A-Za-z0-9_]*\s+(?:struct|interface)\s*(?:\{\s*\}|\{)?\s*$`)
+	boilerplateCommentRe       = regexp.MustCompile(`^(?://|/\*)`)
 	blankDiscardPredicateRe    = regexp.MustCompile(`^\s*_\s*=\s*\S+`)
 	distinctiveExprPredicateRe = regexp.MustCompile(`:=|!=|==|<=|>=|<-|&&|\|\||(?:^|[^!<>=])=(?:[^=]|$)`)
-	claimClauseSplitRe      = regexp.MustCompile(`[\r\n;]+|\.(?:\s+|$)|,\s*(?:but|yet|while|whereas|however|although|though)\b|\b(?:but|whereas|however|although|though|while)\b`)
-	clauseCodeSyntaxRe      = regexp.MustCompile(`[a-z_][a-z0-9_]*\(|[{}=\x60]|:=|!=|==|<=|>=|<-|&&|\|\||[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*`)
-	affirmativeAssertionRe  = regexp.MustCompile(
+	claimClauseSplitRe         = regexp.MustCompile(`[\r\n;]+|\.(?:\s+|$)|,\s*(?:but|yet|while|whereas|however|although|though)\b|\b(?:but|whereas|however|although|though|while)\b`)
+	clauseCodeSyntaxRe         = regexp.MustCompile(`[a-z_][a-z0-9_]*\(|[{}=\x60]|:=|!=|==|<=|>=|<-|&&|\|\||[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*`)
+	affirmativeAssertionRe     = regexp.MustCompile(
 		`\b(?:is|are|was|were|has|have|had|does|do|did|will|can|may|always|directly|unconditionally|synchronously|hardcoded|` +
 			`calls?|called|calling|uses?|used|using|runs?|ran|running|returns?|returned|returning|sets?|assigns?|assigned|` +
 			`writes?|wrote|written|reads?|read|checks?|checked|verifies|verified|validates?|validated|enforces?|enforced|` +
@@ -79,7 +79,7 @@ var (
 			`unauthorized|spoofed|forged|broken|wrong|incorrect|stale|unsafe)\b`,
 	)
 	verbLogsAssertionRe = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:server|app|handler|cmd|command|test|repro[a-z0-9_]*|unit[a-z0-9_]*|[a-z0-9_]+\.[a-z0-9]+:\d+(?:-\d+)?)\s+logs\b|\blogs\s+(?:plaintext|raw|secret|token|key|password|credential|verified|reproduced|error|failure|warning)\b`)
-	postPosedAbsenceRe      = regexp.MustCompile(
+	postPosedAbsenceRe  = regexp.MustCompile(
 		`\b(?:is|are|was|were)\s+(?:absent|omitted|skipped|unimplemented|not\s+(?:called|used|checked|set|validated|enforced|implemented|present|found|invoked|applied|rotated|configured)|never\s+(?:called|used|checked|set|validated|enforced|invoked|applied|rotated|configured))\b` +
 			`|\b(?:is|are|was|were)\s+(?:missing|lacking)\s*(?:$|(?:on|in|at|from|for|when|during|after|before|across|within|here|there|and|or|so|which|that|,)\b)` +
 			`|\b(?:missing|absent|omitted|unimplemented|not\s+(?:called|used|checked|set|validated|enforced|implemented|present|found|invoked|applied|rotated|configured)|never\s+(?:called|used|checked|set|validated|enforced|invoked|applied|rotated|configured))\s*$`,

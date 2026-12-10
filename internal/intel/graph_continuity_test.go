@@ -62,12 +62,12 @@ func TestPlaceOrder(t *testing.T) {
 
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	dec := buildCanonicalDecision(t, types.DecisionRecord{
-		ID:          "dec_checkout_1",
-		AuditID:     "aud_shop_1",
-		Outcome:     types.DecisionAccept,
-		Rationale:   "Require positive order quantities",
-		FindingIDs:  []string{"F-001"},
-		CreatedAt:   now,
+		ID:         "dec_checkout_1",
+		AuditID:    "aud_shop_1",
+		Outcome:    types.DecisionAccept,
+		Rationale:  "Require positive order quantities",
+		FindingIDs: []string{"F-001"},
+		CreatedAt:  now,
 	})
 	if !UpsertDecisionInGraph(g1, sb, dec, []string{"pkg/checkout/service.go"}, now) {
 		t.Fatalf("expected UpsertDecisionInGraph to succeed")

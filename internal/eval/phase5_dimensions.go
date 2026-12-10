@@ -31,9 +31,9 @@ import (
 const EvaluationModePhase5Quality = "phase5_engineering_quality_benchmark"
 
 type labeled12DFixture struct {
-	Fixture           BenchmarkFixture
-	TargetDimensions  map[string]EngineeringDimension
-	RemediatedFiles   map[string]string
+	Fixture          BenchmarkFixture
+	TargetDimensions map[string]EngineeringDimension
+	RemediatedFiles  map[string]string
 }
 
 // RunPhase5EngineeringQualityBenchmark runs real CrossVerify engines across:
@@ -553,52 +553,52 @@ func NewHandler(st store.Repository, expectedToken string) *http.Server {
 		},
 		FunctionalBlindSpots: []GroundTruthItem{
 			{
-				ID:                     "GAP-01",
-				Title:                  "Missing /api/v1/revoke session revocation endpoint",
-				File:                   "pkg/api/api.go",
-				Line:                   17,
-				Class:                  types.ReqExplicit,
-				Severity:               types.SeverityHigh,
-				ExpectedEvidence:       "pkg/api/api.go registers only /api/v1/items and omits /api/v1/revoke handler.",
-				CheckCommandID:         "check_12d_gap_01_revoke_absent",
-				CheckCommandArgs:       []string{"git", "grep", "-F", "-n", "/api/v1/revoke", "--", "pkg/api/api.go"},
-				CheckExpectedExitCode:  intPtr(1),
+				ID:                    "GAP-01",
+				Title:                 "Missing /api/v1/revoke session revocation endpoint",
+				File:                  "pkg/api/api.go",
+				Line:                  17,
+				Class:                 types.ReqExplicit,
+				Severity:              types.SeverityHigh,
+				ExpectedEvidence:      "pkg/api/api.go registers only /api/v1/items and omits /api/v1/revoke handler.",
+				CheckCommandID:        "check_12d_gap_01_revoke_absent",
+				CheckCommandArgs:      []string{"git", "grep", "-F", "-n", "/api/v1/revoke", "--", "pkg/api/api.go"},
+				CheckExpectedExitCode: intPtr(1),
 			},
 			{
-				ID:                     "GAP-02",
-				Title:                  "API error responses omit retry_hint caller guidance",
-				File:                   "pkg/api/api.go",
-				Line:                   19,
-				Class:                  types.ReqImplied,
-				Severity:               types.SeverityMedium,
-				ExpectedEvidence:       "pkg/api/api.go writes bare status headers and omits retry_hint error response JSON.",
-				CheckCommandID:         "check_12d_gap_02_retry_hint_absent",
-				CheckCommandArgs:       []string{"git", "grep", "-F", "-n", "retry_hint", "--", "pkg/api/api.go"},
-				CheckExpectedExitCode:  intPtr(1),
+				ID:                    "GAP-02",
+				Title:                 "API error responses omit retry_hint caller guidance",
+				File:                  "pkg/api/api.go",
+				Line:                  19,
+				Class:                 types.ReqImplied,
+				Severity:              types.SeverityMedium,
+				ExpectedEvidence:      "pkg/api/api.go writes bare status headers and omits retry_hint error response JSON.",
+				CheckCommandID:        "check_12d_gap_02_retry_hint_absent",
+				CheckCommandArgs:      []string{"git", "grep", "-F", "-n", "retry_hint", "--", "pkg/api/api.go"},
+				CheckExpectedExitCode: intPtr(1),
 			},
 			{
-				ID:                     "GAP-03",
-				Title:                  "Missing type Repository interface decoupling boundary in pkg/store",
-				File:                   "pkg/store/store.go",
-				Line:                   12,
-				Class:                  types.ReqImplied,
-				Severity:               types.SeverityMedium,
-				ExpectedEvidence:       "pkg/store/store.go couples callers directly to concrete *Store without type Repository interface.",
-				CheckCommandID:         "check_12d_gap_03_repo_iface_absent",
-				CheckCommandArgs:       []string{"git", "grep", "-F", "-n", "type Repository interface", "--", "pkg/store/store.go"},
-				CheckExpectedExitCode:  intPtr(1),
+				ID:                    "GAP-03",
+				Title:                 "Missing type Repository interface decoupling boundary in pkg/store",
+				File:                  "pkg/store/store.go",
+				Line:                  12,
+				Class:                 types.ReqImplied,
+				Severity:              types.SeverityMedium,
+				ExpectedEvidence:      "pkg/store/store.go couples callers directly to concrete *Store without type Repository interface.",
+				CheckCommandID:        "check_12d_gap_03_repo_iface_absent",
+				CheckCommandArgs:      []string{"git", "grep", "-F", "-n", "type Repository interface", "--", "pkg/store/store.go"},
+				CheckExpectedExitCode: intPtr(1),
 			},
 			{
-				ID:                     "GAP-04",
-				Title:                  "Store test suite omits TestConcurrentSave parallel race test",
-				File:                   "pkg/store/store_test.go",
-				Line:                   5,
-				Class:                  types.ReqExplicit,
-				Severity:               types.SeverityHigh,
-				ExpectedEvidence:       "pkg/store/store_test.go lacks TestConcurrentSave test exercising concurrent Store.Save calls.",
-				CheckCommandID:         "check_12d_gap_04_concurrent_test_absent",
-				CheckCommandArgs:       []string{"git", "grep", "-F", "-n", "TestConcurrentSave", "--", "pkg/store/store_test.go"},
-				CheckExpectedExitCode:  intPtr(1),
+				ID:                    "GAP-04",
+				Title:                 "Store test suite omits TestConcurrentSave parallel race test",
+				File:                  "pkg/store/store_test.go",
+				Line:                  5,
+				Class:                 types.ReqExplicit,
+				Severity:              types.SeverityHigh,
+				ExpectedEvidence:      "pkg/store/store_test.go lacks TestConcurrentSave test exercising concurrent Store.Save calls.",
+				CheckCommandID:        "check_12d_gap_04_concurrent_test_absent",
+				CheckCommandArgs:      []string{"git", "grep", "-F", "-n", "TestConcurrentSave", "--", "pkg/store/store_test.go"},
+				CheckExpectedExitCode: intPtr(1),
 			},
 		},
 		OptionalOpportunities: []GroundTruthItem{
@@ -1726,16 +1726,16 @@ func TestRunArchive(t *testing.T) {
 
 	// Independent ground-truth expectations keyed by deterministic gap signature.
 	expectedPerspPrefixes := map[string]EngineeringDimension{
-		string(types.PerspectiveFunctionalCompleteness) + "|README.md":            DimFunctionalCompleteness,
-		string(types.PerspectiveProductOpportunities) + "|pkg/ledger/":           DimArchitecture,
-		string(types.PerspectiveArchitecture) + "|pkg/ledger/":                   DimArchitecture,
-		string(types.PerspectiveReliability) + "|pkg/ledger/":                    DimReliability,
-		string(types.PerspectivePerformance) + "|pkg/ledger/":                    DimPerformance,
-		string(types.PerspectiveExtensibility) + "|pkg/ledger/":                  DimExtensibility,
-		string(types.PerspectiveMaintainability) + "|pkg/ledger/":                DimMaintainability,
-		string(types.PerspectiveCompatibility) + "|pkg/ledger/":                  DimCompatibility,
-		string(types.PerspectiveUserExperience) + "|pkg/api/":                    DimUserExperience,
-		string(types.PerspectiveReliability) + "|pkg/worker/":                    DimReliability,
+		string(types.PerspectiveFunctionalCompleteness) + "|README.md": DimFunctionalCompleteness,
+		string(types.PerspectiveProductOpportunities) + "|pkg/ledger/": DimArchitecture,
+		string(types.PerspectiveArchitecture) + "|pkg/ledger/":         DimArchitecture,
+		string(types.PerspectiveReliability) + "|pkg/ledger/":          DimReliability,
+		string(types.PerspectivePerformance) + "|pkg/ledger/":          DimPerformance,
+		string(types.PerspectiveExtensibility) + "|pkg/ledger/":        DimExtensibility,
+		string(types.PerspectiveMaintainability) + "|pkg/ledger/":      DimMaintainability,
+		string(types.PerspectiveCompatibility) + "|pkg/ledger/":        DimCompatibility,
+		string(types.PerspectiveUserExperience) + "|pkg/api/":          DimUserExperience,
+		string(types.PerspectiveReliability) + "|pkg/worker/":          DimReliability,
 	}
 	expectedRiskCategories := map[types.EvolutionRiskCategory]EngineeringDimension{
 		types.RiskDependencyGrowth:         DimLongTermSustainability,

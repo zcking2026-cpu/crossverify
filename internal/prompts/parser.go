@@ -240,12 +240,12 @@ type rawStage3Result struct {
 }
 
 type rawRoundResult struct {
-	Verdict                  types.Verdict            `json:"verdict"`
-	Summary                  string                   `json:"summary,omitempty"`
-	DerivedInvariants        []types.DerivedInvariant `json:"derived_invariants"`
-	Stage1PlanChecks         []types.Stage1Check      `json:"stage1_plan_checks"`
-	Stage2CodeAndTests       rawStage2Result          `json:"stage2_code_and_tests"`
-	Stage3SecurityInvariants rawStage3Result          `json:"stage3_security_invariants"`
+	Verdict                  types.Verdict                           `json:"verdict"`
+	Summary                  string                                  `json:"summary,omitempty"`
+	DerivedInvariants        []types.DerivedInvariant                `json:"derived_invariants"`
+	Stage1PlanChecks         []types.Stage1Check                     `json:"stage1_plan_checks"`
+	Stage2CodeAndTests       rawStage2Result                         `json:"stage2_code_and_tests"`
+	Stage3SecurityInvariants rawStage3Result                         `json:"stage3_security_invariants"`
 	OptionEvaluation         *types.OptionEvaluation                 `json:"option_evaluation,omitempty"`
 	Findings                 []types.Finding                         `json:"findings"`
 	FindingChecks            map[string]types.FindingValidationCheck `json:"finding_checks,omitempty"`

@@ -317,12 +317,12 @@ func TestPhase8LongTermMemoryReasonsFailuresBaselinesAndBackfill(t *testing.T) {
 
 	// Record Decision via svc.Decide with AcceptedRecommendationReasons!
 	decResp, err := svc.Decide(ctx, transport.DecideRequest{
-		Action:                    "record",
-		AuditID:                   auditID,
-		FindingIDs:                []string{"F-001"},
-		Outcome:                   types.DecisionPartialAccept,
-		Rationale:                 "Accept structured test addition while deferring global lock",
-		AcceptedRecommendations:   []string{accSolKey},
+		Action:                  "record",
+		AuditID:                 auditID,
+		FindingIDs:              []string{"F-001"},
+		Outcome:                 types.DecisionPartialAccept,
+		Rationale:               "Accept structured test addition while deferring global lock",
+		AcceptedRecommendations: []string{accSolKey},
 		AcceptedRecommendationReasons: map[string]string{
 			accSolKey: "Addresses missing coverage on cancel.go cleanly without lock contention",
 		},

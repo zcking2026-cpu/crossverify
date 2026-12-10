@@ -1091,13 +1091,13 @@ func TestMigrateLiteralFixturesV0V1V2ReceiptsOldReaderAndV3FailClosed(t *testing
 		Binding         *types.PassBinding `json:"binding,omitempty"`
 	}
 	type oldV2Session struct {
-		SchemaVersion int                  `json:"schema_version,omitempty"`
-		AuditID       string               `json:"audit_id"`
-		Status        types.JobStatus      `json:"status"`
-		AuditType     types.AuditType      `json:"audit_type"`
-		LatestVerdict types.Verdict        `json:"latest_verdict,omitempty"`
-		PassBinding   *types.PassBinding   `json:"pass_binding,omitempty"`
-		HumanApproval *oldV2HumanApproval  `json:"human_approval,omitempty"`
+		SchemaVersion int                 `json:"schema_version,omitempty"`
+		AuditID       string              `json:"audit_id"`
+		Status        types.JobStatus     `json:"status"`
+		AuditType     types.AuditType     `json:"audit_type"`
+		LatestVerdict types.Verdict       `json:"latest_verdict,omitempty"`
+		PassBinding   *types.PassBinding  `json:"pass_binding,omitempty"`
+		HumanApproval *oldV2HumanApproval `json:"human_approval,omitempty"`
 	}
 	diskBytes, err := os.ReadFile(store.SessionPath("aud_fix_v2_receipts"))
 	if err != nil {

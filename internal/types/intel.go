@@ -356,16 +356,16 @@ type ProjectKnowledgeGraph struct {
 	DenyPolicyDigest          string                        `json:"deny_policy_digest,omitempty"`
 	ResolutionManifestDigests map[string]string             `json:"resolution_manifest_digests,omitempty"`
 	Complete                  bool                          `json:"complete"`
-	HintOnly                 bool                          `json:"hint_only,omitempty"`
-	AuthoritativeEnumeration bool                          `json:"authoritative_enumeration"`
-	SourceSnapshotDigest     string                        `json:"source_snapshot_digest,omitempty"`
-	Files                    map[string]KnowledgeFileState `json:"files,omitempty"`
-	Nodes                    map[string]KnowledgeNode      `json:"nodes,omitempty"`
-	Edges                    []KnowledgeEdge               `json:"edges,omitempty"`
-	QualityHistory           []GraphQualitySnapshot        `json:"quality_history,omitempty"`
-	PurgedDeniedCount        int                           `json:"purged_denied_count,omitempty"`
-	Warnings                 []string                      `json:"warnings,omitempty"`
-	SyncedAt                 time.Time                     `json:"synced_at"`
+	HintOnly                  bool                          `json:"hint_only,omitempty"`
+	AuthoritativeEnumeration  bool                          `json:"authoritative_enumeration"`
+	SourceSnapshotDigest      string                        `json:"source_snapshot_digest,omitempty"`
+	Files                     map[string]KnowledgeFileState `json:"files,omitempty"`
+	Nodes                     map[string]KnowledgeNode      `json:"nodes,omitempty"`
+	Edges                     []KnowledgeEdge               `json:"edges,omitempty"`
+	QualityHistory            []GraphQualitySnapshot        `json:"quality_history,omitempty"`
+	PurgedDeniedCount         int                           `json:"purged_denied_count,omitempty"`
+	Warnings                  []string                      `json:"warnings,omitempty"`
+	SyncedAt                  time.Time                     `json:"synced_at"`
 }
 
 // KnowledgeGraphSummary provides compact counts and freshness metadata for a ProjectKnowledgeGraph.
@@ -900,11 +900,11 @@ type ProjectUnderstanding struct {
 	TestingProfile         TestingProfile              `json:"testing_profile"`
 	LanguageCapabilities   []LanguageCapabilityProfile `json:"language_capabilities,omitempty"`
 	HistoricalDecisions    []CrossSessionRef           `json:"historical_decisions,omitempty"`
-	ClosureVerified        bool                 `json:"closure_verified"`
-	InventoryDrifted       bool                 `json:"inventory_drifted"`
-	StalePaths             []string             `json:"stale_paths,omitempty"`
-	Warnings               []string             `json:"warnings,omitempty"`
-	GeneratedAt            time.Time            `json:"generated_at"`
+	ClosureVerified        bool                        `json:"closure_verified"`
+	InventoryDrifted       bool                        `json:"inventory_drifted"`
+	StalePaths             []string                    `json:"stale_paths,omitempty"`
+	Warnings               []string                    `json:"warnings,omitempty"`
+	GeneratedAt            time.Time                   `json:"generated_at"`
 }
 
 // DiscoveryPerspective classifies the engineering or product lens of a DiscoveryOpportunity.
@@ -1330,7 +1330,7 @@ type EngineeringSummary struct {
 // ModelReasoningSummary separates deterministic static facts from model-assisted inference,
 // cross-model rebuttals, novelty caching, executed layers, degradation state, and synthesis guidance.
 type ModelReasoningSummary struct {
-	Mode                       string                     `json:"mode"` // single_model | independent_multi_model | same_family_multi_model | static_only_degraded
+	Mode                       string                     `json:"mode"`                   // single_model | independent_multi_model | same_family_multi_model | static_only_degraded
 	TriggerMode                string                     `json:"trigger_mode,omitempty"` // explicit_model | adaptive | static_only
 	TaskType                   TaskType                   `json:"task_type,omitempty"`
 	HostFamily                 string                     `json:"host_family,omitempty"`

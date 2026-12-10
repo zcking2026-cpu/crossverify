@@ -141,38 +141,38 @@ type DecisionFreshnessReport struct {
 
 // DecisionRecord is an append-only, digest-bound engineering decision record (Phase 3 / Phase 7).
 type DecisionRecord struct {
-	ID                          string                      `json:"id"`
-	AuditID                     string                      `json:"audit_id"`
-	ThreadID                    string                      `json:"thread_id,omitempty"`
-	FindingIDs                  []string                    `json:"finding_ids,omitempty"`
-	ProposalIDs                 []string                    `json:"proposal_ids,omitempty"`
-	ProposalDispositions        map[string]string           `json:"proposal_dispositions,omitempty"`
-	Outcome                     DecisionOutcome             `json:"outcome"`
-	Rationale                   string                      `json:"rationale"`
+	ID                            string                      `json:"id"`
+	AuditID                       string                      `json:"audit_id"`
+	ThreadID                      string                      `json:"thread_id,omitempty"`
+	FindingIDs                    []string                    `json:"finding_ids,omitempty"`
+	ProposalIDs                   []string                    `json:"proposal_ids,omitempty"`
+	ProposalDispositions          map[string]string           `json:"proposal_dispositions,omitempty"`
+	Outcome                       DecisionOutcome             `json:"outcome"`
+	Rationale                     string                      `json:"rationale"`
 	AcceptedRisks                 []string                    `json:"accepted_risks,omitempty"`
 	AcceptedRecommendations       []string                    `json:"accepted_recommendations,omitempty"`
 	AcceptedRecommendationReasons map[string]string           `json:"accepted_recommendation_reasons,omitempty"`
 	RejectedAlternatives          []string                    `json:"rejected_alternatives,omitempty"`
 	RejectedAlternativeReasons    map[string]string           `json:"rejected_alternative_reasons,omitempty"`
-	SnapshotSHA                 string                      `json:"snapshot_sha,omitempty"`
-	SnapshotFormat              string                      `json:"snapshot_format,omitempty"` // workspace_fingerprint_v2 | git_head_sha
-	ContractBaseline            []DecisionContractSignature `json:"contract_baseline,omitempty"`
-	RequirementBaseline         []DecisionContractSignature `json:"requirement_baseline,omitempty"`
-	RequirementBaselineCaptured bool                        `json:"requirement_baseline_captured,omitempty"`
-	CodeInventorySHA256         string                      `json:"code_inventory_sha256,omitempty"`
-	Evaluation                  *AlternativeEvaluation      `json:"evaluation,omitempty"`
-	SupersedesDecisionID        string                      `json:"supersedes_decision_id,omitempty"`
-	Author                      string                      `json:"author,omitempty"`
-	RecordDigest                string                      `json:"record_digest"`
-	CreatedAt                   time.Time                   `json:"created_at"`
+	SnapshotSHA                   string                      `json:"snapshot_sha,omitempty"`
+	SnapshotFormat                string                      `json:"snapshot_format,omitempty"` // workspace_fingerprint_v2 | git_head_sha
+	ContractBaseline              []DecisionContractSignature `json:"contract_baseline,omitempty"`
+	RequirementBaseline           []DecisionContractSignature `json:"requirement_baseline,omitempty"`
+	RequirementBaselineCaptured   bool                        `json:"requirement_baseline_captured,omitempty"`
+	CodeInventorySHA256           string                      `json:"code_inventory_sha256,omitempty"`
+	Evaluation                    *AlternativeEvaluation      `json:"evaluation,omitempty"`
+	SupersedesDecisionID          string                      `json:"supersedes_decision_id,omitempty"`
+	Author                        string                      `json:"author,omitempty"`
+	RecordDigest                  string                      `json:"record_digest"`
+	CreatedAt                     time.Time                   `json:"created_at"`
 }
 
 // BaselineRequirementItem captures one independently extracted requirement before seeing primary rationale (Phase 4).
 type BaselineRequirementItem struct {
-	ID                  string           `json:"id"`
-	Title               string           `json:"title"`
-	Description         string           `json:"description"`
-	Class               RequirementClass `json:"class"` // EXPLICIT | IMPLIED | OPTIONAL | NEEDS_CLARIFICATION
+	ID                  string                  `json:"id"`
+	Title               string                  `json:"title"`
+	Description         string                  `json:"description"`
+	Class               RequirementClass        `json:"class"` // EXPLICIT | IMPLIED | OPTIONAL | NEEDS_CLARIFICATION
 	DerivationRationale string                  `json:"derivation_rationale,omitempty"`
 	AcceptanceCriteria  []string                `json:"acceptance_criteria,omitempty"`
 	VerificationCheck   *FindingValidationCheck `json:"verification_check,omitempty"`

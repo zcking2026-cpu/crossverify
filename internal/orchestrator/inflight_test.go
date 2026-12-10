@@ -31,11 +31,11 @@ func TestCloneAdoptBaselineVerificationCheckDeepClone(t *testing.T) {
 		Summary:                 "Baseline with verification check",
 		Items: []types.BaselineRequirementItem{
 			{
-				ID:                  "REQ-001",
-				Title:               "Check exit code",
-				Description:         "Verify command exits with expected code",
-				Class:               types.ReqExplicit,
-				AcceptanceCriteria:  []string{"criterion-a"},
+				ID:                 "REQ-001",
+				Title:              "Check exit code",
+				Description:        "Verify command exits with expected code",
+				Class:              types.ReqExplicit,
+				AcceptanceCriteria: []string{"criterion-a"},
 				VerificationCheck: &types.FindingValidationCheck{
 					FindingID:         "REQ-001",
 					CommandID:         "cmd-orig",

@@ -53,25 +53,25 @@ type DiscussResponse struct {
 
 // DecideRequest is the wire DTO for the additive MCP tool `verify_decide` (Phase 3).
 type DecideRequest struct {
-	Action                     string                       `json:"action"` // record | list | get
-	AuditID                    string                       `json:"audit_id"`
-	DecisionID                 string                       `json:"decision_id,omitempty"`
-	ThreadID                   string                       `json:"thread_id,omitempty"`
-	FindingIDs                 []string                     `json:"finding_ids,omitempty"`
-	ProposalIDs                []string                     `json:"proposal_ids,omitempty"`
-	ProposalDispositions       map[string]string            `json:"proposal_dispositions,omitempty"`
-	Outcome                    types.DecisionOutcome        `json:"outcome,omitempty"`
-	Rationale                  string                       `json:"rationale,omitempty"`
+	Action                        string                       `json:"action"` // record | list | get
+	AuditID                       string                       `json:"audit_id"`
+	DecisionID                    string                       `json:"decision_id,omitempty"`
+	ThreadID                      string                       `json:"thread_id,omitempty"`
+	FindingIDs                    []string                     `json:"finding_ids,omitempty"`
+	ProposalIDs                   []string                     `json:"proposal_ids,omitempty"`
+	ProposalDispositions          map[string]string            `json:"proposal_dispositions,omitempty"`
+	Outcome                       types.DecisionOutcome        `json:"outcome,omitempty"`
+	Rationale                     string                       `json:"rationale,omitempty"`
 	AcceptedRisks                 []string                     `json:"accepted_risks,omitempty"`
 	AcceptedRecommendations       []string                     `json:"accepted_recommendations,omitempty"`
 	AcceptedRecommendationReasons map[string]string            `json:"accepted_recommendation_reasons,omitempty"`
 	RejectedAlternatives          []string                     `json:"rejected_alternatives,omitempty"`
 	RejectedAlternativeReasons    map[string]string            `json:"rejected_alternative_reasons,omitempty"`
-	Evaluation                 *types.AlternativeEvaluation `json:"evaluation,omitempty"`
-	SupersedesDecisionID       string                       `json:"supersedes_decision_id,omitempty"`
-	Author                     string                       `json:"author,omitempty"`
-	Detail                     string                       `json:"detail,omitempty"` // compact | full
-	IdempotencyKey             string                       `json:"idempotency_key,omitempty"`
+	Evaluation                    *types.AlternativeEvaluation `json:"evaluation,omitempty"`
+	SupersedesDecisionID          string                       `json:"supersedes_decision_id,omitempty"`
+	Author                        string                       `json:"author,omitempty"`
+	Detail                        string                       `json:"detail,omitempty"` // compact | full
+	IdempotencyKey                string                       `json:"idempotency_key,omitempty"`
 }
 
 // DecideResponse is returned by `verify_decide`.
@@ -120,18 +120,18 @@ type BaselineResponse struct {
 
 // FindingsRequest is the wire DTO for the additive MCP tool `verify_findings` (Phase 5).
 type FindingsRequest struct {
-	Action           string   `json:"action"` // list | get | validate | replay
-	AuditID          string   `json:"audit_id"`
-	FindingID        string   `json:"finding_id,omitempty"`
-	FindingIDs       []string `json:"finding_ids,omitempty"`
-	Severity         string   `json:"severity,omitempty"`
-	Category         string   `json:"category,omitempty"`
-	RequirementClass string   `json:"requirement_class,omitempty"`
+	Action           string                         `json:"action"` // list | get | validate | replay
+	AuditID          string                         `json:"audit_id"`
+	FindingID        string                         `json:"finding_id,omitempty"`
+	FindingIDs       []string                       `json:"finding_ids,omitempty"`
+	Severity         string                         `json:"severity,omitempty"`
+	Category         string                         `json:"category,omitempty"`
+	RequirementClass string                         `json:"requirement_class,omitempty"`
 	ValidationState  string                         `json:"validation_state,omitempty"`
 	VerifyCommands   []string                       `json:"verify_commands,omitempty"`
 	FindingChecks    []types.FindingValidationCheck `json:"finding_checks,omitempty"`
 	Detail           string                         `json:"detail,omitempty"` // compact | full
-	IdempotencyKey   string   `json:"idempotency_key,omitempty"`
+	IdempotencyKey   string                         `json:"idempotency_key,omitempty"`
 }
 
 // FindingsResponse is returned by `verify_findings`.
@@ -213,14 +213,14 @@ func (r *TasksRequest) Normalize() {
 
 // TasksResponse is returned by `verify_tasks`.
 type TasksResponse struct {
-	AuditID              string                         `json:"audit_id"`
-	CollaborationState   types.CollaborationState       `json:"collaboration_state"`
-	Task                 *types.ImprovementTask         `json:"task,omitempty"`
-	Tasks                []types.ImprovementTask        `json:"tasks,omitempty"`
-	Replayed             bool                           `json:"replayed,omitempty"`
-	NextAction           string                         `json:"next_action,omitempty"`
-	PermissionSummary    string                         `json:"permission_summary,omitempty"`
-	Warnings             []string                       `json:"warnings,omitempty"`
+	AuditID              string                          `json:"audit_id"`
+	CollaborationState   types.CollaborationState        `json:"collaboration_state"`
+	Task                 *types.ImprovementTask          `json:"task,omitempty"`
+	Tasks                []types.ImprovementTask         `json:"tasks,omitempty"`
+	Replayed             bool                            `json:"replayed,omitempty"`
+	NextAction           string                          `json:"next_action,omitempty"`
+	PermissionSummary    string                          `json:"permission_summary,omitempty"`
+	Warnings             []string                        `json:"warnings,omitempty"`
 	ExecutionPlan        *types.TaskExecutionPlan        `json:"execution_plan,omitempty"`
 	ActiveExecution      *types.TaskExecutionAttempt     `json:"active_execution,omitempty"`
 	ConfirmationRequired bool                            `json:"confirmation_required,omitempty"`

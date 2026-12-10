@@ -510,13 +510,13 @@ func EnsureImprovementItemTenDimensions(graph *types.ProjectKnowledgeGraph, item
 	}
 	if item.MaintenanceCost < 1 || item.MaintenanceCost > 5 {
 		item.MaintenanceCost = deriveMaintenanceCost(types.DiscoveryOpportunity{
-			Bucket:             item.Bucket,
-			EvidenceRefs:       item.EvidenceRefs,
-			ImplementationCost: item.ImplementationCost,
-			DependencyImpact:   item.DependencyImpact,
-			TechnicalRisk:      item.TechnicalRisk,
+			Bucket:              item.Bucket,
+			EvidenceRefs:        item.EvidenceRefs,
+			ImplementationCost:  item.ImplementationCost,
+			DependencyImpact:    item.DependencyImpact,
+			TechnicalRisk:       item.TechnicalRisk,
 			RecommendedSolution: item.RecommendedAction,
-			Title:              item.Title,
+			Title:               item.Title,
 		})
 	}
 	if item.Confidence <= 0 || item.Confidence > 1 {

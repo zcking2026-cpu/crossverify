@@ -185,7 +185,7 @@ func TestProviderAdaptersContractAllFiveProviders(t *testing.T) {
 					t.Fatalf("missing /responses instructions or max_output_tokens: %s", string(sawResponsesBody))
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"status":     "completed",
+					"status":      "completed",
 					"output_text": "fallback ignored when output has message",
 					"output": []any{
 						map[string]any{

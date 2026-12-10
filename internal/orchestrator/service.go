@@ -140,12 +140,12 @@ func (s *orchestratorTestSeams) fireOnBeforeStartupFinalizePromotedLease(wsHash,
 type Service struct {
 	*orchestratorTestSeams
 
-	cfg            *config.Config
-	store          *session.Store
-	collabStore    *session.CollabStore
-	baselineStore  *session.BaselineStore
-	idempStore     *session.IdempotencyStore
-	profileStore   *session.ProfileStore
+	cfg              *config.Config
+	store            *session.Store
+	collabStore      *session.CollabStore
+	baselineStore    *session.BaselineStore
+	idempStore       *session.IdempotencyStore
+	profileStore     *session.ProfileStore
 	knowledgeStore   *session.KnowledgeStore
 	execLeaseStore   *session.ExecutionLeaseStore
 	autoReviewStore  *session.AutoReviewStore

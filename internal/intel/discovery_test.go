@@ -284,10 +284,10 @@ func Handle() {}
 func TestValidateAndRankOpportunitiesDedupSortAndCap(t *testing.T) {
 	ws := t.TempDir()
 	writeTestFiles(t, ws, map[string]string{
-		"go.mod":         "module example.com/rank\n\ngo 1.24\n",
-		"pkg/a/a.go":     "package a\nfunc A() {}\n",
-		"pkg/b/b.go":     "package b\nfunc B() {}\n",
-		"pkg/c/c.go":     "package c\nfunc C() {}\n",
+		"go.mod":     "module example.com/rank\n\ngo 1.24\n",
+		"pkg/a/a.go": "package a\nfunc A() {}\n",
+		"pkg/b/b.go": "package b\nfunc B() {}\n",
+		"pkg/c/c.go": "package c\nfunc C() {}\n",
 	})
 	sb := newTestSandbox(t, ws, nil)
 	g, err := SyncGraph(context.Background(), sb, nil, DefaultSyncOptions())
@@ -719,8 +719,8 @@ func TestBuildDiscoveryModelPromptRedactionAndDenyFiltering(t *testing.T) {
 	ws := t.TempDir()
 	secretTok := "ghp_1234567890abcdef1234567890"
 	writeTestFiles(t, ws, map[string]string{
-		"go.mod": "module example.com/prompt\n\ngo 1.24\n",
-		"README.md": "# Prompt Demo\n\n- Integrate external billing webhook\n",
+		"go.mod":         "module example.com/prompt\n\ngo 1.24\n",
+		"README.md":      "# Prompt Demo\n\n- Integrate external billing webhook\n",
 		"pkg/svc/svc.go": "package svc\nfunc Process() {}\n",
 	})
 	sb := newTestSandbox(t, ws, nil)

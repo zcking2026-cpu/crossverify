@@ -232,4 +232,3 @@ func IsDevNullPath(p string) bool {
 	}
 	return runtime.GOOS == "windows" && strings.EqualFold(t, "NUL")
 }
-

@@ -749,7 +749,7 @@ func DynamicPatch(o *Order, target string) {
 					MaskedPositive: true,
 				},
 			},
-			NegativeKinds: []types.BusinessWorkflowGapKind{types.WorkflowGapMissingStateTransition},
+			NegativeKinds:         []types.BusinessWorkflowGapKind{types.WorkflowGapMissingStateTransition},
 			ExpectAbstentionKinds: []types.BusinessWorkflowGapKind{types.WorkflowGapMissingStateTransition},
 			ExpectAbstentions: []WorkflowAbstentionExpectation{
 				{

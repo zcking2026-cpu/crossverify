@@ -311,11 +311,11 @@ func TestPhase10HookReviewStopEditDuringRunWakesSuccessor_F004(t *testing.T) {
 		Defaults: config.DefaultConfig().Defaults,
 		Autonomy: config.DefaultAutonomyConfig(),
 		AutoReview: config.AutoReviewConfig{
-			Enabled:               config.BoolPtr(true),
-			DebounceSeconds:       config.IntPtr(0),
-			MinChangedLines:       2,
-			MaxReviewers:          1,
-			HookWaitSeconds:       config.IntPtr(5),
+			Enabled:                 config.BoolPtr(true),
+			DebounceSeconds:         config.IntPtr(0),
+			MinChangedLines:         2,
+			MaxReviewers:            1,
+			HookWaitSeconds:         config.IntPtr(5),
 			MaxConcurrentWorkspaces: 1,
 		},
 		Providers: map[string]config.ProviderConfig{

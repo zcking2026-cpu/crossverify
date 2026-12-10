@@ -914,23 +914,23 @@ func (m *MultiProviderEngine) runSingleCandidate(
 		var beforeSendErr error
 		sentAnyCall := false
 		resp, sendErr := DoWithRetryAndBreaker(sendCtx, RetryOptions{
-			Provider:            adapter.Name(),
-			Model:               req.Target.Model,
-			AuditID:             req.AuditID,
-			AttemptID:           req.AttemptID,
-			ReviewerAlias:       req.ReviewerAlias,
-			Phase:               fmt.Sprintf("round_%d_turn_%d", req.Round, turn),
+			Provider:              adapter.Name(),
+			Model:                 req.Target.Model,
+			AuditID:               req.AuditID,
+			AttemptID:             req.AttemptID,
+			ReviewerAlias:         req.ReviewerAlias,
+			Phase:                 fmt.Sprintf("round_%d_turn_%d", req.Round, turn),
 			Breaker:               m.breakerFor(adapter),
 			Ledger:                req.CostLedger,
 			SecondaryLedger:       req.SecondaryCostLedger,
 			AdditionalCostLedgers: req.AdditionalCostLedgers,
 			Bound:                 bound,
-			Pricing:             effPricing,
-			BudgetEnforced:      budgetEnforced,
-			ReestimateOnCeiling: func() (BillableUpperBound, types.ModelPricing, error) { return reestimateBound(true) },
-			MaxRetries:          tuning.maxHTTPRetries,
-			BaseDelay:           tuning.retryBackoffBase,
-			MaxDelay:            m.retryBackoffMax,
+			Pricing:               effPricing,
+			BudgetEnforced:        budgetEnforced,
+			ReestimateOnCeiling:   func() (BillableUpperBound, types.ModelPricing, error) { return reestimateBound(true) },
+			MaxRetries:            tuning.maxHTTPRetries,
+			BaseDelay:             tuning.retryBackoffBase,
+			MaxDelay:              m.retryBackoffMax,
 		}, func(callCtx context.Context) (ProviderChatResponse, error) {
 			if req.BeforeSend != nil {
 				if preErr := req.BeforeSend(callCtx); preErr != nil {

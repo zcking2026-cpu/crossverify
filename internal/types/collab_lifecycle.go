@@ -339,22 +339,22 @@ const (
 
 // TechnicalProposal records a concrete architectural or implementation alternative raised during debate.
 type TechnicalProposal struct {
-	ID             string    `json:"id"`
-	ThreadID       string    `json:"thread_id"`
-	Author         string    `json:"author"`
-	AuthorType     string    `json:"author_type"` // primary | reviewer | system
-	Title          string    `json:"title"`
-	Summary        string    `json:"summary"`
-	Approach       string    `json:"approach,omitempty"`
-	Tradeoffs      string    `json:"tradeoffs,omitempty"`
-	Risks          string    `json:"risks,omitempty"`
-	EffortEstimate string    `json:"effort_estimate,omitempty"`
+	ID             string                 `json:"id"`
+	ThreadID       string                 `json:"thread_id"`
+	Author         string                 `json:"author"`
+	AuthorType     string                 `json:"author_type"` // primary | reviewer | system
+	Title          string                 `json:"title"`
+	Summary        string                 `json:"summary"`
+	Approach       string                 `json:"approach,omitempty"`
+	Tradeoffs      string                 `json:"tradeoffs,omitempty"`
+	Risks          string                 `json:"risks,omitempty"`
+	EffortEstimate string                 `json:"effort_estimate,omitempty"`
 	AffectedFiles  []string               `json:"affected_files,omitempty"`
 	EvidenceRefs   []string               `json:"evidence_refs,omitempty"`
 	Evaluation     *AlternativeEvaluation `json:"evaluation,omitempty"`
 	Status         string                 `json:"status"` // PROPOSED | COUNTERED | ACCEPTED | REJECTED | SUPERSEDED
-	Revision       int       `json:"revision"`
-	CreatedAt      time.Time `json:"created_at"`
+	Revision       int                    `json:"revision"`
+	CreatedAt      time.Time              `json:"created_at"`
 }
 
 // DiscussionMessage is an immutable turn within a bounded DiscussionThread.

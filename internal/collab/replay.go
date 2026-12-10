@@ -205,16 +205,16 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 	sort.Strings(findingKeys)
 
 	type replayFindingDigest struct {
-		Key                   string                        `json:"key"`
-		FindingID             string                        `json:"finding_id"`
-		RawID                 string                        `json:"raw_id,omitempty"`
-		ClaimLocation         string                        `json:"claim_location,omitempty"`
-		Summary               string                        `json:"summary,omitempty"`
-		ClaimEvidence         string                        `json:"claim_evidence,omitempty"`
-		ExpectedBehavior      string                        `json:"expected_behavior,omitempty"`
-		ActualBehavior        string                        `json:"actual_behavior,omitempty"`
-		RootCause             string                        `json:"root_cause,omitempty"`
-		UserImpact            string                        `json:"user_impact,omitempty"`
+		Key                    string                        `json:"key"`
+		FindingID              string                        `json:"finding_id"`
+		RawID                  string                        `json:"raw_id,omitempty"`
+		ClaimLocation          string                        `json:"claim_location,omitempty"`
+		Summary                string                        `json:"summary,omitempty"`
+		ClaimEvidence          string                        `json:"claim_evidence,omitempty"`
+		ExpectedBehavior       string                        `json:"expected_behavior,omitempty"`
+		ActualBehavior         string                        `json:"actual_behavior,omitempty"`
+		RootCause              string                        `json:"root_cause,omitempty"`
+		UserImpact             string                        `json:"user_impact,omitempty"`
 		VerificationCheck      *types.FindingValidationCheck `json:"verification_check,omitempty"`
 		ValidationState        types.ValidationState         `json:"validation_state"`
 		ValidationSnapshotSHA  string                        `json:"validation_snapshot_sha,omitempty"`
@@ -325,16 +325,16 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 	})
 
 	type replayThreadMessageDigest struct {
-		ID                string                 `json:"id"`
-		Sequence          int                    `json:"sequence"`
-		Round             int                    `json:"round"`
-		Author            string                 `json:"author"`
-		AuthorType        string                 `json:"author_type,omitempty"`
-		RoleID            string                 `json:"role_id,omitempty"`
-		Stance            types.DiscussionStance `json:"stance"`
-		Content           string                 `json:"content"`
-		EvidenceRefs      []string               `json:"evidence_refs,omitempty"`
-		ProposalIDs       []string               `json:"proposal_ids,omitempty"`
+		ID                  string                 `json:"id"`
+		Sequence            int                    `json:"sequence"`
+		Round               int                    `json:"round"`
+		Author              string                 `json:"author"`
+		AuthorType          string                 `json:"author_type,omitempty"`
+		RoleID              string                 `json:"role_id,omitempty"`
+		Stance              types.DiscussionStance `json:"stance"`
+		Content             string                 `json:"content"`
+		EvidenceRefs        []string               `json:"evidence_refs,omitempty"`
+		ProposalIDs         []string               `json:"proposal_ids,omitempty"`
 		ConclusionChanged   bool                   `json:"conclusion_changed,omitempty"`
 		Interrupted         bool                   `json:"interrupted,omitempty"`
 		CreatedAt           time.Time              `json:"created_at,omitempty"`
@@ -350,15 +350,15 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 		GeneratedAt          time.Time `json:"generated_at,omitempty"`
 	}
 	type replayThreadDigest struct {
-		ID                   string                      `json:"id"`
-		Topic                string                      `json:"topic,omitempty"`
-		FindingIDs           []string                    `json:"finding_ids,omitempty"`
-		Participants         []string                    `json:"participants,omitempty"`
-		Status               types.ThreadStatus          `json:"status"`
-		CurrentRound         int                         `json:"current_round"`
-		MaxRounds            int                         `json:"max_rounds,omitempty"`
-		StagnantTurns        int                         `json:"stagnant_turns,omitempty"`
-		UnresolvedReason     string                      `json:"unresolved_reason,omitempty"`
+		ID                    string                      `json:"id"`
+		Topic                 string                      `json:"topic,omitempty"`
+		FindingIDs            []string                    `json:"finding_ids,omitempty"`
+		Participants          []string                    `json:"participants,omitempty"`
+		Status                types.ThreadStatus          `json:"status"`
+		CurrentRound          int                         `json:"current_round"`
+		MaxRounds             int                         `json:"max_rounds,omitempty"`
+		StagnantTurns         int                         `json:"stagnant_turns,omitempty"`
+		UnresolvedReason      string                      `json:"unresolved_reason,omitempty"`
 		MessageCount          int                         `json:"message_count"`
 		Messages              []replayThreadMessageDigest `json:"messages,omitempty"`
 		Summary               *replayThreadSummaryDigest  `json:"summary,omitempty"`
@@ -400,16 +400,16 @@ func ReplayAuditState(in ReplayInput) types.AuditReplayReport {
 			msgDigests = make([]replayThreadMessageDigest, 0, len(th.Messages))
 			for _, msg := range th.Messages {
 				msgDigests = append(msgDigests, replayThreadMessageDigest{
-					ID:                msg.ID,
-					Sequence:          msg.Sequence,
-					Round:             msg.Round,
-					Author:            msg.Author,
-					AuthorType:        msg.AuthorType,
-					RoleID:            msg.RoleID,
-					Stance:            msg.Stance,
-					Content:           msg.Content,
-					EvidenceRefs:      sortedStringsCopy(msg.EvidenceRefs),
-					ProposalIDs:       sortedStringsCopy(msg.ProposalIDs),
+					ID:                  msg.ID,
+					Sequence:            msg.Sequence,
+					Round:               msg.Round,
+					Author:              msg.Author,
+					AuthorType:          msg.AuthorType,
+					RoleID:              msg.RoleID,
+					Stance:              msg.Stance,
+					Content:             msg.Content,
+					EvidenceRefs:        sortedStringsCopy(msg.EvidenceRefs),
+					ProposalIDs:         sortedStringsCopy(msg.ProposalIDs),
 					ConclusionChanged:   msg.ConclusionChanged,
 					Interrupted:         msg.Interrupted,
 					CreatedAt:           normalizeDigestTime(msg.CreatedAt),

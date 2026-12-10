@@ -687,10 +687,10 @@ func TestWalkWorkspaceFilesErrorPropagation(t *testing.T) {
 	t.Run("skipped_and_denied_paths_do_not_fail_walk", func(t *testing.T) {
 		_, sb := setupWS(t)
 		skippedPaths := map[string]bool{
-			filepath.Clean(filepath.Join(sb.Root(), ".git")):            true,
-			filepath.Clean(filepath.Join(sb.Root(), "build_out")):       true,
-			filepath.Clean(filepath.Join(sb.Root(), "custom_private")):  true,
-			filepath.Clean(filepath.Join(sb.Root(), ".env")):            true,
+			filepath.Clean(filepath.Join(sb.Root(), ".git")):             true,
+			filepath.Clean(filepath.Join(sb.Root(), "build_out")):        true,
+			filepath.Clean(filepath.Join(sb.Root(), "custom_private")):   true,
+			filepath.Clean(filepath.Join(sb.Root(), ".env")):             true,
 			filepath.Clean(filepath.Join(sb.Root(), "partial/cert.pem")): true,
 		}
 		// Even if Lstat would fail on skipped/denied paths, WalkWorkspaceFiles skips them beforehand.

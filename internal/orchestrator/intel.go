@@ -2330,10 +2330,10 @@ type taskWithAudit struct {
 }
 
 type baselineDriftProjection struct {
-	driftCount          int
-	unimplementedItems  []string
-	improvementItems    []types.ImprovementItem
-	warnings            []string
+	driftCount         int
+	unimplementedItems []string
+	improvementItems   []types.ImprovementItem
+	warnings           []string
 }
 
 type crossSessionIntelligence struct {

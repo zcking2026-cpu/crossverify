@@ -503,9 +503,9 @@ func TestPhase8AntiFabricationHumanEvaluationHarness(t *testing.T) {
 		GeneratedAt:    time.Now().UTC(),
 		Projects: []IndependentProjectResult{
 			{
-				ProjectID:            "proj_alpha_go",
-				Language:             "go",
-				IsExternalOSSSlice:   true,
+				ProjectID:          "proj_alpha_go",
+				Language:           "go",
+				IsExternalOSSSlice: true,
 				EmittedFindings: []EvaluatedFindingItem{
 					{
 						ID:             "static-1",
@@ -859,8 +859,11 @@ func TestPhase8AntiFabricationHumanEvaluationHarness(t *testing.T) {
 			wantErr: "does not match canonical packet hash",
 		},
 		{
-			name:    "bad_likert_range",
-			mutate:  func(s HumanEvalSubmission) HumanEvalSubmission { s.Scores["recommendation_actionability"] = 6; return s },
+			name: "bad_likert_range",
+			mutate: func(s HumanEvalSubmission) HumanEvalSubmission {
+				s.Scores["recommendation_actionability"] = 6
+				return s
+			},
 			wantErr: "invalid score",
 		},
 		{

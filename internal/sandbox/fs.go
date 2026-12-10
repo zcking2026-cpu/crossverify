@@ -966,8 +966,8 @@ func (s *Sandbox) HashWorkspaceTree() (string, error) {
 
 // lfNormHashWriter hashes bytes with CRLF (\r\n) normalized to LF (\n) for Windows autocrlf comparison.
 type lfNormHashWriter struct {
-	h          io.Writer
-	pendingCR  bool
+	h         io.Writer
+	pendingCR bool
 }
 
 func (w *lfNormHashWriter) Write(p []byte) (int, error) {

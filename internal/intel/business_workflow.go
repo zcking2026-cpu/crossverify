@@ -487,7 +487,7 @@ func matchSQLDollarQuoteTag(s []byte, i int) (string, bool) {
 // stripSQLComments removes single-line (`-- ...`) and ordinary block (`/* ... */`, including nested)
 // SQL comments while unwrapping MySQL executable comments (`/*! ... */`, `/*!50003 ... */`) and
 // preserving single-quoted string literals (`'...'`, `E'...'`), quoted identifiers
-// (`"..."`, `` `...` ``), and PostgreSQL dollar-quoted strings.
+// (`"..."`, “ `...` “), and PostgreSQL dollar-quoted strings.
 func stripSQLComments(data []byte) string {
 	if len(data) == 0 {
 		return ""

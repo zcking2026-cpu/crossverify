@@ -692,46 +692,46 @@ type LanguageAccuracyMetrics struct {
 
 // DetectorAccuracyMetrics reports FP/FN precision/recall and epistemic bounds for one gap detector.
 type DetectorAccuracyMetrics struct {
-	Kind                       types.BusinessWorkflowGapKind `json:"kind"`
-	PositivesTotal             int                           `json:"positives_total"`
-	PositivesEvaluated         int                           `json:"positives_evaluated"`
-	NegativesTotal             int                           `json:"negatives_total"`
-	TP                         int                           `json:"tp"`
-	FP                         int                           `json:"fp"`
-	FN                         int                           `json:"fn"`
-	AbstentionCount            int                           `json:"abstention_count"`
-	PrecisionApplicable        bool                          `json:"precision_applicable"`
-	RecallAllApplicable        bool                          `json:"recall_all_applicable"`
-	RecallEvaluatedApplicable  bool                          `json:"recall_evaluated_applicable"`
-	FPRApplicable              bool                          `json:"fpr_applicable"`
-	Precision                  float64                       `json:"precision"`
-	RecallOverAllPositives     float64                       `json:"recall_over_all_positives"`
-	RecallOverEvaluatedPositives float64                     `json:"recall_over_evaluated_positives"`
-	FalsePositiveRate          float64                       `json:"false_positive_rate"`
-	FalseNegativeRate          float64                       `json:"false_negative_rate"`
-	AbstentionRate             float64                       `json:"abstention_rate"`
-	AbsenceConfirmedViolations int                           `json:"absence_confirmed_violations"`
+	Kind                         types.BusinessWorkflowGapKind `json:"kind"`
+	PositivesTotal               int                           `json:"positives_total"`
+	PositivesEvaluated           int                           `json:"positives_evaluated"`
+	NegativesTotal               int                           `json:"negatives_total"`
+	TP                           int                           `json:"tp"`
+	FP                           int                           `json:"fp"`
+	FN                           int                           `json:"fn"`
+	AbstentionCount              int                           `json:"abstention_count"`
+	PrecisionApplicable          bool                          `json:"precision_applicable"`
+	RecallAllApplicable          bool                          `json:"recall_all_applicable"`
+	RecallEvaluatedApplicable    bool                          `json:"recall_evaluated_applicable"`
+	FPRApplicable                bool                          `json:"fpr_applicable"`
+	Precision                    float64                       `json:"precision"`
+	RecallOverAllPositives       float64                       `json:"recall_over_all_positives"`
+	RecallOverEvaluatedPositives float64                       `json:"recall_over_evaluated_positives"`
+	FalsePositiveRate            float64                       `json:"false_positive_rate"`
+	FalseNegativeRate            float64                       `json:"false_negative_rate"`
+	AbstentionRate               float64                       `json:"abstention_rate"`
+	AbsenceConfirmedViolations   int                           `json:"absence_confirmed_violations"`
 }
 
 // WorkflowAccuracyAggregate aggregates workflow gap accuracy across all 7 detectors and cases.
 type WorkflowAccuracyAggregate struct {
-	TotalCases                   int     `json:"total_cases"`
-	ExternalOSSSlicesEvaluated   int     `json:"external_oss_slices_evaluated"`
-	PositivesTotal               int     `json:"positives_total"`
-	PositivesEvaluated           int     `json:"positives_evaluated"`
-	NegativesTotal               int     `json:"negatives_total"`
-	TP                           int     `json:"tp"`
-	FP                           int     `json:"fp"`
-	FN                           int     `json:"fn"`
-	AbstentionCount              int     `json:"abstention_count"`
-	PrecisionApplicable          bool    `json:"precision_applicable"`
-	RecallAllApplicable          bool    `json:"recall_all_applicable"`
-	RecallEvaluatedApplicable    bool    `json:"recall_evaluated_applicable"`
-	FPRApplicable                bool    `json:"fpr_applicable"`
-	Precision                    float64 `json:"precision"`
-	RecallOverAllPositives       float64 `json:"recall_over_all_positives"`
-	RecallOverEvaluatedPositives float64 `json:"recall_over_evaluated_positives"`
-	FalsePositiveRate            float64 `json:"false_positive_rate"`
+	TotalCases                    int     `json:"total_cases"`
+	ExternalOSSSlicesEvaluated    int     `json:"external_oss_slices_evaluated"`
+	PositivesTotal                int     `json:"positives_total"`
+	PositivesEvaluated            int     `json:"positives_evaluated"`
+	NegativesTotal                int     `json:"negatives_total"`
+	TP                            int     `json:"tp"`
+	FP                            int     `json:"fp"`
+	FN                            int     `json:"fn"`
+	AbstentionCount               int     `json:"abstention_count"`
+	PrecisionApplicable           bool    `json:"precision_applicable"`
+	RecallAllApplicable           bool    `json:"recall_all_applicable"`
+	RecallEvaluatedApplicable     bool    `json:"recall_evaluated_applicable"`
+	FPRApplicable                 bool    `json:"fpr_applicable"`
+	Precision                     float64 `json:"precision"`
+	RecallOverAllPositives        float64 `json:"recall_over_all_positives"`
+	RecallOverEvaluatedPositives  float64 `json:"recall_over_evaluated_positives"`
+	FalsePositiveRate             float64 `json:"false_positive_rate"`
 	FalseNegativeRate             float64 `json:"false_negative_rate"`
 	AbstentionRate                float64 `json:"abstention_rate"`
 	AbsenceConfirmedViolations    int     `json:"absence_confirmed_violations"`
@@ -758,24 +758,24 @@ type WorkflowAccuracyReport = BusinessWorkflowAccuracyReport
 
 // CodingTaskCaseResult records real orchestrator lifecycle verification over one isolated Go task.
 type CodingTaskCaseResult struct {
-	TaskID                  string  `json:"task_id"`
-	OrchestratorTaskID      string  `json:"orchestrator_task_id,omitempty"`
-	Role                    string  `json:"role"` // positive_minimal_fix | negative_regressive_control
-	FinalTaskStatus         string  `json:"final_task_status"`
-	Verified                bool    `json:"verified"`
-	RejectedAsExpected      bool    `json:"rejected_as_expected,omitempty"`
-	MilestonesCompleted     int     `json:"milestones_completed"`
-	MilestonesTotal         int     `json:"milestones_total"`
-	CodeModified            bool    `json:"code_modified"`
-	TestsPassed             bool    `json:"tests_passed"`
-	IndependentReviewPassed bool    `json:"independent_review_passed"`
-	TestsBeforePassed       int     `json:"tests_before_passed"`
-	TestsBeforeFailed       int     `json:"tests_before_failed"`
-	TestsAfterPassed        int     `json:"tests_after_passed"`
-	TestsAfterFailed        int     `json:"tests_after_failed"`
-	TestPassDelta           int     `json:"test_pass_delta"`
-	ChangedLines            int     `json:"changed_lines"`
-	TargetMaxLines          int     `json:"target_max_lines"`
+	TaskID                      string   `json:"task_id"`
+	OrchestratorTaskID          string   `json:"orchestrator_task_id,omitempty"`
+	Role                        string   `json:"role"` // positive_minimal_fix | negative_regressive_control
+	FinalTaskStatus             string   `json:"final_task_status"`
+	Verified                    bool     `json:"verified"`
+	RejectedAsExpected          bool     `json:"rejected_as_expected,omitempty"`
+	MilestonesCompleted         int      `json:"milestones_completed"`
+	MilestonesTotal             int      `json:"milestones_total"`
+	CodeModified                bool     `json:"code_modified"`
+	TestsPassed                 bool     `json:"tests_passed"`
+	IndependentReviewPassed     bool     `json:"independent_review_passed"`
+	TestsBeforePassed           int      `json:"tests_before_passed"`
+	TestsBeforeFailed           int      `json:"tests_before_failed"`
+	TestsAfterPassed            int      `json:"tests_after_passed"`
+	TestsAfterFailed            int      `json:"tests_after_failed"`
+	TestPassDelta               int      `json:"test_pass_delta"`
+	ChangedLines                int      `json:"changed_lines"`
+	TargetMaxLines              int      `json:"target_max_lines"`
 	PatchMinimalityScore        float64  `json:"patch_minimality_score"`
 	Regressed                   bool     `json:"regressed"`
 	TestsStatus                 string   `json:"tests_status,omitempty"`

@@ -658,20 +658,20 @@ func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
 
 		// Manual raw-count recomputation over this cohort's projects.
 		var (
-			reqTot, reqHit           int
-			funcTot, funcHit         int
-			impTot, impHit           int
-			archTot, archHit         int
-			archEmit, archValid      int
-			blastTot, blastHit       int
-			blastEmit                int
-			recTot, recUse, recAcc   int
-			fpCount, fnCount         int
-			ctrlTot, ctrlFlag        int
-			evTot, evVerified        int
-			regTot, regDet           int
-			costSum                  float64
-			latencySum               int64
+			reqTot, reqHit         int
+			funcTot, funcHit       int
+			impTot, impHit         int
+			archTot, archHit       int
+			archEmit, archValid    int
+			blastTot, blastHit     int
+			blastEmit              int
+			recTot, recUse, recAcc int
+			fpCount, fnCount       int
+			ctrlTot, ctrlFlag      int
+			evTot, evVerified      int
+			regTot, regDet         int
+			costSum                float64
+			latencySum             int64
 		)
 		for _, p := range cohortProjects {
 			reqTot += p.RequirementOmissionsTotal

@@ -1072,11 +1072,11 @@ var (
 	}
 	reGoDurationVal = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*\*\s*time\.(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour)\b`)
 	reDurationVal   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(?i:(ns|nanoseconds?|us|µs|μs|microseconds?|ms|msecs?|milliseconds?|sec|secs|seconds?|min|mins|minutes?|hr|hrs|hours?|days?))\b|(\d+(?:\.\d+)?)(?i:(s|m|h|d))\b`)
-	reSizeVal     = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(?i:(KiB|MiB|GiB|TiB|KB|MB|GB|TB|bytes?))\b|(\d+(?:\.\d+)?)B\b`)
-	rePercentVal  = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(%|(?i:percent\b))`)
-	reQuotedVal   = regexp.MustCompile(`"([^"\r\n]{1,80})"|'([^'\r\n]{1,80})'`)
-	reBoolVal     = regexp.MustCompile(`(?i)\b(true|false|enabled|disabled|on|off)\b`)
-	reNumberVal   = regexp.MustCompile(`-?\d+(?:\.\d+)?`)
+	reSizeVal       = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(?i:(KiB|MiB|GiB|TiB|KB|MB|GB|TB|bytes?))\b|(\d+(?:\.\d+)?)B\b`)
+	rePercentVal    = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*(%|(?i:percent\b))`)
+	reQuotedVal     = regexp.MustCompile(`"([^"\r\n]{1,80})"|'([^'\r\n]{1,80})'`)
+	reBoolVal       = regexp.MustCompile(`(?i)\b(true|false|enabled|disabled|on|off)\b`)
+	reNumberVal     = regexp.MustCompile(`-?\d+(?:\.\d+)?`)
 )
 
 func isASCIIWordChar(b byte) bool {
@@ -2272,9 +2272,9 @@ func buildAdvisoryFindingMeta(tf synthTaggedFinding) advisoryFindingMeta {
 	claimClauses := mergeOrderedClauseSets(summaryClauses, impactClauses, evidenceClauses, missedClauses)
 
 	return advisoryFindingMeta{
-		tf:             tf,
-		canonicalLoc:   canonicalLocationString(tf),
-		fullTokens:     tokenizeSubjectTokens(fullText),
+		tf:           tf,
+		canonicalLoc: canonicalLocationString(tf),
+		fullTokens:   tokenizeSubjectTokens(fullText),
 		detailTokens: [4]map[string]struct{}{
 			tokenizeSubjectTokens(evidenceClean),
 			tokenizeSubjectTokens(impactClean),

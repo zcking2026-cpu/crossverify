@@ -1509,9 +1509,9 @@ var (
 func TestCrossSessionProvenanceStrictValidationF005(t *testing.T) {
 	ws := t.TempDir()
 	writeTestFiles(t, ws, map[string]string{
-		"go.mod":             "module example.com/f005\n\ngo 1.24\n",
-		"pkg/auth/auth.go":   "package auth\nfunc Auth() {}\n",
-		"pkg/auth/other.go":  "package auth\nfunc Other() {}\n",
+		"go.mod":            "module example.com/f005\n\ngo 1.24\n",
+		"pkg/auth/auth.go":  "package auth\nfunc Auth() {}\n",
+		"pkg/auth/other.go": "package auth\nfunc Other() {}\n",
 	})
 	sb := newTestSandbox(t, ws, nil)
 	now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
@@ -1965,12 +1965,12 @@ import requests
 def run():
     return (secret, k, requests)
 `,
-		"app/private_x.ts":       "export const x = 1\n",
-		"app/private_x.py":       "k = 1\n",
-		"pub/pub.go":             "package pub\nfunc Ok() {}\n",
-		"pub/helper.ts":          "export function y() { return 1 }\n",
-		"private/vault/vault.go": "package vault\nfunc Secret() {}\n",
-		"private/vault/index.ts": "export const s = 1\n",
+		"app/private_x.ts":          "export const x = 1\n",
+		"app/private_x.py":          "k = 1\n",
+		"pub/pub.go":                "package pub\nfunc Ok() {}\n",
+		"pub/helper.ts":             "export function y() { return 1 }\n",
+		"private/vault/vault.go":    "package vault\nfunc Secret() {}\n",
+		"private/vault/index.ts":    "export const s = 1\n",
 		"private/vault/__init__.py": "secret = 1\n",
 	})
 
@@ -3666,16 +3666,16 @@ func Key() string { return "secret" }
 func TestPythonDottedImportProvenanceDenyAndLegacyRebuildF006(t *testing.T) {
 	ws := t.TempDir()
 	writeTestFiles(t, ws, map[string]string{
-		"pkg/__init__.py":           "VERSION = '1.0'\n",
-		"pkg/public.py":             "def pub():\n    return 1\n",
-		"pkg/other.py":              "def other_fn():\n    return 2\n",
-		"pkg/secret_mod.py":         "SECRET_KEY = 'hidden'\n",
-		"pkg/vault_mod.py":          "VAULT_TOKEN = 'hidden'\n",
-		"pkg/sub/__init__.py":       "",
-		"pkg/sub/client.py":         "class Client:\n    pass\n",
-		"pkg/sub/secret_client.py":  "class SecretClient:\n    pass\n",
-		"pipeline/__init__.py":      "",
-		"pipeline/formatter.py":     "def format_record(r):\n    return str(r)\n",
+		"pkg/__init__.py":          "VERSION = '1.0'\n",
+		"pkg/public.py":            "def pub():\n    return 1\n",
+		"pkg/other.py":             "def other_fn():\n    return 2\n",
+		"pkg/secret_mod.py":        "SECRET_KEY = 'hidden'\n",
+		"pkg/vault_mod.py":         "VAULT_TOKEN = 'hidden'\n",
+		"pkg/sub/__init__.py":      "",
+		"pkg/sub/client.py":        "class Client:\n    pass\n",
+		"pkg/sub/secret_client.py": "class SecretClient:\n    pass\n",
+		"pipeline/__init__.py":     "",
+		"pipeline/formatter.py":    "def format_record(r):\n    return str(r)\n",
 		"app/main.py": `from pkg.sub.client import Client
 from pkg.other import other_fn
 from pipeline.formatter import format_record
@@ -3930,19 +3930,19 @@ func TestPythonRelativeCrossPackageImportProjectionAndDenyF009(t *testing.T) {
 	}
 	ws := t.TempDir()
 	writeTestFiles(t, ws, map[string]string{
-		"pkg/__init__.py":            "",
-		"pkg/api/__init__.py":        "",
-		"pkg/api/handler.py":         "from ..shared import helper\nfrom ..secret_pkg import secret_val\nfrom ..vault_pkg import vault\n\ndef handle():\n    return helper.run()\n",
-		"pkg/shared/__init__.py":     "",
-		"pkg/shared/helper.py":       "def run():\n    return 42\n",
-		"pkg/secret_pkg/__init__.py": "",
+		"pkg/__init__.py":              "",
+		"pkg/api/__init__.py":          "",
+		"pkg/api/handler.py":           "from ..shared import helper\nfrom ..secret_pkg import secret_val\nfrom ..vault_pkg import vault\n\ndef handle():\n    return helper.run()\n",
+		"pkg/shared/__init__.py":       "",
+		"pkg/shared/helper.py":         "def run():\n    return 42\n",
+		"pkg/secret_pkg/__init__.py":   "",
 		"pkg/secret_pkg/secret_val.py": "def token():\n    return 'hidden'\n",
-		"pkg/vault_pkg/__init__.py":  "",
-		"pkg/vault_pkg/vault.py":     "def key():\n    return 'restricted'\n",
-		"pkg/cycle_a/__init__.py":    "",
-		"pkg/cycle_a/a.py":           "from ..cycle_b import b\n",
-		"pkg/cycle_b/__init__.py":    "",
-		"pkg/cycle_b/b.py":           "from ..cycle_a import a\n",
+		"pkg/vault_pkg/__init__.py":    "",
+		"pkg/vault_pkg/vault.py":       "def key():\n    return 'restricted'\n",
+		"pkg/cycle_a/__init__.py":      "",
+		"pkg/cycle_a/a.py":             "from ..cycle_b import b\n",
+		"pkg/cycle_b/__init__.py":      "",
+		"pkg/cycle_b/b.py":             "from ..cycle_a import a\n",
 	})
 
 	sbDenied := newTestSandbox(t, ws, []string{"*secret*", "pkg/vault_pkg/**"})

@@ -2077,10 +2077,10 @@ func TestPhase10PublishPushOnlyPersistErrorReturnsPopulatedResult_F003(t *testin
 	runPhase10Git(t, repo, "remote", "add", "origin", bareOrigin)
 
 	svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
-		Mode:                      config.GitPolicyModeProtected,
-		AutoPushFeatureBranches:   true,
-		AllowedRemoteNames:        []string{"origin"},
-		AllowedBranchPatterns:     []string{"feat/*"},
+		Mode:                    config.GitPolicyModeProtected,
+		AutoPushFeatureBranches: true,
+		AllowedRemoteNames:      []string{"origin"},
+		AllowedBranchPatterns:   []string{"feat/*"},
 	})
 	_, wsHash, err := config.WorkspaceIdentity(repo)
 	if err != nil {

@@ -1177,9 +1177,9 @@ type BaselineCoverageScan struct {
 }
 
 const (
-	defaultBaselineScanMaxFiles    = 500
-	maxBaselineScanFileBytes       = 512 * 1024
-	maxBaselineScanTotalBytes      = 4 * 1024 * 1024
+	defaultBaselineScanMaxFiles = 500
+	maxBaselineScanFileBytes    = 512 * 1024
+	maxBaselineScanTotalBytes   = 4 * 1024 * 1024
 )
 
 var todoStubLineRe = regexp.MustCompile(`(?i)\b(todo|fixme|xxx|not[ _]?implemented|unimplemented!|todo!|notimplementederror)\b`)

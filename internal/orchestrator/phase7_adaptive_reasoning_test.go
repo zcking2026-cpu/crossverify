@@ -96,10 +96,10 @@ func TestPhase7AdaptiveReasoningPrecedenceAndTaskEscalation(t *testing.T) {
 	ws := setupPhase7AdaptiveWorkspace(t)
 
 	var (
-		mu          sync.Mutex
-		calls       []string
-		rebuttals   atomic.Int32
-		totalCalls  atomic.Int32
+		mu         sync.Mutex
+		calls      []string
+		rebuttals  atomic.Int32
+		totalCalls atomic.Int32
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)

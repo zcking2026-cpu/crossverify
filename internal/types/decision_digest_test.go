@@ -172,9 +172,9 @@ func TestPhase8AcceptedRecommendationReasonsDigestAndTamperDetection(t *testing.
 
 	// Colliding or empty keys/values fail ComputeDecisionRecordDigest deterministically.
 	badCollide := DecisionRecord{
-		ID:      "dec_p8_bad",
-		AuditID: "aud_p8",
-		Outcome: DecisionAccept,
+		ID:        "dec_p8_bad",
+		AuditID:   "aud_p8",
+		Outcome:   DecisionAccept,
 		Rationale: "Test colliding accepted recommendation reasons",
 		AcceptedRecommendationReasons: map[string]string{
 			" rec_1": "reason a",

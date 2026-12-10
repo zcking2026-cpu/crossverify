@@ -57,10 +57,10 @@ func TestV11ParserTolerantStringIDRefsAndConflictRejection(t *testing.T) {
 		t.Fatalf("expected 2 F-001 entries passed to Gate, got %+v", resConfNested.Findings)
 	}
 	gateNested := gate.EvaluateRound(gate.EvalInput{
-		AuditType:          types.AuditDesignOrPlan,
-		SubstantiveRound:   1,
-		MaxRounds:          3,
-		Result:             resConfNested,
+		AuditType:        types.AuditDesignOrPlan,
+		SubstantiveRound: 1,
+		MaxRounds:        3,
+		Result:           resConfNested,
 	})
 	if gateNested.Result.Verdict != types.VerdictFail {
 		t.Fatalf("expected Gate FAIL on conflicting duplicate nested finding, got %q notes=%v", gateNested.Result.Verdict, gateNested.GateNotes)

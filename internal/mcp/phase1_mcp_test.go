@@ -655,15 +655,15 @@ func TestMCPSecretRedactionAcrossResultErrorAndProgress(t *testing.T) {
 				Stage2CodeAndTests: types.Stage2Result{TestIntegrityStatus: "SOLID"},
 				Findings: []types.Finding{
 					{
-						ID:                    "F-001",
-						Stage:                 3,
-						Severity:              types.SeverityHigh,
-						Status:                types.StatusOpen,
-						Location:              "app.go:1",
-						Summary:               fmt.Sprintf("hardcoded %s and %s", awsSecret, ovrSecret),
-						Evidence:              fmt.Sprintf(`password="%s" %s`, rawPassword, pemBlock),
+						ID:                     "F-001",
+						Stage:                  3,
+						Severity:               types.SeverityHigh,
+						Status:                 types.StatusOpen,
+						Location:               "app.go:1",
+						Summary:                fmt.Sprintf("hardcoded %s and %s", awsSecret, ovrSecret),
+						Evidence:               fmt.Sprintf(`password="%s" %s`, rawPassword, pemBlock),
 						CounterexampleOrImpact: "credential disclosure",
-						MinimalFix:            fmt.Sprintf("rotate %s and %s", openAISecret, ovrSecret),
+						MinimalFix:             fmt.Sprintf("rotate %s and %s", openAISecret, ovrSecret),
 					},
 				},
 			}

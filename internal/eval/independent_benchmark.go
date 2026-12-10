@@ -244,8 +244,8 @@ func BuildEvaluationProvenanceBreakdown(report *IndependentIntelligenceReport) *
 	}
 
 	selfGen := ProvenanceCohortStatus{
-		Executed: totalStatic > 0,
-		Status:   "not_conducted",
+		Executed:  totalStatic > 0,
+		Status:    "not_conducted",
 		CaseCount: totalStatic,
 		SourceDescription: fmt.Sprintf(
 			"Offline deterministic static fixtures (%d curated synthetic, %d pinned external OSS slices, %d internal Go slices); zero live LLM calls and never pooled with live model or human evaluations.",
