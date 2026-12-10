@@ -80,6 +80,7 @@ func makeSampleAutoReviewReport(wsHash, snapID string, gen uint64, createdAt tim
 }
 
 func TestAutoReviewStoreNilZeroLazyAndArtifactFree(t *testing.T) {
+	t.Parallel()
 	if got := (*AutoReviewStore)(nil).ActiveLockCount(); got != 0 {
 		t.Fatalf("(*AutoReviewStore)(nil).ActiveLockCount() = %d, want 0", got)
 	}
@@ -184,6 +185,7 @@ func TestAutoReviewStoreNilZeroLazyAndArtifactFree(t *testing.T) {
 }
 
 func TestAutoReviewStoreSingleFlightClaimTakeoverAndOwnership(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 
@@ -294,6 +296,7 @@ func TestAutoReviewStoreSingleFlightClaimTakeoverAndOwnership(t *testing.T) {
 }
 
 func TestAutoReviewStoreInlineFollowUpDetectionAndRenewal(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 	store.SetPIDAlive(func(pid int) bool { return pid == 2001 })
@@ -361,6 +364,7 @@ func TestAutoReviewStoreInlineFollowUpDetectionAndRenewal(t *testing.T) {
 }
 
 func TestAutoReviewStoreGlobalSlotsReapingAndIdempotency(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 
@@ -431,6 +435,7 @@ func TestAutoReviewStoreGlobalSlotsReapingAndIdempotency(t *testing.T) {
 }
 
 func TestAutoReviewStoreMultiWorkspaceQueueDrainAndLoopPrevention(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 	store.SetPIDAlive(func(pid int) bool { return pid == 4001 || pid == 4002 })
@@ -562,6 +567,7 @@ func TestAutoReviewStoreMultiWorkspaceQueueDrainAndLoopPrevention(t *testing.T) 
 }
 
 func TestAutoReviewStoreDigestIntegrityTamperAndDeliveryRingBuffer(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 	store.SetPIDAlive(func(int) bool { return true })
@@ -703,6 +709,7 @@ func TestAutoReviewStoreDigestIntegrityTamperAndDeliveryRingBuffer(t *testing.T)
 }
 
 func TestAutoReviewStoreSymlinkRefusalAndINV1Exclusion(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 	store.SetPIDAlive(func(int) bool { return true })
@@ -755,6 +762,7 @@ func TestAutoReviewStoreSymlinkRefusalAndINV1Exclusion(t *testing.T) {
 }
 
 func TestAutoReviewStoreConcurrentRaceSafety(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 	store.SetPIDAlive(func(int) bool { return true })
@@ -861,6 +869,7 @@ func TestAutoReviewStoreConcurrentRaceSafety(t *testing.T) {
 }
 
 func TestAutoReviewStoreStaleDeadClaimSuccessorRecoveryAndLoopPrevention(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 
@@ -956,6 +965,7 @@ func TestAutoReviewStoreStaleDeadClaimSuccessorRecoveryAndLoopPrevention(t *test
 }
 
 func TestAutoReviewStorePendingHostFamilyPersistenceAcrossTriggerClaimAndLoad(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewAutoReviewStore(sessionsDir)
 

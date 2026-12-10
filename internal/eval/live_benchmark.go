@@ -40,6 +40,20 @@ func RunLiveIndependentIntelligenceBenchmark(
 	cfg *config.Config,
 	budgetUSD float64,
 ) (*IndependentIntelligenceReport, error) {
+	return RunLiveIndependentIntelligenceBenchmarkWithOptions(ctx, independentDir, liveRepoDir, cfg, budgetUSD, IndependentBenchmarkOptions{})
+}
+
+// RunLiveIndependentIntelligenceBenchmarkWithOptions executes the live model-assisted
+// independent benchmark with optional static sub-benchmark opt-outs. Live model calls
+// always execute strictly sequentially under ONE shared suite CostLedger (INV-3).
+func RunLiveIndependentIntelligenceBenchmarkWithOptions(
+	ctx context.Context,
+	independentDir string,
+	liveRepoDir string,
+	cfg *config.Config,
+	budgetUSD float64,
+	opts IndependentBenchmarkOptions,
+) (*IndependentIntelligenceReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -51,7 +65,7 @@ func RunLiveIndependentIntelligenceBenchmark(
 	}
 
 	// 1. Run deterministic static baseline first so StaticOnly is always complete and authoritative.
-	report, err := RunIndependentIntelligenceBenchmark(ctx, independentDir, liveRepoDir)
+	report, err := RunIndependentIntelligenceBenchmarkWithOptions(ctx, independentDir, liveRepoDir, opts)
 	if err != nil {
 		return nil, err
 	}

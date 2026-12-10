@@ -18,6 +18,7 @@ import (
 )
 
 func TestStoreUpdateTxSerializesConcurrentGoroutinesAndMarkerOps(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -112,6 +113,7 @@ func TestCrossProcessWorkerHelper(t *testing.T) {
 }
 
 func TestStoreCrossProcessUpdateAndLoadNoENOENT(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -201,6 +203,7 @@ func TestStoreCrossProcessUpdateAndLoadNoENOENT(t *testing.T) {
 }
 
 func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -386,6 +389,7 @@ func TestStoreUpdateTxCancelMarkerTransactionalIsolation(t *testing.T) {
 }
 
 func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
+	t.Parallel()
 	if got := (&Store{}).ActiveLockCount(); got != 0 {
 		t.Fatalf("zero-value Store.ActiveLockCount() = %d, want 0", got)
 	}
@@ -485,9 +489,7 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 	// HumanOverride store operations share withAuditLock and must also evict keys cleanly.
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := InitHumanOverrideAuth(authPath, "eviction-passphrase", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedSessionOverrideAuthFile(t, authPath)
 	fp, err := LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -532,6 +534,9 @@ func TestStoreKeyedLockEvictionAfterOperations(t *testing.T) {
 }
 
 func TestPhase3HumanOverrideConcurrencyStress(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy PBKDF2 concurrency stress test in -short mode; covered by linux-full & ci-full")
+	}
 	sessDir := filepath.Join(t.TempDir(), "sessions")
 	store, err := NewStore(sessDir)
 	if err != nil {
@@ -854,9 +859,7 @@ func TestHumanOverrideCrossProcessConcurrency(t *testing.T) {
 	}
 	authPath := filepath.Join(t.TempDir(), "auth", "override_auth.json")
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := InitHumanOverrideAuth(authPath, "xproc-override-pass", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedSessionOverrideAuthFile(t, authPath)
 	fp, err := LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)

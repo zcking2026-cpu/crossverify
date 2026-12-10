@@ -13,6 +13,7 @@ import (
 )
 
 func TestMigrateLegacyV1SnapshotPreservesSchemaAcrossOrdinaryUpdate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -140,6 +141,7 @@ func TestMigrateLegacyV1SnapshotPreservesSchemaAcrossOrdinaryUpdate(t *testing.T
 }
 
 func TestMigrateLegacyHumanApprovalWithCompleteSnapshotAndAmbiguousFallback(t *testing.T) {
+	t.Parallel()
 	approvedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 	// 1. Complete v1.1 ESCALATE approval -> migrated with BoundAt == ApprovedAt.
@@ -284,6 +286,7 @@ func TestMigrateLegacyHumanApprovalWithCompleteSnapshotAndAmbiguousFallback(t *t
 }
 
 func TestMigrateNativeV2CannotSpoofLegacyFlag(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`{
 		"audit_id": "aud_v2_spoof",
 		"schema_version": 2,
@@ -310,6 +313,7 @@ func TestMigrateNativeV2CannotSpoofLegacyFlag(t *testing.T) {
 }
 
 func TestMigrateLegacyTimestampOnlySessionReadable(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`{
 		"audit_id": "aud_ts_only",
 		"status": "completed",
@@ -334,6 +338,7 @@ func TestMigrateLegacyTimestampOnlySessionReadable(t *testing.T) {
 }
 
 func TestMigrateRejectsFutureSchemaVersion(t *testing.T) {
+	t.Parallel()
 	if _, _, err := MigrateSessionRaw([]byte(`{"audit_id":"aud_future","schema_version":999}`)); err == nil {
 		t.Fatalf("expected error for future schema_version 999")
 	}
@@ -343,6 +348,7 @@ func TestMigrateRejectsFutureSchemaVersion(t *testing.T) {
 }
 
 func TestListSessionsSkipsCorruptAndNonSessionFiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -397,6 +403,7 @@ func TestListSessionsSkipsCorruptAndNonSessionFiles(t *testing.T) {
 }
 
 func TestHumanApprovalDigestDistinctForReasonAndSnapshot(t *testing.T) {
+	t.Parallel()
 	b1 := &types.PassBinding{
 		PolicyVersion:       "v2.0",
 		HeadSHA:             "head1",
@@ -456,6 +463,7 @@ func TestHumanApprovalDigestDistinctForReasonAndSnapshot(t *testing.T) {
 }
 
 func TestBindPassSnapshotAndNonGitUnavailable(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 	sess := &persistence.Session{
 		AuditID:            "aud_bind_1",
@@ -537,6 +545,7 @@ func TestBindPassSnapshotAndNonGitUnavailable(t *testing.T) {
 }
 
 func TestMigrateLegacyPassAndHumanApprovalOrdering(t *testing.T) {
+	t.Parallel()
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	t2 := time.Date(2026, 12, 1, 10, 5, 0, 0, time.UTC)
 	t3 := time.Date(2026, 12, 1, 10, 10, 0, 0, time.UTC)
@@ -617,6 +626,7 @@ func TestMigrateLegacyPassAndHumanApprovalOrdering(t *testing.T) {
 }
 
 func TestMigratePreV2StripsForgedBindings(t *testing.T) {
+	t.Parallel()
 	raw := []byte(`{
 		"audit_id": "aud_forged_v1",
 		"schema_version": 1,
@@ -653,6 +663,7 @@ func TestMigratePreV2StripsForgedBindings(t *testing.T) {
 }
 
 func TestMigrateLegacyHasPassAfterFailsClosedOnZeroCompletedAt(t *testing.T) {
+	t.Parallel()
 	approvedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 	// 1. Single PASS history entry with missing (zero) CompletedAt -> hasPassAfter must fail closed (true)
@@ -727,6 +738,7 @@ func TestMigrateLegacyHasPassAfterFailsClosedOnZeroCompletedAt(t *testing.T) {
 }
 
 func TestMigrateLegacyPassBindingAnchoredToLastPassCompletedAt(t *testing.T) {
+	t.Parallel()
 	passCompletedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	bumpedUpdatedAt := passCompletedAt.Add(3 * time.Hour)
 
@@ -762,6 +774,7 @@ func TestMigrateLegacyPassBindingAnchoredToLastPassCompletedAt(t *testing.T) {
 }
 
 func TestMigrateLegacyMixedTimestampedAndUndatedPassHistoryWithholdsPassBinding(t *testing.T) {
+	t.Parallel()
 	expiredPassAt := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
 	freshUpdatedAt := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
 
@@ -870,6 +883,7 @@ func TestMigrateLegacyMixedTimestampedAndUndatedPassHistoryWithholdsPassBinding(
 }
 
 func TestMigrateLiteralFixturesV0V1V2ReceiptsOldReaderAndV3FailClosed(t *testing.T) {
+	t.Parallel()
 	if persistence.LegacyBindingMaxSchemaVersion != 1 || persistence.NativeBindingMinSchemaVersion != 2 || persistence.CurrentSessionSchemaVersion != 2 {
 		t.Fatalf("unexpected schema constants: legacyMax=%d nativeMin=%d current=%d",
 			persistence.LegacyBindingMaxSchemaVersion, persistence.NativeBindingMinSchemaVersion, persistence.CurrentSessionSchemaVersion)

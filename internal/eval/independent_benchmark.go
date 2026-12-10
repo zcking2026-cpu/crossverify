@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"crossverify/internal/intel"
@@ -47,6 +48,13 @@ func independentDiscoveryPerspectives() ([]types.DiscoveryPerspective, []string)
 
 var errUnsafeBenchmarkPath = errors.New("unsafe benchmark path")
 
+// IndependentBenchmarkOptions configures optional sub-benchmarks attached to an
+// IndependentIntelligenceReport. The zero value executes the full default suite.
+type IndependentBenchmarkOptions struct {
+	SkipWorkflowAccuracy  bool
+	SkipCodingTaskQuality bool
+}
+
 // RunIndependentIntelligenceBenchmark executes CrossVerify's real static intelligence pipeline
 // (SyncGraph -> BuildUnderstanding -> RunDiscovery -> AnalyzeImpact -> incremental regression delta)
 // across all independent project directories in independentDir, plus real production Go packages
@@ -55,6 +63,29 @@ func RunIndependentIntelligenceBenchmark(
 	ctx context.Context,
 	independentDir string,
 	liveRepoDir string,
+) (*IndependentIntelligenceReport, error) {
+	return RunIndependentIntelligenceBenchmarkWithOptions(ctx, independentDir, liveRepoDir, IndependentBenchmarkOptions{})
+}
+
+// RunIndependentIntelligenceBenchmarkWithOptions executes the static independent intelligence
+// benchmark with optional opt-outs for WorkflowAccuracy and CodingTaskQuality sub-benchmarks.
+func RunIndependentIntelligenceBenchmarkWithOptions(
+	ctx context.Context,
+	independentDir string,
+	liveRepoDir string,
+	opts IndependentBenchmarkOptions,
+) (*IndependentIntelligenceReport, error) {
+	return runIndependentWithSem(ctx, independentDir, liveRepoDir, opts, newEvalSem())
+}
+
+// runIndependentWithSem coordinates offline independent project and live-slice leaf workers
+// without holding a semaphore permit itself; each leaf acquires 1 permit from sem.
+func runIndependentWithSem(
+	ctx context.Context,
+	independentDir string,
+	liveRepoDir string,
+	opts IndependentBenchmarkOptions,
+	sem evalSem,
 ) (*IndependentIntelligenceReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -81,29 +112,125 @@ func RunIndependentIntelligenceBenchmark(
 
 	oracleDir := filepath.Join(filepath.Dir(independentDir), filepath.Base(independentDir)+"_oracles")
 
-	reg := newBenchmarkProjectRegistry(len(projectNames) + len(liveGoProductionSlices))
+	var (
+		goModPath     string
+		runLiveSlices bool
+		liveModErr    error
+	)
+	if liveRepoDir != "" {
+		goModPath = filepath.Join(liveRepoDir, "go.mod")
+		goModInfo, statErr := os.Stat(goModPath)
+		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				liveModErr = fmt.Errorf("evaluate live production codebase %q: stat go.mod: %w", liveRepoDir, statErr)
+			}
+		} else if goModInfo.IsDir() {
+			liveModErr = fmt.Errorf("evaluate live production codebase %q: go.mod path %q is a directory", liveRepoDir, goModPath)
+		} else {
+			runLiveSlices = true
+		}
+	}
+
+	// Preflight oracle leakage and manifest parsing in sorted project order before
+	// launching parallel workers so the first malformed/leaked project is reported
+	// deterministically regardless of goroutine permit scheduling.
 	for _, name := range projectNames {
 		projDir := filepath.Join(independentDir, name)
-		res, perr := evaluateIndependentProject(ctx, projDir, oracleDir)
-		if perr != nil {
-			return nil, fmt.Errorf("evaluate independent project %s: %w", name, perr)
+		if err := verifyNoOracleLeakage(projDir, oracleDir, name); err != nil {
+			return nil, fmt.Errorf("evaluate independent project %s: %w", name, err)
 		}
+		manifest, err := loadIndependentManifest(name, oracleDir)
+		if err != nil {
+			return nil, fmt.Errorf("evaluate independent project %s: %w", name, err)
+		}
+		if !strings.EqualFold(manifest.ProjectID, name) {
+			if err := verifyNoOracleLeakage(projDir, oracleDir, manifest.ProjectID); err != nil {
+				return nil, fmt.Errorf("evaluate independent project %s: %w", name, err)
+			}
+		}
+	}
+
+	projResults := make([]IndependentProjectResult, len(projectNames))
+	projErrs := make([]error, len(projectNames))
+	liveResults := make([]IndependentProjectResult, len(liveGoProductionSlices))
+	liveOK := make([]bool, len(liveGoProductionSlices))
+	liveErrs := make([]error, len(liveGoProductionSlices))
+
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i, name := range projectNames {
+		wg.Add(1)
+		go func(idx int, projName string) {
+			defer wg.Done()
+			if aerr := sem.acquire(childCtx); aerr != nil {
+				projErrs[idx] = fmt.Errorf("evaluate independent project %s: %w", projName, aerr)
+				return
+			}
+			defer sem.release()
+			projDir := filepath.Join(independentDir, projName)
+			res, perr := evaluateIndependentProject(childCtx, projDir, oracleDir)
+			if perr != nil {
+				projErrs[idx] = fmt.Errorf("evaluate independent project %s: %w", projName, perr)
+				cancel()
+				return
+			}
+			projResults[idx] = res
+		}(i, name)
+	}
+
+	if runLiveSlices {
+		for i, loc := range liveGoProductionSlices {
+			wg.Add(1)
+			go func(idx int, sliceLoc liveGoSliceLocator) {
+				defer wg.Done()
+				if aerr := sem.acquire(childCtx); aerr != nil {
+					liveErrs[idx] = fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, aerr)
+					return
+				}
+				defer sem.release()
+				res, ok, serr := evaluateSingleLiveGoSlice(childCtx, liveRepoDir, goModPath, oracleDir, sliceLoc)
+				if serr != nil {
+					liveErrs[idx] = fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, serr)
+					cancel()
+					return
+				}
+				liveResults[idx] = res
+				liveOK[idx] = ok
+			}(i, loc)
+		}
+	}
+	wg.Wait()
+
+	allErrs := make([]error, 0, len(projErrs)+1+len(liveErrs))
+	allErrs = append(allErrs, projErrs...)
+	allErrs = append(allErrs, liveModErr)
+	allErrs = append(allErrs, liveErrs...)
+	if firstErr := selectDeterministicError(ctx, allErrs); firstErr != nil {
+		return nil, firstErr
+	}
+
+	// Register projects sequentially in exact input order so duplicate-ID diagnostics
+	// and report.Projects ordering are 100% deterministic.
+	reg := newBenchmarkProjectRegistry(len(projectNames) + len(liveGoProductionSlices))
+	for i, name := range projectNames {
+		res := projResults[i]
 		if uerr := reg.register(res.ProjectID, formatBenchmarkSource(cohortLabelForResult(res), name)); uerr != nil {
 			return nil, uerr
 		}
 		report.Projects = append(report.Projects, res)
 	}
-
-	if liveRepoDir != "" {
-		liveResults, lerr := evaluateLiveProductionCodebases(ctx, liveRepoDir, oracleDir)
-		if lerr != nil {
-			return nil, fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, lerr)
-		}
-		for _, lr := range liveResults {
-			if uerr := reg.register(lr.result.ProjectID, formatBenchmarkSource(cohortLabelForResult(lr.result), lr.sliceName)); uerr != nil {
+	if runLiveSlices {
+		for i, loc := range liveGoProductionSlices {
+			if !liveOK[i] {
+				continue
+			}
+			res := liveResults[i]
+			if uerr := reg.register(res.ProjectID, formatBenchmarkSource(cohortLabelForResult(res), loc.projectID)); uerr != nil {
 				return nil, uerr
 			}
-			report.Projects = append(report.Projects, lr.result)
+			report.Projects = append(report.Projects, res)
 		}
 	}
 
@@ -113,17 +240,64 @@ func RunIndependentIntelligenceBenchmark(
 
 	aggregateIndependentReport(report)
 
-	wfAcc, wfErr := RunBusinessWorkflowAccuracyBenchmark(independentDir)
-	if wfErr != nil {
-		return nil, fmt.Errorf("run business workflow accuracy benchmark: %w", wfErr)
-	}
-	report.WorkflowAccuracy = wfAcc
+	if !opts.SkipWorkflowAccuracy || !opts.SkipCodingTaskQuality {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var (
+			wfAcc   *BusinessWorkflowAccuracyReport
+			cqRep   *CodingTaskQualityReport
+			subErrs = make([]error, 2)
+			subWG   sync.WaitGroup
+		)
+		subCtx, subCancel := context.WithCancel(ctx)
+		defer subCancel()
 
-	cqRep, cqErr := RunCodingTaskQualityBenchmark()
-	if cqErr != nil {
-		return nil, fmt.Errorf("run coding task quality benchmark: %w", cqErr)
+		if !opts.SkipWorkflowAccuracy {
+			subWG.Add(1)
+			go func() {
+				defer subWG.Done()
+				if aerr := sem.acquire(subCtx); aerr != nil {
+					subErrs[0] = fmt.Errorf("run business workflow accuracy benchmark: %w", aerr)
+					return
+				}
+				defer sem.release()
+				r, wfErr := RunBusinessWorkflowAccuracyBenchmark(independentDir)
+				if wfErr != nil {
+					subErrs[0] = fmt.Errorf("run business workflow accuracy benchmark: %w", wfErr)
+					subCancel()
+					return
+				}
+				wfAcc = r
+			}()
+		}
+
+		if !opts.SkipCodingTaskQuality {
+			subWG.Add(1)
+			go func() {
+				defer subWG.Done()
+				if aerr := sem.acquire(subCtx); aerr != nil {
+					subErrs[1] = fmt.Errorf("run coding task quality benchmark: %w", aerr)
+					return
+				}
+				defer sem.release()
+				r, cqErr := RunCodingTaskQualityBenchmark()
+				if cqErr != nil {
+					subErrs[1] = fmt.Errorf("run coding task quality benchmark: %w", cqErr)
+					subCancel()
+					return
+				}
+				cqRep = r
+			}()
+		}
+
+		subWG.Wait()
+		if firstErr := selectDeterministicError(ctx, subErrs); firstErr != nil {
+			return nil, firstErr
+		}
+		report.WorkflowAccuracy = wfAcc
+		report.CodingTaskQuality = cqRep
 	}
-	report.CodingTaskQuality = cqRep
 
 	populateIndependentReportDisclosures(report)
 	return report, nil
@@ -767,42 +941,6 @@ var liveGoProductionSlices = []liveGoSliceLocator{
 		projectID:       "07_live_crossverify_intel_collab_packages",
 		defaultPackages: []string{"internal/types", "internal/roles", "internal/collab", "internal/gate", "internal/intel"},
 	},
-}
-
-type liveSliceResult struct {
-	sliceName string
-	result    IndependentProjectResult
-}
-
-// evaluateLiveProductionCodebases benchmarks CrossVerify's real intelligence pipeline on two
-// non-synthetic multi-package production Go slices from the live repository using the same
-// sibling *_oracles JSON manifest contract and fail-closed oracle-leakage checks as fixtures:
-//  1. 06_live_crossverify_core_packages: internal/pathutil, internal/config, internal/transport
-//  2. 07_live_crossverify_intel_collab_packages: internal/types, internal/roles, internal/collab, internal/gate, internal/intel
-func evaluateLiveProductionCodebases(ctx context.Context, liveRepoDir, oracleDir string) ([]liveSliceResult, error) {
-	goModPath := filepath.Join(liveRepoDir, "go.mod")
-	goModInfo, err := os.Stat(goModPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("stat go.mod: %w", err)
-	}
-	if goModInfo.IsDir() {
-		return nil, fmt.Errorf("go.mod path %q is a directory", goModPath)
-	}
-
-	var out []liveSliceResult
-	for _, loc := range liveGoProductionSlices {
-		res, ok, serr := evaluateSingleLiveGoSlice(ctx, liveRepoDir, goModPath, oracleDir, loc)
-		if serr != nil {
-			return nil, serr
-		}
-		if ok {
-			out = append(out, liveSliceResult{sliceName: loc.projectID, result: res})
-		}
-	}
-	return out, nil
 }
 
 func validateStrictRelativeSubpath(rawPath, kind string) (string, error) {

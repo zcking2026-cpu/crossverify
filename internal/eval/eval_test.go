@@ -262,10 +262,10 @@ func TestBenchmarkDeduplicatedScoringAndAntiFPSpamGate(t *testing.T) {
 }
 
 func TestBenchmarkDeterministicCIReplay7Archetypes(t *testing.T) {
-	report, err := RunDeterministicReplayBenchmark(context.Background(), benchmarksRoot(t))
-	if err != nil {
-		t.Fatalf("RunDeterministicReplayBenchmark: %v", err)
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
 	}
+	report := sharedPhase5Report(t).ReplayReport
 
 	if report.EvaluationMode != EvaluationModeDeterministicCIReplay {
 		t.Fatalf("EvaluationMode = %q, want %q", report.EvaluationMode, EvaluationModeDeterministicCIReplay)

@@ -5,16 +5,38 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
 	"crossverify/internal/types"
 )
 
-func TestPhase5EngineeringQualityBenchmarkAll12DimensionsPassGate(t *testing.T) {
-	report, err := RunPhase5EngineeringQualityBenchmark(context.Background(), benchmarksRoot(t))
-	if err != nil {
-		t.Fatalf("RunPhase5EngineeringQualityBenchmark: %v", err)
+var (
+	sharedPhase5Once      sync.Once
+	sharedPhase5CachedRep *Phase5BenchmarkReport
+	sharedPhase5CachedErr error
+)
+
+// sharedPhase5Report caches the full Phase 5 report across read-only full-corpus
+// tests guarded by testing.Short(). Fast component tests (such as
+// TestPhase5SubBenchmarksFast) MUST NOT call this helper.
+func sharedPhase5Report(t *testing.T) *Phase5BenchmarkReport {
+	t.Helper()
+	benchDir := benchmarksRoot(t)
+	sharedPhase5Once.Do(func() {
+		sharedPhase5CachedRep, sharedPhase5CachedErr = RunPhase5EngineeringQualityBenchmark(context.Background(), benchDir)
+	})
+	if sharedPhase5CachedErr != nil {
+		t.Fatalf("RunPhase5EngineeringQualityBenchmark: %v", sharedPhase5CachedErr)
 	}
+	return sharedPhase5CachedRep
+}
+
+func TestPhase5EngineeringQualityBenchmarkAll12DimensionsPassGate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
+	report := sharedPhase5Report(t)
 	if report == nil {
 		t.Fatal("expected non-nil Phase5BenchmarkReport")
 	}

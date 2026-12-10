@@ -23,6 +23,7 @@ import (
 )
 
 func TestV11CommitHookRejectsNonCodeDeliveryPassSessions(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 	store, err := session.NewStore(sessDir)
@@ -107,9 +108,7 @@ func TestV11HookSkipHatchNotTriggeredByCommitMessageAndPowerShellGitDetected(t *
 	}
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
 	now := time.Now().UTC()
-	if err := session.InitHumanOverrideAuth(authPath, "human-pass-v11", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, authPath)
 	fp, err := session.LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -208,6 +207,7 @@ func TestV11HookSkipHatchNotTriggeredByCommitMessageAndPowerShellGitDetected(t *
 }
 
 func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 	store, err := session.NewStore(sessDir)
@@ -296,6 +296,7 @@ func TestV11HookRejectsPostPassStagedDeletion(t *testing.T) {
 }
 
 func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	run := func(args ...string) {
 		t.Helper()
@@ -518,6 +519,7 @@ func TestV11HookRejectsPartiallyStagedMMAndStagedContentMismatchAllowsCleanAdd(t
 }
 
 func TestV11HookHardenedGitNoCleanFilterExecutionAndRejectsGitUnavailablePass(t *testing.T) {
+	t.Parallel()
 	// 1. F-005: Commit-hook Git inspection must NEVER execute configured clean filters and must
 	// compute the exact same filter-free OID as Sandbox.CollectTrustedGitContext!
 	repo := initTestRepo(t)
@@ -868,6 +870,7 @@ func TestV11RunPreToolMultiWorkspaceAndAlternateIndex(t *testing.T) {
 }
 
 func TestV11HookStagedSubsetRejectionAndGitLFSPointerSupport(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not in PATH")
 	}
@@ -1470,9 +1473,7 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 	}
 	ovrAuthPath := filepath.Join(t.TempDir(), "override_auth.json")
 	ovrNow := time.Now().UTC()
-	if err := session.InitHumanOverrideAuth(ovrAuthPath, "human-v11-pass", ovrNow); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, ovrAuthPath)
 	ovrFP, _ := session.LoadOverrideAuthFingerprint(ovrAuthPath)
 	normUnrev, _ := config.NormalizeWorkspacePath(unreviewedRepo)
 	normUnrevGit, _ := config.NormalizeWorkspacePath(filepath.Join(unreviewedRepo, ".git"))
@@ -1518,6 +1519,7 @@ func TestV11AuditF001ThroughF006HookPrecisionAndCommitToPushFlow(t *testing.T) {
 }
 
 func TestV11HookHostDialectAndOverrideBlocking(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 

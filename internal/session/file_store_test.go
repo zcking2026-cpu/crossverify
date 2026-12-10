@@ -12,6 +12,7 @@ import (
 )
 
 func TestStoreNilAndZeroValueSafety(t *testing.T) {
+	t.Parallel()
 	if got := (*Store)(nil).ActiveLockCount(); got != 0 {
 		t.Fatalf("(*Store)(nil).ActiveLockCount() = %d, want 0", got)
 	}
@@ -67,6 +68,7 @@ func TestStoreNilAndZeroValueSafety(t *testing.T) {
 }
 
 func TestStorePIDLeaseSeparation_F016(t *testing.T) {
+	t.Parallel()
 	hasEmbeddedOrField := func(rt reflect.Type, fieldName string) bool {
 		_, ok := rt.FieldByName(fieldName)
 		return ok
@@ -106,6 +108,7 @@ func TestStorePIDLeaseSeparation_F016(t *testing.T) {
 }
 
 func TestFileStoreCoreLifecycleAndOrphanAvoidance(t *testing.T) {
+	t.Parallel()
 	baseDir := t.TempDir()
 	core := newSubdirFileStoreCore(baseDir, "knowledge", "knowledge", "knowledge")
 	target := filepath.Join(core.dir, "item_1.json")

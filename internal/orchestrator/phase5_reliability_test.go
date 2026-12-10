@@ -386,6 +386,7 @@ func TestPhase5LegacyV1TaskVerificationNoFalseDriftAndDetectsRealMutation(t *tes
 }
 
 func TestPhase5V2WorkspaceFingerprintTaskLifecycleAndDrift(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
@@ -554,6 +555,7 @@ func TestPhase5V2WorkspaceFingerprintTaskLifecycleAndDrift(t *testing.T) {
 }
 
 func TestPhase5ArchiveFallbackReadsImmutableAndInvisibleToAuthCandidates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
@@ -874,6 +876,9 @@ func TestPhase5HelperOver5000FilesCheck(t *testing.T) {
 }
 
 func TestPhase5TaskLifecycleAndCommandVerifyOver5000Files(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy stress/scale test in -short mode; covered by linux-full & ci-full")
+	}
 	if _, lookErr := exec.LookPath("git"); lookErr != nil {
 		t.Skip("git binary not found")
 	}
@@ -1080,6 +1085,7 @@ func TestPhase5TaskLifecycleAndCommandVerifyOver5000Files(t *testing.T) {
 }
 
 func TestPhase5WorkspaceWideV2TaskDetectsMutationOfRecordedGitIgnoredFile(t *testing.T) {
+	t.Parallel()
 	if _, lookErr := exec.LookPath("git"); lookErr != nil {
 		t.Skip("git binary not found")
 	}
@@ -2563,6 +2569,7 @@ func TestPhase5NonGitCommandVerifyWithExplicitVendorAffectedFile(t *testing.T) {
 }
 
 func TestPhase5NativeWorkspaceWideV2DetectsExecutableModeDrift(t *testing.T) {
+	t.Parallel()
 	if _, lookErr := exec.LookPath("git"); lookErr != nil {
 		t.Skip("git binary not found")
 	}
@@ -2790,6 +2797,7 @@ func TestPhase5NativeWorkspaceWideV2DetectsExecutableModeDrift(t *testing.T) {
 }
 
 func TestPhase5NativeDirtyTrackedEditCommittedWithChmodRejected(t *testing.T) {
+	t.Parallel()
 	if _, lookErr := exec.LookPath("git"); lookErr != nil {
 		t.Skip("git binary not found")
 	}
@@ -3423,6 +3431,7 @@ func TestPhase5GitSparseCheckoutCommandVerify(t *testing.T) {
 }
 
 func TestPhase5ArchiveCorruptReReviewCollabFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	setupCorruptCollabVerifyCase := func(t *testing.T) (*Service, string, string, string, uint64, string) {

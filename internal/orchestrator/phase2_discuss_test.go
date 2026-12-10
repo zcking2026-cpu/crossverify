@@ -86,6 +86,7 @@ func fakeValidatedDebateOutcome(
 }
 
 func TestPhase2CanonicalFindingIngestionAndZeroFindingFastPath(t *testing.T) {
+	t.Parallel()
 	t.Run("multi_reviewer_conflicting_raw_ids_ingested_and_reverify_links_prior", func(t *testing.T) {
 		ws := t.TempDir()
 		initTestGitWorkspace(t, ws, map[string]string{
@@ -321,6 +322,7 @@ func TestPhase2CanonicalFindingIngestionAndZeroFindingFastPath(t *testing.T) {
 }
 
 func TestPhase2MultiModelDebateRule1ProposalsAndRound4Compact(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"app.go":  "package app\nfunc Handle(tok *string) string {\n\treturn *tok\n}\n",
@@ -889,6 +891,7 @@ func TestPhase2StagnantStalledRound5VerifierTieBreak(t *testing.T) {
 }
 
 func TestPhase2DiscussIdempotencyAndConflict(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
 	sessDir := t.TempDir()

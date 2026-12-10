@@ -334,6 +334,7 @@ func saveTestConsequentialConfirm(
 }
 
 func TestPhase4AdvisoryAndAllowWritesFalseRejectWrites(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Verify fresh Service + ExecutionLeaseStore + RecoverOnStartup creates ZERO directories when none exist.
@@ -453,6 +454,7 @@ func TestPhase4AdvisoryAndAllowWritesFalseRejectWrites(t *testing.T) {
 }
 
 func TestPhase4CollaborativeApprovalBindingAndMCPForgeryBlocked(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
@@ -582,6 +584,7 @@ func TestPhase4CollaborativeApprovalBindingAndMCPForgeryBlocked(t *testing.T) {
 }
 
 func TestPhase4ConsequentialPatchBoundConfirmationAndOneByteInvalidation(t *testing.T) {
+	t.Parallel()
 	// Unit checks for detectConsequentialOperations across all 5 categories and operator policy filtering.
 	t.Run("detectConsequentialOperations_unit", func(t *testing.T) {
 		allCfg := config.DefaultAutonomyConfig().RequireConfirmationFor
@@ -1232,6 +1235,7 @@ func TestPhase4FullLifecyclePlanExecutePromoteVerifyAndKnowledgeGraphSync(t *tes
 }
 
 func TestPhase4SimulatedPromotionCrashQuarantineRollbackConflictAndReconcile(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Part A: Simulated crash during PROMOTING -> RecoverOnStartup quarantines -> concurrent execute blocked -> partial rollback with conflict -> reconcile: true clears quarantine.
@@ -1883,6 +1887,7 @@ func TestPhase4ConcurrentSamePIDSameAttemptLeaseFailsClosed(t *testing.T) {
 }
 
 func TestPhase4RollbackClaimRecoveryLeaseGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("rollback_refuses_live_writer_and_other_attempt_quarantine_and_preserves_on_failures", func(t *testing.T) {
@@ -2043,6 +2048,7 @@ func TestPhase4RollbackClaimRecoveryLeaseGuards(t *testing.T) {
 }
 
 func TestPhase4RecoverOnStartupPromotionCrashSides(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Side A: crash BEFORE TaskImplemented save -> stays quarantined & PROMOTION_INTERRUPTED!
@@ -2171,6 +2177,7 @@ func TestPhase4RecoverOnStartupPromotionCrashSides(t *testing.T) {
 }
 
 func TestPhase4EmptyAffectedFilesTriggersScopeExpansionConfirmation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	// Phase 8: intentionally empty declaredAffectedFiles must NOT trigger false
 	// scope_expansion_beyond_affected_files for routine in-workspace edits,
@@ -2274,6 +2281,7 @@ func TestPhase4EmptyAffectedFilesTriggersScopeExpansionConfirmation(t *testing.T
 }
 
 func TestPhase4RecoverOnStartupPreservesQuarantineAfterRollbackSaveFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	runCase := func(t *testing.T, seedInterruptedIntent bool) {
@@ -2645,6 +2653,7 @@ func TestPhase4LeaseExclusivePastTTLWithClockAndHeartbeat(t *testing.T) {
 }
 
 func TestPhase4RollbackEnforcesExpectedRevision(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
@@ -2718,6 +2727,7 @@ func TestPhase4RollbackEnforcesExpectedRevision(t *testing.T) {
 }
 
 func TestPhase4RecoverOnStartupSkipsModifiedQuarantinedPromotedLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	setupCrashAfterSave := func(t *testing.T) (*Service, string, string, types.ImprovementTask, string) {
@@ -2836,6 +2846,7 @@ func TestPhase4RecoverOnStartupSkipsModifiedQuarantinedPromotedLease(t *testing.
 }
 
 func TestPhase4RollbackStaleExpectedRevisionDoesNotRestoreFiles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("no_preexisting_quarantine_preserves_files_and_leaves_no_quarantine", func(t *testing.T) {
@@ -2956,6 +2967,7 @@ func TestPhase4RollbackStaleExpectedRevisionDoesNotRestoreFiles(t *testing.T) {
 }
 
 func TestPhase4RollbackVerifiedTaskInvalidatesStatusAndBlocksDependent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
@@ -3101,6 +3113,7 @@ func TestPhase4RollbackVerifiedTaskInvalidatesStatusAndBlocksDependent(t *testin
 }
 
 func TestPhase4MCPRollbackEnforcesWritePolicyAndOperatorBypass(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("advisory_mode_rejects_mcp_rollback_allows_operator_rollback", func(t *testing.T) {
@@ -3270,6 +3283,7 @@ func TestPhase4MCPRollbackEnforcesWritePolicyAndOperatorBypass(t *testing.T) {
 }
 
 func TestPhase4RollbackPersistsExpectedModesAndDirectoryConflictReconcile(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
@@ -3394,6 +3408,7 @@ func TestPhase4RollbackPersistsExpectedModesAndDirectoryConflictReconcile(t *tes
 }
 
 func TestP1DCollaborativePracticalAutonomyAndCancel(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
@@ -3534,6 +3549,7 @@ func TestP1DCollaborativePracticalAutonomyAndCancel(t *testing.T) {
 }
 
 func TestCancelTaskLeaseSafetyAndStagingPreservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
@@ -3665,6 +3681,7 @@ func TestCancelTaskLeaseSafetyAndStagingPreservation(t *testing.T) {
 }
 
 func TestExecuteRechecksTaskRevisionAfterAcquireLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
@@ -3918,6 +3935,7 @@ func TestPermissionSummaryIncludesEffectiveGitAndAutonomyPolicy(t *testing.T) {
 }
 
 func TestPhase6CollaborativeRoutineEditsVsRestrictedPathsConfirmation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Collaborative Development mode with allow_writes=true and restricted_paths=["auth/**"]:
@@ -4086,6 +4104,7 @@ func TestPhase6CollaborativeRoutineEditsVsRestrictedPathsConfirmation(t *testing
 // propagates Read-only into task planning, execution, resume, MCP rollback, and
 // PermissionSummary (list/get/plan).
 func TestPhase6Audit2F001PersistedReadOnlyAuditBlocksTaskExecutionAndUpdatesPermissionSummary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	setupPersistedReadOnlyAudit := func(t *testing.T, startReqMode string, mutateSession func(*persistence.Session)) (*Service, *session.Store, string, string, string, types.ImprovementTask) {

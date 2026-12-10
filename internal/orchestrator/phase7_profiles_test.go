@@ -19,6 +19,7 @@ import (
 )
 
 func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -306,6 +307,7 @@ func TestPhase7EndToEndReviewAndFindingsValidationProfiles(t *testing.T) {
 }
 
 func TestPhase7ZeroFindingHotPathSkipsProfileWriteUnlessRealProvider(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -419,6 +421,7 @@ func TestPhase7ZeroFindingHotPathSkipsProfileWriteUnlessRealProvider(t *testing.
 }
 
 func TestPhase7ConcurrentReviewsAndValidationProfilesRace(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -529,6 +532,7 @@ func TestPhase7ConcurrentReviewsAndValidationProfilesRace(t *testing.T) {
 }
 
 func TestPhase7F007ValidationCycleDoesNotDoubleCountProfiles(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {

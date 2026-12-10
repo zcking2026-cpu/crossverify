@@ -21,6 +21,7 @@ import (
 )
 
 func TestCloneAdoptBaselineVerificationCheckDeepClone(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	collabStore := session.NewCollabStore(sessionsDir)
 
@@ -112,6 +113,7 @@ func TestCloneAdoptBaselineVerificationCheckDeepClone(t *testing.T) {
 }
 
 func TestInFlightTrackerConcurrentWaitAndConflict(t *testing.T) {
+	t.Parallel()
 	// Verify zero-value tracker works without explicit constructor.
 	var tracker inFlightTracker[string]
 
@@ -178,6 +180,7 @@ func TestInFlightTrackerConcurrentWaitAndConflict(t *testing.T) {
 }
 
 func TestCloneEvidenceHelpersDeepClone(t *testing.T) {
+	t.Parallel()
 	src := []types.EvidenceReference{
 		{
 			ID:         "ev-1",
@@ -500,6 +503,7 @@ func TestInFlightFindingsMatchingWaiterDeepCloneIsolation(t *testing.T) {
 }
 
 func TestInFlightCloneIsolationFindingsBaselineTasks(t *testing.T) {
+	t.Parallel()
 	t.Run("findings_clone_all_fields", func(t *testing.T) {
 		var tracker inFlightTracker[*transport.FindingsResponse]
 		scopeKey := "aud-1\x00findings:k1"
@@ -863,6 +867,7 @@ func TestInFlightCloneIsolationFindingsBaselineTasks(t *testing.T) {
 }
 
 func TestBaselineCompactResponseMutationIsolation(t *testing.T) {
+	t.Parallel()
 	src := types.AnalysisBaseline{
 		ID:                      "bsl_compact_iso",
 		NormalizedWorkspacePath: "/tmp/ws",
@@ -928,6 +933,7 @@ func TestBaselineCompactResponseMutationIsolation(t *testing.T) {
 }
 
 func TestDiscussResponseAndFilterEvidenceMutationIsolation(t *testing.T) {
+	t.Parallel()
 	cs := &persistence.CollabState{
 		AuditID:                  "aud-disc-iso",
 		CollaborationState:       types.CollabDiscussionActive,

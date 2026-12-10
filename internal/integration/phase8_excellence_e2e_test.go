@@ -1848,6 +1848,9 @@ func (r *JobRepo) HandleCancelJob(w http.ResponseWriter, req *http.Request) {
 // =============================================================================
 
 func TestPhase8E2E_ThreeArmBenchmarkWorkflowAccuracyAndHumanEval(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy E2E/benchmark in -short mode; covered by linux-full & ci-full")
+	}
 	p8IsolateEnv(t)
 	ctx := context.Background()
 
@@ -2085,7 +2088,10 @@ func TestPhase8E2E_ThreeArmBenchmarkWorkflowAccuracyAndHumanEval(t *testing.T) {
 		},
 	}
 
-	indReport, err := eval.RunLiveIndependentIntelligenceBenchmark(ctx, liveIndDir, "", live3ArmCfg, 5.0)
+	indReport, err := eval.RunLiveIndependentIntelligenceBenchmarkWithOptions(ctx, liveIndDir, "", live3ArmCfg, 5.0, eval.IndependentBenchmarkOptions{
+		SkipWorkflowAccuracy:  true,
+		SkipCodingTaskQuality: true,
+	})
 	if err != nil {
 		t.Fatalf("RunLiveIndependentIntelligenceBenchmark (Scenario 5 real 3-arm): %v", err)
 	}

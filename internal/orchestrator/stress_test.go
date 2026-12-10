@@ -20,6 +20,9 @@ import (
 )
 
 func TestStress100ConcurrentDistinctAudits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy stress/scale test in -short mode; covered by linux-full & ci-full")
+	}
 	const totalAudits = 100
 	store, err := session.NewStore(t.TempDir())
 	if err != nil {

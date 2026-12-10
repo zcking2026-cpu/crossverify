@@ -147,6 +147,7 @@ func testConfig() *config.Config {
 func intPtr(v int) *int { return &v }
 
 func TestHybridSyncWaitReturnsRunningThenCompletedOnPoll(t *testing.T) {
+	t.Parallel()
 	store, _ := session.NewStore(t.TempDir())
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600); err != nil {
@@ -184,6 +185,7 @@ func TestHybridSyncWaitReturnsRunningThenCompletedOnPoll(t *testing.T) {
 }
 
 func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
+	t.Parallel()
 	store, _ := session.NewStore(t.TempDir())
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package app\n"), 0o600); err != nil {
@@ -281,6 +283,7 @@ func TestMultiModelConcurrentExecutionAndFailingOnlyReverify(t *testing.T) {
 }
 
 func TestReverifyRejectsRunningAuditAndHandlesRestart(t *testing.T) {
+	t.Parallel()
 	store, _ := session.NewStore(t.TempDir())
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600); err != nil {
@@ -337,6 +340,7 @@ func TestReverifyRejectsRunningAuditAndHandlesRestart(t *testing.T) {
 }
 
 func TestCancelStopsInFlightEngineCleanly(t *testing.T) {
+	t.Parallel()
 	store, _ := session.NewStore(t.TempDir())
 	reg := engine.NewRegistry()
 	reg.Register(&fakeEngine{
@@ -368,6 +372,7 @@ func TestCancelStopsInFlightEngineCleanly(t *testing.T) {
 }
 
 func TestNeedsHostEvidenceDoesNotConsumeMaxRounds(t *testing.T) {
+	t.Parallel()
 	store, _ := session.NewStore(t.TempDir())
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600); err != nil {
@@ -414,6 +419,7 @@ func TestNeedsHostEvidenceDoesNotConsumeMaxRounds(t *testing.T) {
 }
 
 func TestConcurrentReverifyRejectsSecondCallAtomically(t *testing.T) {
+	t.Parallel()
 	store, _ := session.NewStore(t.TempDir())
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
@@ -475,6 +481,7 @@ func TestConcurrentReverifyRejectsSecondCallAtomically(t *testing.T) {
 }
 
 func TestColdStartPreservesOriginalScopeAndInterruptedInlineHash(t *testing.T) {
+	t.Parallel()
 	store, _ := session.NewStore(t.TempDir())
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "docs"), 0o755); err != nil {

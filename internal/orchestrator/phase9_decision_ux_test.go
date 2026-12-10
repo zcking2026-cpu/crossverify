@@ -25,6 +25,7 @@ import (
 )
 
 func TestPhase9DecisionJudgmentFrameworkValidationAndFingerprint(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -1115,6 +1116,7 @@ func TestPhase9DeepImproveAdjudicationDeferredDedupAndDirectRejectionSuppression
 }
 
 func TestPhase9F004RationaleOnlyDecisionBriefIncludesJudgmentComparison(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/p9f004\n\ngo 1.24\n"), 0o600); err != nil {
 		t.Fatalf("write go.mod: %v", err)

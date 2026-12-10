@@ -93,6 +93,7 @@ func buildPhase7MockDualModelService(t *testing.T, serverURL string, adaptiveDef
 }
 
 func TestPhase7AdaptiveReasoningPrecedenceAndTaskEscalation(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 
 	var (
@@ -282,6 +283,7 @@ func TestPhase7AdaptiveReasoningPrecedenceAndTaskEscalation(t *testing.T) {
 }
 
 func TestPhase7MaxModelCallsAtomicPreSendCapAndLayerSkipping(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 
 	var totalCalls atomic.Int32
@@ -387,6 +389,7 @@ func TestPhase7MaxModelCallsAtomicPreSendCapAndLayerSkipping(t *testing.T) {
 }
 
 func TestPhase7AdaptiveGracefulDegradationVsExplicitFailClosed(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 	ctx := context.Background()
 
@@ -469,6 +472,7 @@ func TestPhase7AdaptiveGracefulDegradationVsExplicitFailClosed(t *testing.T) {
 }
 
 func TestPhase7UnderstandingAndImpactConcurrentMultiModelWithRebuttalAndCompactSummary(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 
 	var (
@@ -561,6 +565,7 @@ func TestPhase7UnderstandingAndImpactConcurrentMultiModelWithRebuttalAndCompactS
 }
 
 func TestPhase7DualLedgerRequestBudgetIsolationAndCumulativeWorkspaceTracking(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 	ctx := context.Background()
 
@@ -639,6 +644,7 @@ func TestPhase7DualLedgerRequestBudgetIsolationAndCumulativeWorkspaceTracking(t 
 }
 
 func TestPhase7UniformHighBlastEscalationAcrossUnderstandDiscoverImpactAndRefactoring(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	write := func(rel, content string) {
 		t.Helper()
@@ -759,6 +765,7 @@ func TestPhase7UniformHighBlastEscalationAcrossUnderstandDiscoverImpactAndRefact
 }
 
 func TestPhase7ExplicitSlotAllocationPreventsRetryStarvation(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 	ctx := context.Background()
 
@@ -813,6 +820,7 @@ func TestPhase7ExplicitSlotAllocationPreventsRetryStarvation(t *testing.T) {
 }
 
 func TestPhase7RequestBudgetCeilingEnforcedAlongsideExplicitWorkspaceAndSuiteBudgetsF002(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 	ctx := context.Background()
 
@@ -908,6 +916,7 @@ func TestPhase7RequestBudgetCeilingEnforcedAlongsideExplicitWorkspaceAndSuiteBud
 }
 
 func TestPhase7AdaptiveFalseBeatsExplicitUseModelTrueF001(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase7AdaptiveWorkspace(t)
 	ctx := context.Background()
 

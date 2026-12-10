@@ -25,6 +25,7 @@ import (
 )
 
 func TestPhase3MultiModelAdvisoryLinksEpistemicNonInheritanceAndReplay(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	authSrc := strings.Join([]string{
 		"package auth",
@@ -370,6 +371,7 @@ func TestPhase3MultiModelAdvisoryLinksEpistemicNonInheritanceAndReplay(t *testin
 }
 
 func TestPhase3DebateNoveltyStoppingConvergedVsStalledWithConflicts(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	authLines := []string{
 		"package auth",
@@ -761,6 +763,7 @@ func TestPhase3DebateNoveltyStoppingConvergedVsStalledWithConflicts(t *testing.T
 }
 
 func TestPhase3DecideIndexesKnowledgeGraphAndRespectsINV1AndDenyPolicy(t *testing.T) {
+	t.Parallel()
 	t.Run("synced_workspace_indexes_safe_decision_and_blocks_denied_and_respects_INV1", func(t *testing.T) {
 		ws := t.TempDir()
 		initTestGitWorkspace(t, ws, map[string]string{
@@ -1054,6 +1057,7 @@ func TestPhase3DecideIndexesKnowledgeGraphAndRespectsINV1AndDenyPolicy(t *testin
 }
 
 func TestPhase3Batch1F002NoveltyStopRespondAndMaxRounds(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"auth.go": strings.Join([]string{
@@ -1520,6 +1524,7 @@ func TestPhase3Batch1F002NoveltyStopRespondAndMaxRounds(t *testing.T) {
 }
 
 func TestPhase3Batch1F003PreserveOpenConflictsOnReviseAndMultiClaimWithdraw(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	authLines := []string{
 		"package auth",
@@ -1758,6 +1763,7 @@ func TestPhase3Batch1F003PreserveOpenConflictsOnReviseAndMultiClaimWithdraw(t *t
 }
 
 func TestPhase3Batch1F004BackfillDecisionsOnProjectSyncAndAuditStaticSync(t *testing.T) {
+	t.Parallel()
 	setupUnsyncedDecidedWorkspace := func(t *testing.T) (*Service, string, string, string, string) {
 		t.Helper()
 		ws := t.TempDir()
@@ -1922,6 +1928,7 @@ func TestPhase3Batch1F004BackfillDecisionsOnProjectSyncAndAuditStaticSync(t *tes
 }
 
 func TestPhase3Batch1F003SharedPeerConflictPreservedOnSingleClaimWithdraw(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	authLines := []string{
 		"package auth",
@@ -2100,6 +2107,7 @@ func TestPhase3Batch1F003SharedPeerConflictPreservedOnSingleClaimWithdraw(t *tes
 }
 
 func TestPhase3Batch1F004WithdrawnFindingsPersistedAcrossTurnsWhenPeerOmitted(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	authLines := []string{
 		"package auth",
@@ -2278,6 +2286,7 @@ func TestPhase3Batch1F004WithdrawnFindingsPersistedAcrossTurnsWhenPeerOmitted(t 
 }
 
 func TestPhase3Batch1F005ReconcileConcurrentDecisionsOnFirstGraphPublish(t *testing.T) {
+	t.Parallel()
 	setupUnsyncedAudit := func(t *testing.T) (*Service, string, string, string) {
 		t.Helper()
 		ws := t.TempDir()
@@ -2455,6 +2464,7 @@ func TestPhase3Batch1F005ReconcileConcurrentDecisionsOnFirstGraphPublish(t *test
 }
 
 func TestPhase3Batch1F004WithdrawalPreservesActivePeerToPeerConflict(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	authLines := []string{
 		"package auth",

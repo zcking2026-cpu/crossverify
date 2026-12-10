@@ -108,6 +108,7 @@ func writePhase10GrantTestFile(t *testing.T, ws, rel, content string) string {
 }
 
 func TestPhase10ObjectiveGrantMultiTaskExecuteAndResumeZeroApproval(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	for _, mode := range []string{config.AutonomyModeCollaborative, config.AutonomyModeAutonomous} {
@@ -225,6 +226,7 @@ func TestPhase10ObjectiveGrantMultiTaskExecuteAndResumeZeroApproval(t *testing.T
 }
 
 func TestPhase10ObjectiveGrantCrossSessionAndCrossAuditIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
@@ -360,6 +362,7 @@ func TestPhase10ObjectiveGrantCrossSessionAndCrossAuditIsolation(t *testing.T) {
 }
 
 func TestPhase10ObjectiveGrantSingleStepUserSelectedOpportunityVsUnselected(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
@@ -651,6 +654,7 @@ func TestPhase10ObjectiveGrantUnclassifiedAndScopeExpansionAndF016(t *testing.T)
 }
 
 func TestPhase10ObjectiveGrantWorkspaceWriteScopeCeilingAndRollbackF003(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Step A: Build workspace with allow_writes=true initially so we can promote an edit to app.go
@@ -867,6 +871,7 @@ func TestPhase10ObjectiveGrantWorkspaceWriteScopeCeilingAndRollbackF003(t *testi
 }
 
 func TestPhase10ObjectiveGrantMidFlightRevocationHaltsStep9AndDestructiveStep8(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous
@@ -1008,6 +1013,7 @@ func TestPhase10ObjectiveGrantMidFlightRevocationHaltsStep9AndDestructiveStep8(t
 }
 
 func TestPhase10F002BlockSilentScopeExpansionViaUpdate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous

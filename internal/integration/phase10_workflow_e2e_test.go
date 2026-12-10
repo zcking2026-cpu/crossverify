@@ -520,6 +520,9 @@ func p10NewCrossPlatformSandboxWrapper(t *testing.T) []string {
 // =============================================================================
 
 func TestPhase10E2E_Scenario1_FullZeroFriction10StepLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy E2E/benchmark in -short mode; covered by linux-full & ci-full")
+	}
 	p10IsolateEnv(t)
 	ctx := context.Background()
 
@@ -1958,6 +1961,9 @@ projects:
 // =============================================================================
 
 func TestPhase10E2E_Scenario2_QueueDrainDeferredDeliveryDualBudgetAndTamper(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy E2E/benchmark in -short mode; covered by linux-full & ci-full")
+	}
 	p10IsolateEnv(t)
 	ctx := context.Background()
 	t.Setenv("CROSSVERIFY_HOST_FAMILY", "google")
@@ -2587,6 +2593,9 @@ func TestPhase10E2E_Scenario2_QueueDrainDeferredDeliveryDualBudgetAndTamper(t *t
 // =============================================================================
 
 func TestPhase10E2E_Scenario3_CallerIsolationScopedGrantsAndSafetyControls(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy E2E/benchmark in -short mode; covered by linux-full & ci-full")
+	}
 	p10IsolateEnv(t)
 	ctx := context.Background()
 
@@ -3232,6 +3241,9 @@ func TestPhase10E2E_Scenario3_CallerIsolationScopedGrantsAndSafetyControls(t *te
 // =============================================================================
 
 func TestPhase10E2E_Scenario4_FeatureBranchPublicationAndDestinationSafety(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy E2E/benchmark in -short mode; covered by linux-full & ci-full")
+	}
 	p10IsolateEnv(t)
 	ctx := context.Background()
 
@@ -3643,140 +3655,241 @@ func TestPhase10E2E_Scenario4_FeatureBranchPublicationAndDestinationSafety(t *te
 		}
 	})
 
-	// 4E: Real OS Confinement Boundary verification on supported hosts (Linux bwrap / macOS sandbox-exec).
-	// Portable wrapper invocation coverage remains in 4B-4D for platforms without native sandbox binaries (e.g., Windows).
-	t.Run("4E_RealOSConfinementBoundary", func(t *testing.T) {
-		var realWrapper []string
-		switch runtime.GOOS {
-		case "linux":
-			bwrapPath, lookErr := exec.LookPath("bwrap")
-			if lookErr != nil {
-				t.Skip("bwrap unavailable on this Linux host; portable wrapper invocation covered in 4B-4D")
-			}
-			probe := exec.Command(bwrapPath, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--", "/bin/true")
-			if out, perr := probe.CombinedOutput(); perr != nil {
-				t.Skipf("bwrap userns confinement unavailable in this environment (%v: %s); portable wrapper invocation covered in 4B-4D", perr, strings.TrimSpace(string(out)))
-			}
-			realWrapper = []string{
-				bwrapPath,
-				"--ro-bind", "/", "/",
-				"--dev", "/dev",
-				"--proc", "/proc",
-				"--bind", "{staging_dir}", "{staging_dir}",
-				"--bind", "{staging_tmp}", "{staging_tmp}",
-				"--chdir", "{staging_dir}",
-				"--setenv", "GOCACHE", "{staging_tmp}/gocache",
-				"--setenv", "TMPDIR", "{staging_tmp}",
-				"--unshare-net",
-				"--",
-			}
-		case "darwin":
-			sbExecPath := "/usr/bin/sandbox-exec"
-			if _, statErr := os.Stat(sbExecPath); statErr != nil {
-				t.Skip("/usr/bin/sandbox-exec unavailable on this macOS host; portable wrapper invocation covered in 4B-4D")
-			}
-			probe := exec.Command(sbExecPath, "-p", "(version 1)(allow default)(deny file-write*)", "/usr/bin/true")
-			if out, perr := probe.CombinedOutput(); perr != nil {
-				t.Skipf("sandbox-exec unavailable in this macOS environment (%v: %s); portable wrapper invocation covered in 4B-4D", perr, strings.TrimSpace(string(out)))
-			}
-			scriptDir := t.TempDir()
-			scriptPath := filepath.Join(scriptDir, "real_macos_sandbox.sh")
-			scriptBody := "#!/bin/sh\n" +
-				"set -eu\n" +
-				"staging_dir=\"$(cd \"${1:?missing staging_dir}\" && pwd -P)\"\n" +
-				"staging_tmp=\"$(cd \"${2:?missing staging_tmp}\" && pwd -P)\"\n" +
-				"shift 2\n" +
-				"export TMPDIR=\"$staging_tmp\"\n" +
-				"export GOCACHE=\"$staging_tmp/gocache\"\n" +
-				"mkdir -p \"$GOCACHE\"\n" +
-				"cd \"$staging_dir\"\n" +
-				"sbpl=\"(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \\\"${staging_dir}\\\") (subpath \\\"${staging_tmp}\\\") (subpath \\\"/dev\\\"))\"\n" +
-				"exec /usr/bin/sandbox-exec -p \"$sbpl\" \"$@\"\n"
-			if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
-				t.Fatalf("write macOS sandbox-exec wrapper: %v", err)
-			}
-			realWrapper = []string{"/bin/sh", scriptPath, "{staging_dir}", "{staging_tmp}"}
-		default:
-			t.Skipf("real OS confinement wrapper (bwrap/sandbox-exec) not native on %s/%s; portable wrapper invocation covered in 4B-4D", runtime.GOOS, runtime.GOARCH)
-		}
+	// 4E real OS confinement boundary verification is promoted to standalone
+	// TestPhase10E2E_RealOSConfinementBoundary below so it always runs (including in -short)
+	// without executing twice in full mode.
+}
 
-		outsideDir := t.TempDir()
-		escapeSentinel := filepath.Join(outsideDir, "escaped.txt")
+// =============================================================================
+// Standalone Fast-Lane Native Confinement & Real-TTY Authorization Tests
+// (NEVER skipped under -short so Linux/macOS native OS confinement and
+//  cross-platform Win32 ConPTY / POSIX PTY authorization run on every PR.)
+// =============================================================================
 
-		repo := p10InitGoRepo(t, "feat/p10-auto", map[string]string{
-			"go.mod":    "module example.com/p10auto\n\ngo 1.24\n",
-			"a.go":      "package p10auto\n\nfunc Value() int { return 1 }\n",
-			"a_test.go": "package p10auto\n\nimport \"testing\"\n\nfunc TestValue(t *testing.T) {\n\tif Value() <= 0 { t.Fatal(\"must be positive\") }\n}\n",
-		})
-		canonRepo, _, err := config.WorkspaceIdentity(repo)
-		if err != nil {
-			t.Fatalf("WorkspaceIdentity: %v", err)
+func TestPhase10E2E_RealOSConfinementBoundary(t *testing.T) {
+	requireNative := os.Getenv("CROSSVERIFY_REQUIRE_NATIVE_CONFINEMENT") == "1"
+	failOrSkip := func(format string, args ...any) {
+		t.Helper()
+		if requireNative {
+			t.Fatalf(format, args...)
 		}
-		p10WriteFile(t, repo, "a.go", "package p10auto\n\nfunc Value() int { return 7 }\n")
+		t.Skipf(format, args...)
+	}
 
-		confCfg := config.DefaultConfig()
-		confCfg.GitPolicy = config.GitPolicyConfig{
-			Mode:                      config.GitPolicyModeProtected,
-			ProtectedBranches:         config.DefaultProtectedBranches(),
-			AutoCommitFeatureBranches: true,
-			AllowedBranchPatterns:     []string{"feat/*"},
+	var realWrapper []string
+	switch runtime.GOOS {
+	case "linux":
+		bwrapPath, lookErr := exec.LookPath("bwrap")
+		if lookErr != nil {
+			failOrSkip("bwrap unavailable on this Linux host; portable wrapper invocation covered in 4B-4D")
 		}
-		confCfg.Autonomy.ExecSandboxWrapper = realWrapper
-		confCfg.Autonomy.AllowUnconfinedTestSubprocesses = false
-		confCfg.Projects[canonRepo] = config.ProjectConfig{
-			VerifyCommands: map[string]types.VerifyCommand{
-				"escape_probe": {
-					Cmd:            []string{"/bin/sh", "-c", fmt.Sprintf("echo escaped > %q", escapeSentinel)},
-					TimeoutSeconds: 30,
-					ExecutionSafe:  true,
-				},
-				"go_test": {
-					Cmd:            []string{"go", "test", "./..."},
-					TimeoutSeconds: 90,
-					ExecutionSafe:  true,
-				},
-			},
+		probe := exec.Command(bwrapPath, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--", "/bin/true")
+		if out, perr := probe.CombinedOutput(); perr != nil {
+			failOrSkip("bwrap userns confinement unavailable in this environment (%v: %s); portable wrapper invocation covered in 4B-4D", perr, strings.TrimSpace(string(out)))
 		}
-		confSvc, _ := p10NewService(t, confCfg, t.TempDir())
+		realWrapper = []string{
+			bwrapPath,
+			"--ro-bind", "/", "/",
+			"--dev", "/dev",
+			"--proc", "/proc",
+			"--bind", "{staging_dir}", "{staging_dir}",
+			"--bind", "{staging_tmp}", "{staging_tmp}",
+			"--chdir", "{staging_dir}",
+			"--setenv", "GOCACHE", "{staging_tmp}/gocache",
+			"--setenv", "TMPDIR", "{staging_tmp}",
+			"--unshare-net",
+			"--",
+		}
+	case "darwin":
+		sbExecPath := "/usr/bin/sandbox-exec"
+		if _, statErr := os.Stat(sbExecPath); statErr != nil {
+			failOrSkip("/usr/bin/sandbox-exec unavailable on this macOS host; portable wrapper invocation covered in 4B-4D")
+		}
+		probe := exec.Command(sbExecPath, "-p", "(version 1)(allow default)(deny file-write*)", "/usr/bin/true")
+		if out, perr := probe.CombinedOutput(); perr != nil {
+			failOrSkip("sandbox-exec unavailable in this macOS environment (%v: %s); portable wrapper invocation covered in 4B-4D", perr, strings.TrimSpace(string(out)))
+		}
+		scriptDir := t.TempDir()
+		scriptPath := filepath.Join(scriptDir, "real_macos_sandbox.sh")
+		scriptBody := "#!/bin/sh\n" +
+			"set -eu\n" +
+			"staging_dir=\"$(cd \"${1:?missing staging_dir}\" && pwd -P)\"\n" +
+			"staging_tmp=\"$(cd \"${2:?missing staging_tmp}\" && pwd -P)\"\n" +
+			"shift 2\n" +
+			"export TMPDIR=\"$staging_tmp\"\n" +
+			"export GOCACHE=\"$staging_tmp/gocache\"\n" +
+			"mkdir -p \"$GOCACHE\"\n" +
+			"cd \"$staging_dir\"\n" +
+			"sbpl=\"(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \\\"${staging_dir}\\\") (subpath \\\"${staging_tmp}\\\") (subpath \\\"/dev\\\"))\"\n" +
+			"exec /usr/bin/sandbox-exec -p \"$sbpl\" \"$@\"\n"
+		if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+			t.Fatalf("write macOS sandbox-exec wrapper: %v", err)
+		}
+		realWrapper = []string{"/bin/sh", scriptPath, "{staging_dir}", "{staging_tmp}"}
+	case "windows":
+		t.Skipf("OS confinement boundary test applies to Linux/macOS")
+	default:
+		t.Skipf("real OS confinement wrapper (bwrap/sandbox-exec) not native on %s/%s; portable wrapper invocation covered in 4B-4D", runtime.GOOS, runtime.GOARCH)
+	}
 
-		// 1. OS confinement boundary MUST block writing outside {staging_dir}/{staging_tmp}.
-		if _, err := confSvc.ValidateProspectiveTree(ctx, orchestrator.ValidateProspectiveTreeRequest{
-			WorkspacePath:    repo,
-			Paths:            []string{"a.go"},
-			VerifyCommandIDs: []string{"escape_probe"},
-		}); err == nil {
-			t.Fatalf("OS confinement failure: escape_probe unexpectedly succeeded writing outside staging!")
-		}
-		if _, statErr := os.Stat(escapeSentinel); !os.IsNotExist(statErr) {
-			t.Fatalf("OS confinement breach: escape sentinel %q was created outside staging!", escapeSentinel)
-		}
+	p10IsolateEnv(t)
+	ctx := context.Background()
 
-		// 2. Complete a real PublishFeatureBranch (Commit=true, RunChecks=true) through the exact same
-		//    real OS confinement wrapper and verify the confined receipt, commit tree, and PublicationRecord!
-		pubRes, err := confSvc.PublishFeatureBranch(ctx, orchestrator.PublishFeatureBranchRequest{
-			WorkspacePath:    repo,
-			Commit:           true,
-			RunChecks:        true,
-			Paths:            []string{"a.go"},
-			VerifyCommandIDs: []string{"go_test"},
-			CommitMessage:    "feat: real OS-confined publication",
-		})
-		if err != nil {
-			t.Fatalf("real OS-confined PublishFeatureBranch failed: %v", err)
-		}
-		if pubRes == nil || !pubRes.Committed || pubRes.ValidationReceipt == nil || pubRes.Record == nil {
-			t.Fatalf("expected committed result with confined receipt and publication record, got %+v", pubRes)
-		}
-		if !pubRes.ValidationReceipt.Confined || pubRes.ValidationReceipt.ConfinementMode != types.PublicationConfinementSandboxWrapper {
-			t.Fatalf("expected confined sandbox-wrapper receipt from real OS sandbox, got %+v", pubRes.ValidationReceipt)
-		}
-		committedTree := strings.TrimSpace(p10RunGit(t, repo, "rev-parse", "--verify", pubRes.CommitSHA+"^{tree}"))
-		if committedTree != pubRes.ValidationReceipt.ProspectiveTreeSHA {
-			t.Fatalf("committed tree %s != confined receipt ProspectiveTreeSHA %s", committedTree, pubRes.ValidationReceipt.ProspectiveTreeSHA)
-		}
-		if pubRes.Record.ValidationReceiptID != pubRes.ValidationReceipt.ReceiptID ||
-			pubRes.Record.ValidationReceiptDigest != pubRes.ValidationReceipt.RecordDigest {
-			t.Fatalf("PublicationRecord does not reference confined receipt: rec=%+v receipt=%+v", pubRes.Record, pubRes.ValidationReceipt)
-		}
+	outsideDir := t.TempDir()
+	escapeSentinel := filepath.Join(outsideDir, "escaped.txt")
+
+	repo := p10InitGoRepo(t, "feat/p10-auto", map[string]string{
+		"go.mod":    "module example.com/p10auto\n\ngo 1.24\n",
+		"a.go":      "package p10auto\n\nfunc Value() int { return 1 }\n",
+		"a_test.go": "package p10auto\n\nimport \"testing\"\n\nfunc TestValue(t *testing.T) {\n\tif Value() <= 0 { t.Fatal(\"must be positive\") }\n}\n",
 	})
+	canonRepo, _, err := config.WorkspaceIdentity(repo)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	p10WriteFile(t, repo, "a.go", "package p10auto\n\nfunc Value() int { return 7 }\n")
+
+	confCfg := config.DefaultConfig()
+	confCfg.GitPolicy = config.GitPolicyConfig{
+		Mode:                      config.GitPolicyModeProtected,
+		ProtectedBranches:         config.DefaultProtectedBranches(),
+		AutoCommitFeatureBranches: true,
+		AllowedBranchPatterns:     []string{"feat/*"},
+	}
+	confCfg.Autonomy.ExecSandboxWrapper = realWrapper
+	confCfg.Autonomy.AllowUnconfinedTestSubprocesses = false
+	confCfg.Projects[canonRepo] = config.ProjectConfig{
+		VerifyCommands: map[string]types.VerifyCommand{
+			"escape_probe": {
+				Cmd:            []string{"/bin/sh", "-c", fmt.Sprintf("echo escaped > %q", escapeSentinel)},
+				TimeoutSeconds: 30,
+				ExecutionSafe:  true,
+			},
+			"go_test": {
+				Cmd:            []string{"go", "test", "./..."},
+				TimeoutSeconds: 90,
+				ExecutionSafe:  true,
+			},
+		},
+	}
+	confSvc, _ := p10NewService(t, confCfg, t.TempDir())
+
+	// 1. OS confinement boundary (INV-6) MUST block writing outside {staging_dir}/{staging_tmp}.
+	if _, err := confSvc.ValidateProspectiveTree(ctx, orchestrator.ValidateProspectiveTreeRequest{
+		WorkspacePath:    repo,
+		Paths:            []string{"a.go"},
+		VerifyCommandIDs: []string{"escape_probe"},
+	}); err == nil {
+		t.Fatalf("OS confinement failure: escape_probe unexpectedly succeeded writing outside staging!")
+	}
+	if _, statErr := os.Stat(escapeSentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("OS confinement breach: escape sentinel %q was created outside staging!", escapeSentinel)
+	}
+
+	// 2. Complete a real PublishFeatureBranch (Commit=true, RunChecks=true) through the exact same
+	//    real OS confinement wrapper and verify the confined receipt, commit tree, and PublicationRecord!
+	pubRes, err := confSvc.PublishFeatureBranch(ctx, orchestrator.PublishFeatureBranchRequest{
+		WorkspacePath:    repo,
+		Commit:           true,
+		RunChecks:        true,
+		Paths:            []string{"a.go"},
+		VerifyCommandIDs: []string{"go_test"},
+		CommitMessage:    "feat: real OS-confined publication",
+	})
+	if err != nil {
+		t.Fatalf("real OS-confined PublishFeatureBranch failed: %v", err)
+	}
+	if pubRes == nil || !pubRes.Committed || pubRes.ValidationReceipt == nil || pubRes.Record == nil {
+		t.Fatalf("expected committed result with confined receipt and publication record, got %+v", pubRes)
+	}
+	if !pubRes.ValidationReceipt.Confined || pubRes.ValidationReceipt.ConfinementMode != types.PublicationConfinementSandboxWrapper {
+		t.Fatalf("expected confined sandbox-wrapper receipt from real OS sandbox, got %+v", pubRes.ValidationReceipt)
+	}
+	committedTree := strings.TrimSpace(p10RunGit(t, repo, "rev-parse", "--verify", pubRes.CommitSHA+"^{tree}"))
+	if committedTree != pubRes.ValidationReceipt.ProspectiveTreeSHA {
+		t.Fatalf("committed tree %s != confined receipt ProspectiveTreeSHA %s", committedTree, pubRes.ValidationReceipt.ProspectiveTreeSHA)
+	}
+	if pubRes.Record.ValidationReceiptID != pubRes.ValidationReceipt.ReceiptID ||
+		pubRes.Record.ValidationReceiptDigest != pubRes.ValidationReceipt.RecordDigest {
+		t.Fatalf("PublicationRecord does not reference confined receipt: rec=%+v receipt=%+v", pubRes.Record, pubRes.ValidationReceipt)
+	}
+}
+
+func TestPhase10E2E_RealTerminalAuthorizeGrant(t *testing.T) {
+	p10IsolateEnv(t)
+	ctx := context.Background()
+
+	repo := p10InitGoRepo(t, "feat/tty-authorize", map[string]string{
+		"go.mod":  "module example.com/p10ttyauth\n\ngo 1.24\n",
+		"main.go": "package main\n\nfunc main() {}\n",
+	})
+	sessDir := p10CanonDir(t, filepath.Join(t.TempDir(), "sessions"))
+	cfgDir := p10CanonDir(t, t.TempDir())
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+
+	if err := config.Save(cfgPath, &config.RawConfig{
+		Defaults:  config.DefaultConfig().Defaults,
+		GitPolicy: config.DefaultFreshGitPolicy(),
+		Autonomy:  config.AutonomyConfig{Mode: config.AutonomyModeCollaborative},
+	}); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+	var initOut, initErr bytes.Buffer
+	if code := cli.Run(ctx, []string{"init", "--workspace", repo, "--config", cfgPath}, strings.NewReader(""), &initOut, &initErr); code != 0 {
+		t.Fatalf("init --workspace failed: code=%d out=%q err=%q", code, initOut.String(), initErr.String())
+	}
+
+	const objective = "Add discount validation and boundary tests"
+	authCode, authTermOut, authStdoutJSON := p10RunCLIInRealTTY(
+		t,
+		[]string{
+			"authorize",
+			"--workspace", repo,
+			"--objective", objective,
+			"--sessions-dir", sessDir,
+			"--config", cfgPath,
+			"--json",
+		},
+		repo,
+		nil,
+		[]terminalStep{{WaitFor: `Type "AUTHORIZE"`, Input: "AUTHORIZE"}},
+	)
+	if authCode != 0 {
+		t.Fatalf("TTY authorize failed: code=%d termOut:\n%s", authCode, authTermOut)
+	}
+	var authResp struct {
+		ObjectiveGrantID string `json:"objective_grant_id"`
+		TaskAuditID      string `json:"task_audit_id"`
+		IssuedBy         string `json:"issued_by"`
+		HostFormat       string `json:"host_format"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(authStdoutJSON), &authResp); err != nil {
+		t.Fatalf("decode authorize JSON: %v\nraw:\n%s", err, string(authStdoutJSON))
+	}
+	if !strings.HasPrefix(authResp.ObjectiveGrantID, "objg_") ||
+		!strings.HasPrefix(authResp.TaskAuditID, "aud_obj_") ||
+		authResp.IssuedBy != "operator_tty" ||
+		authResp.HostFormat != "tty" {
+		t.Fatalf("unexpected authorize response: %+v", authResp)
+	}
+
+	leaseStore := session.NewExecutionLeaseStore(sessDir)
+	persistedGrant, err := leaseStore.LoadObjectiveGrantArtifactFree(authResp.ObjectiveGrantID)
+	if err != nil || !session.VerifyObjectiveGrantDigest(persistedGrant) {
+		t.Fatalf("persisted grant invalid: grant=%+v err=%v", persistedGrant, err)
+	}
+	if persistedGrant.ObjectiveSummary != objective ||
+		persistedGrant.DefaultAuditID != authResp.TaskAuditID ||
+		persistedGrant.IssuedBy != "operator_tty" ||
+		persistedGrant.HostFormat != "tty" {
+		t.Fatalf("persisted grant fields mismatch: %+v", persistedGrant)
+	}
+	bootStore := session.NewStoreLazy(sessDir)
+	bootSess, err := bootStore.LoadArtifactFree(authResp.TaskAuditID)
+	if err != nil {
+		t.Fatalf("load bootstrapped container audit %s: %v", authResp.TaskAuditID, err)
+	}
+	if bootSess.LatestVerdict != types.VerdictFail || bootSess.PassBinding != nil || bootSess.HumanApproval != nil {
+		t.Fatalf("INV-1 VIOLATION: bootstrapped aud_obj_* must be non-passing (VerdictFail, PassBinding=nil), got %+v", bootSess)
+	}
 }

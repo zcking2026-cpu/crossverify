@@ -1811,6 +1811,10 @@ func redactTaskWorkflowCoordinationForCLI(wc *types.TaskWorkflowCoordination) *t
 	return &cp
 }
 
+// cliProgressMinInterval controls the minimum interval between CLI progress lines on stderr.
+// Package tests may override it via t.Cleanup for fast, deterministic progress synchronization.
+var cliProgressMinInterval = 250 * time.Millisecond
+
 func newCLIProgressCallback(stderr io.Writer, minInterval time.Duration) (engine.ProgressCallback, func()) {
 	if stderr == nil {
 		return nil, func() {}
@@ -2012,7 +2016,7 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	var onProgress engine.ProgressCallback
 	if !*asJSON {
 		var stopProgress func()
-		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
+		onProgress, stopProgress = newCLIProgressCallback(stderr, cliProgressMinInterval)
 		defer stopProgress()
 	}
 	wait := 25
@@ -2112,7 +2116,7 @@ func runReverify(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	var onProgress engine.ProgressCallback
 	if !*asJSON {
 		var stopProgress func()
-		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
+		onProgress, stopProgress = newCLIProgressCallback(stderr, cliProgressMinInterval)
 		defer stopProgress()
 	}
 	wait := 25

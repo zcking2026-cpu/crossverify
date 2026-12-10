@@ -24,6 +24,7 @@ import (
 //  2. A late Cancel's active-collab ReleaseCollabAttempt aborts cleanly without recreating a sidecar.
 //  3. adoptBaselineIntoCollabIfLive aborts inside collab.lock without recreating a sidecar.
 func TestPhase6Audit2F002LateCancelAndBaselineAdoptionDoNotRecreateRetiredCollabSidecar(t *testing.T) {
+	t.Parallel()
 	for _, archiveMode := range []bool{true, false} {
 		name := "gc_delete_no_archive"
 		if archiveMode {
@@ -256,6 +257,7 @@ func TestPhase6Audit2F002LateCancelAndBaselineAdoptionDoNotRecreateRetiredCollab
 //  2. upsertRecipientBindingIfLive aborts inside collab.lock via ensureLiveSessionInStore
 //     without recreating an orphaned collab/<auditID>.json sidecar.
 func TestPhase6Audit2F002PostRoundCollabWritesDoNotRecreateRetiredSidecar(t *testing.T) {
+	t.Parallel()
 	for _, archiveMode := range []bool{true, false} {
 		name := "gc_delete_no_archive"
 		if archiveMode {

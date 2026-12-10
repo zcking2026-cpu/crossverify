@@ -9,7 +9,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"crossverify/internal/config"
 	"crossverify/internal/engine"
@@ -384,7 +383,7 @@ func runProject(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	wantProgress := !*asJSON && !staticOnly && !req.ExplicitEmptyFocus && (req.Action != transport.ProjectActionImprove || effectiveImproveEnabled)
 	if wantProgress {
 		var stopProgress func()
-		onProgress, stopProgress = newCLIProgressCallback(stderr, 250*time.Millisecond)
+		onProgress, stopProgress = newCLIProgressCallback(stderr, cliProgressMinInterval)
 		defer stopProgress()
 	}
 

@@ -32,6 +32,7 @@ import (
 // Tasks(create) can create or recreate an orphaned collab/<auditID>.json sidecar if Session GC
 // archives/deletes the live session between store.Load and collab.UpdateTx.
 func TestPhase6Audit1F001PreventStrandedCollabOnGCRace(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"go.mod": "module example.com/gc_race\n\ngo 1.24\n",
@@ -121,6 +122,7 @@ func TestPhase6Audit1F001PreventStrandedCollabOnGCRace(t *testing.T) {
 // impact analysis honors wfPlan.ImpactMaxDepth (e.g. ARCHITECTURE_REVIEW depth 5 reaches a
 // 3-hop transitive importer while BUG_FIX depth 2 stops at depth 2).
 func TestPhase6Audit1F003AuditWorkflowImpactUsesPlannedDepth(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"go.mod": "module example.com/depth3\n\ngo 1.24\n",
@@ -235,6 +237,7 @@ func TestM3(t *testing.T) {
 // reasoning_depth=fast on BUG_FIX verify_project(discover) preserves BUG_FIX's narrow 3
 // perspectives and 5-item cap while applying fast depth independently to model reasoning.
 func TestPhase6Audit1F004BugFixFastReasoningPreservesStaticDiscovery(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "pkg", "api"), 0o700); err != nil {
 		t.Fatalf("mkdir api: %v", err)
@@ -354,6 +357,7 @@ func main() {
 // mode (via config autonomy.mode=advisory OR request autonomy_mode=advisory), StartAudit and
 // Reverify strip live-workspace trusted commands so reviewers rely on host_command_outputs.
 func TestPhase6Audit2F002AdvisoryModeStripsReviewerCommands(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		cfgAutonomy   string
@@ -509,6 +513,7 @@ func TestPhase6Audit2F002AdvisoryModeStripsReviewerCommands(t *testing.T) {
 //
 //	via artifact-free projection, and Project(impact) includes the task-scoped decision.
 func TestPhase6Audit2F003AndF004TaskDecisionScopeValidationAndProjection(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		".crossverify.yaml": "deny_globs:\n  - \"secret/**\"\n",
@@ -710,6 +715,7 @@ func TestPhase6Audit2F003AndF004TaskDecisionScopeValidationAndProjection(t *test
 // Session GC has archived the audit (both before Discuss begins and in the race after
 // session snapshot load before UpdateTx/ClaimCollabAttempt fires).
 func TestPhase6Audit1F007DiscussWriterAbortsAfterGCArchivesAudit(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"go.mod": "module example.com/gc_discuss\n\ngo 1.24\n",
@@ -864,6 +870,7 @@ func TestPhase6Audit1F007DiscussWriterAbortsAfterGCArchivesAudit(t *testing.T) {
 // strips or refuses live-workspace verify commands across StartAudit, Reverify, Baseline,
 // Discuss, and Findings(validate), while leaving collaborative mode unaffected.
 func TestPhase6Audit2F002ReadOnlyBlocksFixtureWritingCommandsAcrossAllEntryPoints(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name              string
 		cfgAutonomy       string
@@ -1198,6 +1205,7 @@ func TestWriteFixture(t *testing.T) {
 // backfill, while a sibling decision citing only "pkg/app.go:1" (even with an optional
 // nonexistent task AffectedFiles entry) still appears in decisions_for_scope and KG.
 func TestPhase6Audit2F006MixedInlineAndFileBackedDecisionRejectedFailClosed(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"go.mod":     "module example.com/f006_inline_mix\n\ngo 1.24\n",
@@ -1407,6 +1415,7 @@ func TestPhase6Audit2F006MixedInlineAndFileBackedDecisionRejectedFailClosed(t *t
 // (c) a missing proposal ID alongside a valid finding,
 // while immediately indexing a positive-control decision citing a valid proposal + valid file & command evidence.
 func TestPhase6Audit2F002ImmediateDecisionIndexingRejectsUnresolvedProposalAndEvidenceCitations(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"go.mod":       "module example.com/f002_prop_ev\n\ngo 1.24\n",
@@ -1702,6 +1711,7 @@ func TestPhase6Audit2F002ImmediateDecisionIndexingRejectsUnresolvedProposalAndEv
 //     EdgeDecidedFor and incoming/outgoing EdgeRelatesTo) from the persisted Knowledge Graph;
 //  3. decisions_for_scope AFTER Project(sync) continues omitting them while preserving valid sibling decisions.
 func TestPhase6Audit2F003SyncAndQueryEvictStaleCachedDecisionNodes(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		".crossverify.yaml": "deny_globs:\n  - \"secret/**\"\n",
@@ -2043,6 +2053,7 @@ func TestPhase6Audit2F003SyncAndQueryEvictStaleCachedDecisionNodes(t *testing.T)
 // decisions_for_scope query) reject the decision fail-closed, while a sibling decision citing
 // a finding with valid file_span + verify_command evidence is indexed and returned cleanly.
 func TestPhase6Audit2F002CitedFindingUnresolvedEvidenceRejectedFailClosed(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{
 		"go.mod":     "module example.com/f002_finding_ev\n\ngo 1.24\n",
@@ -2322,6 +2333,7 @@ func TestPhase6Audit2F002CitedFindingUnresolvedEvidenceRejectedFailClosed(t *tes
 // detect ErrKnowledgeGenerationMismatch, retry with a fresh backfill snapshot, and preserve
 // the concurrently indexed NodeDecision instead of erasing it.
 func TestPhase6Audit2F005ExistingGraphRefreshPreservesConcurrentDecision(t *testing.T) {
+	t.Parallel()
 	setupSyncedAudit := func(t *testing.T) (*Service, string, string, string, string) {
 		t.Helper()
 		ws := t.TempDir()

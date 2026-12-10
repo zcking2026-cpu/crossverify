@@ -1775,6 +1775,7 @@ func TestSessionGCRoot2EffectiveOperatorPolicyTTLsAndFailSafe(t *testing.T) {
 }
 
 func TestSessionGCWithAuditLockSerializationAndVerifiedBundlePairReads(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
 
 	// 1. WithAuditLock held first serializes ArchiveAuditSession until collab init + attempt claim complete.

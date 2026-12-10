@@ -9,12 +9,56 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"crossverify/internal/persistence"
 	"crossverify/internal/types"
 )
+
+const testSeedOverrideAuthPassphrase = "crossverify-session-test-seed-passphrase"
+
+var (
+	sessionSeedOverrideAuthOnce  sync.Once
+	sessionSeedOverrideAuthBytes []byte
+	sessionSeedOverrideAuthErr   error
+)
+
+// seedSessionOverrideAuthFile copies a real 600k-iteration PBKDF2 override_auth.json
+// generated lazily once per test binary into a private 0600 destination file.
+func seedSessionOverrideAuthFile(t *testing.T, dstPath string) {
+	t.Helper()
+	sessionSeedOverrideAuthOnce.Do(func() {
+		tmpDir, err := os.MkdirTemp("", "crossverify-session-auth-seed-*")
+		if err != nil {
+			sessionSeedOverrideAuthErr = err
+			return
+		}
+		defer os.RemoveAll(tmpDir)
+		seedPath := filepath.Join(tmpDir, "override_auth.json")
+		seedNow := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		if err := InitHumanOverrideAuth(seedPath, testSeedOverrideAuthPassphrase, seedNow); err != nil {
+			sessionSeedOverrideAuthErr = err
+			return
+		}
+		data, err := os.ReadFile(seedPath)
+		if err != nil {
+			sessionSeedOverrideAuthErr = err
+			return
+		}
+		sessionSeedOverrideAuthBytes = data
+	})
+	if sessionSeedOverrideAuthErr != nil {
+		t.Fatalf("seedSessionOverrideAuthFile: %v", sessionSeedOverrideAuthErr)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		t.Fatalf("mkdir override auth dir: %v", err)
+	}
+	if err := os.WriteFile(dstPath, sessionSeedOverrideAuthBytes, 0o600); err != nil {
+		t.Fatalf("write override auth seed to %s: %v", dstPath, err)
+	}
+}
 
 func TestDefaultOverrideAuthPathIgnoresAllEnvOverrides(t *testing.T) {
 	decoy := t.TempDir()
@@ -339,6 +383,7 @@ func TestResolveOSHomeDirForPlatformDispatchesWithoutEnvFallback(t *testing.T) {
 }
 
 func TestParseDarwinDSCacheDir(t *testing.T) {
+	t.Parallel()
 	out := "name: alice\nuid: 501\ngid: 20\ndir: /Users/alice\nshell: /bin/zsh\n"
 	dir, err := parseDarwinDSCacheDir(out)
 	if err != nil || dir != "/Users/alice" {
@@ -353,6 +398,7 @@ func TestParseDarwinDSCacheDir(t *testing.T) {
 }
 
 func TestHumanOverrideAuthInitRotateVerifyAndFailClosed(t *testing.T) {
+	t.Parallel()
 	authPath := filepath.Join(t.TempDir(), "nested", "override_auth.json")
 	t0 := time.Now().UTC().Truncate(time.Second)
 
@@ -427,6 +473,7 @@ func TestHumanOverrideAuthInitRotateVerifyAndFailClosed(t *testing.T) {
 }
 
 func TestStoreHumanOverrideLifecycleAndInvariants(t *testing.T) {
+	t.Parallel()
 	sessDir := t.TempDir()
 	store, err := NewStore(sessDir)
 	if err != nil {
@@ -434,10 +481,8 @@ func TestStoreHumanOverrideLifecycleAndInvariants(t *testing.T) {
 	}
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
 	now := time.Now().UTC().Truncate(time.Second)
-	const pass = "super-secret-human-pass"
-	if err := InitHumanOverrideAuth(authPath, pass, now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	const pass = testSeedOverrideAuthPassphrase
+	seedSessionOverrideAuthFile(t, authPath)
 	fp, err := LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -570,6 +615,7 @@ func TestStoreHumanOverrideLifecycleAndInvariants(t *testing.T) {
 }
 
 func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
+	t.Parallel()
 	sessDir := t.TempDir()
 	store, err := NewStore(sessDir)
 	if err != nil {
@@ -577,10 +623,8 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 	}
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
 	now := time.Now().UTC().Truncate(time.Second)
-	const pass = "phase2-override-passphrase"
-	if err := InitHumanOverrideAuth(authPath, pass, now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	const pass = testSeedOverrideAuthPassphrase
+	seedSessionOverrideAuthFile(t, authPath)
 	fp, err := LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -826,6 +870,7 @@ func TestPhase2OverrideV2ValidationAndStrictExpiry(t *testing.T) {
 }
 
 func TestPhase3OverridePermissionsAndSymlinkRefusal(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	sessDir := filepath.Join(base, "sessions")
 	store, err := NewStore(sessDir)
@@ -988,6 +1033,7 @@ func TestPhase3OverridePermissionsAndSymlinkRefusal(t *testing.T) {
 }
 
 func TestPhase3CryptoRandHexAndAtomicWriteOEXCL(t *testing.T) {
+	t.Parallel()
 	if _, err := cryptoRandHex(0); err == nil {
 		t.Fatalf("cryptoRandHex(0) expected error")
 	}
@@ -1030,6 +1076,7 @@ func TestPhase3CryptoRandHexAndAtomicWriteOEXCL(t *testing.T) {
 }
 
 func TestInitHumanOverrideAuthAtomicNoReplaceAndZeroTempFiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// 1. atomicCreateFileNoReplace publishes src -> dst when absent, removes src, and refuses overwrite when dst exists.
@@ -1116,6 +1163,7 @@ func TestInitHumanOverrideAuthAtomicNoReplaceAndZeroTempFiles(t *testing.T) {
 }
 
 func TestOverrideLocksUnderOverridesDirAndMissingLookupCreatesNoLock(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	sessDir := filepath.Join(base, "sessions")
 	store, err := NewStore(sessDir)
@@ -1124,10 +1172,7 @@ func TestOverrideLocksUnderOverridesDirAndMissingLookupCreatesNoLock(t *testing.
 	}
 	authPath := filepath.Join(base, "override_auth.json")
 	now := time.Now().UTC().Truncate(time.Second)
-	const pass = "override-lock-isolation-pass"
-	if err := InitHumanOverrideAuth(authPath, pass, now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedSessionOverrideAuthFile(t, authPath)
 	fp, err := LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -1236,6 +1281,7 @@ func TestOverrideLocksUnderOverridesDirAndMissingLookupCreatesNoLock(t *testing.
 }
 
 func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
+	t.Parallel()
 	commitSHA := strings.Repeat("a", 40)
 	treeSHA := strings.Repeat("b", 40)
 
@@ -1333,6 +1379,7 @@ func TestValidateHumanOverrideRecordForActionAndPushMatch(t *testing.T) {
 }
 
 func TestPushDeleteOverrideValidationAndUpdateIsolation(t *testing.T) {
+	t.Parallel()
 	sessDir := t.TempDir()
 	store, err := NewStore(sessDir)
 	if err != nil {
@@ -1340,9 +1387,7 @@ func TestPushDeleteOverrideValidationAndUpdateIsolation(t *testing.T) {
 	}
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := InitHumanOverrideAuth(authPath, "delete-override-passphrase", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedSessionOverrideAuthFile(t, authPath)
 	fp, err := LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)

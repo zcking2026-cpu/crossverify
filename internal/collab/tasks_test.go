@@ -225,6 +225,9 @@ func gitBlobSHA256Hex(data []byte) string {
 }
 
 func TestMaterializeSnapshotDirScaleOver5000FilesAndGitBlobs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy 5000-file snapshot scale test in -short mode; covered by linux-full & ci-full")
+	}
 	ws := t.TempDir()
 	const totalFiles = 5050
 

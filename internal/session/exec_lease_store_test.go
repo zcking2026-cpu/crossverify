@@ -56,6 +56,7 @@ func makeValidConsequentialConfirmation(wsHash string, now time.Time) types.Cons
 }
 
 func TestExecutionLeaseStoreNilZeroLazyAndReadOnlyNoArtifacts(t *testing.T) {
+	t.Parallel()
 	if got := (*ExecutionLeaseStore)(nil).ActiveLockCount(); got != 0 {
 		t.Fatalf("(*ExecutionLeaseStore)(nil).ActiveLockCount() = %d, want 0", got)
 	}
@@ -184,6 +185,7 @@ func TestExecutionLeaseStoreNilZeroLazyAndReadOnlyNoArtifacts(t *testing.T) {
 }
 
 func TestExecutionLeaseStoreAcquireMutualExclusionConcurrentRace(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	wsHash := testExecWorkspaceHash("ws-race")
 
@@ -268,6 +270,7 @@ func TestExecutionLeaseStoreAcquireMutualExclusionConcurrentRace(t *testing.T) {
 }
 
 func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndOwnerToken(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	now := time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC)
@@ -390,6 +393,7 @@ func TestExecutionLeaseStoreLifecycleHeartbeatTTLAndOwnerToken(t *testing.T) {
 }
 
 func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	now := time.Date(2026, 12, 5, 20, 30, 0, 0, time.UTC)
@@ -581,6 +585,7 @@ func TestExecutionLeaseStoreDeadPromotingQuarantineAndRecovery(t *testing.T) {
 }
 
 func TestExecutionLeaseStoreTaskApprovalBindingTamperAndExpiry(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	t0 := time.Date(2026, 12, 5, 21, 0, 0, 0, time.UTC)
@@ -739,6 +744,7 @@ func TestExecutionLeaseStoreTaskApprovalBindingTamperAndExpiry(t *testing.T) {
 }
 
 func TestExecutionLeaseStoreConsequentialConfirmationPatchBindingAndTamper(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	t0 := time.Date(2026, 12, 5, 22, 0, 0, 0, time.UTC)
@@ -872,6 +878,7 @@ func TestExecutionLeaseStoreConsequentialConfirmationPatchBindingAndTamper(t *te
 }
 
 func TestExecutionLeaseStoreSymlinkRefusal(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	locksDir := filepath.Join(sessionsDir, "locks")
 	approvalsDir := filepath.Join(sessionsDir, "approvals")
@@ -915,6 +922,7 @@ func TestExecutionLeaseStoreSymlinkRefusal(t *testing.T) {
 }
 
 func TestExecutionLeaseStoreSamePIDSameAttemptConcurrentAcquireAndOwnerTokenEnforcement(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	t0 := time.Date(2026, 12, 5, 22, 30, 0, 0, time.UTC)
@@ -1009,6 +1017,7 @@ func TestExecutionLeaseStoreSamePIDSameAttemptConcurrentAcquireAndOwnerTokenEnfo
 }
 
 func TestExecutionLeaseStoreClaimAndCompleteRecoveryLease(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	now := time.Date(2026, 12, 5, 23, 0, 0, 0, time.UTC)
@@ -1232,6 +1241,7 @@ func TestExecutionLeaseStoreClaimAndCompleteRecoveryLease(t *testing.T) {
 }
 
 func TestExecutionLeaseStoreLiveOwnerRetainsLeasePastTTLUsingSetNowFunc(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	now := time.Date(2026, 12, 5, 23, 30, 0, 0, time.UTC)
@@ -1284,6 +1294,7 @@ func TestExecutionLeaseStoreLiveOwnerRetainsLeasePastTTLUsingSetNowFunc(t *testi
 }
 
 func TestExecutionLeaseStoreFinalizePromotedLeaseIfUnchanged(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	now := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
@@ -1588,6 +1599,7 @@ func makeValidObjectiveGrant(wsHash string, now time.Time) *types.ObjectiveGrant
 }
 
 func TestObjectiveGrantStoreZeroArtifactsNilAndValidation(t *testing.T) {
+	t.Parallel()
 	wsHash := testExecWorkspaceHash("ws-objg-nil")
 	t0 := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
 
@@ -1692,6 +1704,7 @@ func TestObjectiveGrantStoreZeroArtifactsNilAndValidation(t *testing.T) {
 }
 
 func TestObjectiveGrantLifecycleLookupPriorityTamperExpiryAndRevocation(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	t0 := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
@@ -1915,6 +1928,7 @@ func TestObjectiveGrantLifecycleLookupPriorityTamperExpiryAndRevocation(t *testi
 }
 
 func TestObjectiveGrantConcurrentMultiSessionNoOverwriteRace(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	s1 := NewExecutionLeaseStore(sessionsDir)
 	s2 := NewExecutionLeaseStore(sessionsDir)
@@ -1989,6 +2003,7 @@ func TestObjectiveGrantConcurrentMultiSessionNoOverwriteRace(t *testing.T) {
 }
 
 func TestAdvisoryObjectiveHintAndGrantsSymlinkRefusal(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewExecutionLeaseStore(sessionsDir)
 	t0 := time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)
@@ -2072,6 +2087,7 @@ func TestAdvisoryObjectiveHintAndGrantsSymlinkRefusal(t *testing.T) {
 }
 
 func TestStoreBootstrapObjectiveAuditIdempotentAndINV1Safe(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
 	// Nil and zero Store fail cleanly.

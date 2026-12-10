@@ -6,6 +6,7 @@ import (
 )
 
 func TestParseChainStateCloneAndIsolation(t *testing.T) {
+	t.Parallel()
 	unkBranch := false
 	unkMutated := false
 	orig := &parseChainState{
@@ -113,6 +114,7 @@ func TestParseChainStateCloneAndIsolation(t *testing.T) {
 }
 
 func TestParseChainStateSequentialVsIsolatedSemantics(t *testing.T) {
+	t.Parallel()
 	resolver := func(dir string, opts GitTargetOptions) (string, string) {
 		effDir := dir
 		for _, step := range opts.GitCSteps {
@@ -206,6 +208,7 @@ func TestParseChainStateSequentialVsIsolatedSemantics(t *testing.T) {
 }
 
 func TestPrefixWrapperTableParity(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		cmd            string

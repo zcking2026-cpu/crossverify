@@ -22,25 +22,12 @@ import (
 func initTestRepo(t *testing.T) string {
 	t.Helper()
 	repo := t.TempDir()
-	run := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-	}
-	run("init", "-b", "main")
-	run("config", "user.name", "test")
-	run("config", "user.email", "test@example.com")
-	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o600); err != nil {
-		t.Fatalf("write app.go: %v", err)
-	}
-	run("add", ".")
-	run("commit", "-m", "initial")
+	copyDirRecursive(t, ensureSeedGitRepo(t), repo)
 	return repo
 }
 
 func TestIsGitCommitCommandDetection(t *testing.T) {
+	t.Parallel()
 	yes := []string{
 		`git commit -m "feat: x"`,
 		`git add . && git commit -m "ok"`,
@@ -172,9 +159,7 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 	}
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
 	now := time.Now().UTC()
-	if err := session.InitHumanOverrideAuth(authPath, "human-secret-1", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, authPath)
 	fp, err := session.LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -232,6 +217,7 @@ func TestPreToolAntigravityFormatAllowDenyAndSkip(t *testing.T) {
 }
 
 func TestPreToolCodexClaudeAndGitPreCommitFormats(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 	store, err := session.NewStore(sessDir)
@@ -309,6 +295,7 @@ func TestPreToolCodexClaudeAndGitPreCommitFormats(t *testing.T) {
 }
 
 func TestParsePreToolInputAndExplicitFormats(t *testing.T) {
+	t.Parallel()
 	// Antigravity explicit format resolves wire protocol before reading stdin.
 	_, _, isAG, code, reason := parsePreToolInput(strings.NewReader(""), PreToolFormatAntigravity)
 	if !isAG || code != DenialMalformedPayload || !strings.Contains(reason, string(DenialMalformedPayload)) {

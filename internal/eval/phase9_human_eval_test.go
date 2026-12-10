@@ -263,7 +263,7 @@ func TestPhase9EvaluationProvenanceThreeWaySeparation(t *testing.T) {
 		t.Fatalf("write oracle: %v", err)
 	}
 
-	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, "")
+	report, err := RunIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err != nil {
 		t.Fatalf("RunIndependentIntelligenceBenchmark: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestPhase9HumanEvalFailClosedVectorsAcrossAllCallers(t *testing.T) {
 			t.Fatalf("write oracle: %v", err)
 		}
 	}
-	sharedBaseReport, err := RunIndependentIntelligenceBenchmark(context.Background(), sharedIndDir, "")
+	sharedBaseReport, err := RunIndependentIntelligenceBenchmarkWithOptions(context.Background(), sharedIndDir, "", IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err != nil {
 		t.Fatalf("RunIndependentIntelligenceBenchmark: %v", err)
 	}

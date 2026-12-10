@@ -317,6 +317,7 @@ func TestAuditFixF001TaskCommitDriftClearsActiveAttemptAndRecovers(t *testing.T)
 }
 
 func TestAuditFixF002TaskClosureRequiresCurrentSubstantivePass(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -684,6 +685,7 @@ func TestAuditFixF003MaterializedSnapshotRespectsProjectDenyGlobs(t *testing.T) 
 }
 
 func TestAuditFixF005F006DurableBudgetAuthorityAndRecovery(t *testing.T) {
+	t.Parallel()
 	t.Run("concurrent_budget_contention_non_raising_ceiling_and_attached_baseline_cleanup", func(t *testing.T) {
 		sessionsDir := t.TempDir()
 		store, err := session.NewStore(sessionsDir)

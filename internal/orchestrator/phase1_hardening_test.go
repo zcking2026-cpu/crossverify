@@ -27,6 +27,7 @@ import (
 )
 
 func TestPhase1FabricatedCommandsRunOverwrittenAndRejected(t *testing.T) {
+	t.Parallel()
 	t.Run("failed_server_executed_cmd_overwrites_fabricated_pass_claim", func(t *testing.T) {
 		ws := t.TempDir()
 		initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
@@ -160,6 +161,7 @@ func TestPhase1FabricatedCommandsRunOverwrittenAndRejected(t *testing.T) {
 }
 
 func TestPhase1CrossCandidateFailedCommandCarryOverBlocksFailoverPass(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
 	store, err := session.NewStore(t.TempDir())
@@ -248,6 +250,7 @@ func TestPhase1CrossCandidateFailedCommandCarryOverBlocksFailoverPass(t *testing
 }
 
 func TestPhase1RogueEngineBypassingOrMismatchedValidatorFailsClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("no_validator_invocation_fails_closed", func(t *testing.T) {
 		ws := t.TempDir()
 		initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
@@ -548,6 +551,7 @@ func TestPhase1VerifyStartIdempotencyAndPostClaimCtxDetachment(t *testing.T) {
 }
 
 func TestPhase1VerifyReverifyIdempotencyReceiptsAndPostClaimCtxDetachment(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
 	store, _ := session.NewStore(t.TempDir())
@@ -718,6 +722,7 @@ func TestPhase1VerifyReverifyIdempotencyReceiptsAndPostClaimCtxDetachment(t *tes
 }
 
 func TestPhase1VerifyCancelAttemptScopedReceiptsNeverKillNewerAttempt(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
 	store, _ := session.NewStore(t.TempDir())
@@ -856,6 +861,7 @@ func TestPhase1VerifyCancelAttemptScopedReceiptsNeverKillNewerAttempt(t *testing
 }
 
 func TestPhase1RolesMultiProviderResolutionRecipientBindingAndListModels(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
 	sessDir := t.TempDir()
@@ -1050,6 +1056,7 @@ func (p *phase1MultiEngine) RunRound(ctx context.Context, req engine.RoundReques
 }
 
 func TestPhase1ValidatorRetriesParseAndRule1(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Run() {}\n"})
 	store, _ := session.NewStore(t.TempDir())

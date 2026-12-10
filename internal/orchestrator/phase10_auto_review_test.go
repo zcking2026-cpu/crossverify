@@ -52,34 +52,109 @@ func writeAutoReviewFile(t *testing.T, root, rel, content string) {
 	}
 }
 
+var (
+	autoReviewGitSeedOnce sync.Once
+	autoReviewGitSeedDir  string
+	autoReviewGitSeedErr  error
+)
+
+func runAutoReviewSeedGit(dir string, args ...string) error {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(sandbox.HardenedGitEnv(),
+		"GIT_AUTHOR_NAME=CrossVerify Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=CrossVerify Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git %s in %s failed: %w\n%s", strings.Join(args, " "), dir, err, string(out))
+	}
+	return nil
+}
+
+func ensureAutoReviewGitSeed() (string, error) {
+	autoReviewGitSeedOnce.Do(func() {
+		repo, err := os.MkdirTemp("", "crossverify-autorev-seed-*")
+		if err != nil {
+			autoReviewGitSeedErr = fmt.Errorf("mkdirtemp autoreview seed: %w", err)
+			return
+		}
+		registerSeedTempDir(repo)
+
+		for _, args := range [][]string{
+			{"init", "-b", "feat/local-review"},
+			{"config", "gc.auto", "0"},
+			{"config", "maintenance.auto", "false"},
+		} {
+			if err := runAutoReviewSeedGit(repo, args...); err != nil {
+				autoReviewGitSeedErr = err
+				return
+			}
+		}
+
+		seedFiles := []struct {
+			rel     string
+			content string
+		}{
+			{"go.mod", "module example.com/autorev\n\ngo 1.24\n"},
+			{"pkg/calc/calc.go", strings.Join([]string{
+				"package calc",
+				"",
+				"func Divide(a, b int) int {",
+				"\tif b == 0 {",
+				"\t\treturn 0",
+				"\t}",
+				"\treturn a / b",
+				"}",
+			}, "\n") + "\n"},
+			{"pkg/calc/calc_test.go", strings.Join([]string{
+				"package calc",
+				"",
+				"import \"testing\"",
+				"",
+				"func TestDivide(t *testing.T) {",
+				"\tif Divide(10, 2) != 5 {",
+				"\t\tt.Fatal(\"unexpected\")",
+				"\t}",
+				"}",
+			}, "\n") + "\n"},
+		}
+		for _, f := range seedFiles {
+			full := filepath.Join(repo, filepath.FromSlash(f.rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				autoReviewGitSeedErr = fmt.Errorf("mkdir %s: %w", f.rel, err)
+				return
+			}
+			if err := os.WriteFile(full, []byte(f.content), 0o600); err != nil {
+				autoReviewGitSeedErr = fmt.Errorf("write %s: %w", f.rel, err)
+				return
+			}
+		}
+
+		if err := runAutoReviewSeedGit(repo, "add", "."); err != nil {
+			autoReviewGitSeedErr = err
+			return
+		}
+		if err := runAutoReviewSeedGit(repo, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "initial"); err != nil {
+			autoReviewGitSeedErr = err
+			return
+		}
+		autoReviewGitSeedDir = repo
+	})
+	return autoReviewGitSeedDir, autoReviewGitSeedErr
+}
+
 func initAutoReviewGitRepo(t *testing.T) string {
 	t.Helper()
+	seedDir, err := ensureAutoReviewGitSeed()
+	if err != nil {
+		t.Fatalf("init autoreview seed git repo: %v", err)
+	}
 	repo := t.TempDir()
-	runAutoReviewGit(t, repo, "init", "-b", "feat/local-review")
-	writeAutoReviewFile(t, repo, "go.mod", "module example.com/autorev\n\ngo 1.24\n")
-	writeAutoReviewFile(t, repo, "pkg/calc/calc.go", strings.Join([]string{
-		"package calc",
-		"",
-		"func Divide(a, b int) int {",
-		"\tif b == 0 {",
-		"\t\treturn 0",
-		"\t}",
-		"\treturn a / b",
-		"}",
-	}, "\n")+"\n")
-	writeAutoReviewFile(t, repo, "pkg/calc/calc_test.go", strings.Join([]string{
-		"package calc",
-		"",
-		"import \"testing\"",
-		"",
-		"func TestDivide(t *testing.T) {",
-		"\tif Divide(10, 2) != 5 {",
-		"\t\tt.Fatal(\"unexpected\")",
-		"\t}",
-		"}",
-	}, "\n")+"\n")
-	runAutoReviewGit(t, repo, "add", ".")
-	runAutoReviewGit(t, repo, "commit", "-m", "initial")
+	if err := copyDirTree(seedDir, repo); err != nil {
+		t.Fatalf("copy autoreview seed git repo: %v", err)
+	}
 	return repo
 }
 
@@ -180,6 +255,7 @@ func writeAnthropicAutoReviewResp(w http.ResponseWriter, payload any) {
 }
 
 func TestLocalReviewSnapshotMixedStagedUnstagedNestedRenameDeleteTruncation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := t.TempDir()
 	runAutoReviewGit(t, repo, "init", "-b", "feat/nested-snap")
@@ -375,6 +451,7 @@ func TestLocalReviewSnapshotMixedStagedUnstagedNestedRenameDeleteTruncation(t *t
 }
 
 func TestLocalAutoReviewTwoFamiliesSynthesisAndGrounding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := initAutoReviewGitRepo(t)
 
@@ -581,6 +658,7 @@ func TestLocalAutoReviewTwoFamiliesSynthesisAndGrounding(t *testing.T) {
 }
 
 func TestLocalAutoReviewDualLedgerPerReviewAndWorkspaceCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := initAutoReviewGitRepo(t)
 
@@ -753,6 +831,7 @@ func TestLocalAutoReviewDualLedgerPerReviewAndWorkspaceCap(t *testing.T) {
 }
 
 func TestLocalAutoReviewStaleOwnerBeforeSendAbortAndQueueDrain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Part A: Stale owner aborts in BeforeSend BEFORE any billable provider HTTP call (F-005).
@@ -934,6 +1013,7 @@ func TestLocalAutoReviewStaleOwnerBeforeSendAbortAndQueueDrain(t *testing.T) {
 }
 
 func TestLocalAutoReviewEgressLocalOnlyDegradesHonestly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := initAutoReviewGitRepo(t)
 	writeAutoReviewFile(t, ws, "pkg/calc/calc.go", strings.Join([]string{
@@ -989,6 +1069,7 @@ func TestLocalAutoReviewEgressLocalOnlyDegradesHonestly(t *testing.T) {
 }
 
 func TestLocalAutoReviewDebounceStaticOnlyAndSlotReaping(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := initAutoReviewGitRepo(t)
 	writeAutoReviewFile(t, ws, "pkg/calc/calc.go", strings.Join([]string{
@@ -1104,6 +1185,7 @@ func TestLocalAutoReviewDebounceStaticOnlyAndSlotReaping(t *testing.T) {
 }
 
 func TestPhase10AutoReviewOwnershipBusySkipsProviderCalls_F003(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := initAutoReviewGitRepo(t)
 	writeAutoReviewFile(t, ws, "pkg/calc/calc.go", strings.Join([]string{
@@ -1339,6 +1421,7 @@ func TestPhase10AutoReviewDetachedWorkerHostFamilyExclusion_F006(t *testing.T) {
 }
 
 func TestPhase10AutoReviewDeletedFileLineGrounding_F008(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := initAutoReviewGitRepo(t)
 

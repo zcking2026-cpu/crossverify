@@ -330,6 +330,7 @@ func TestPhase8Collab3MilestonesAndPartialVerify(t *testing.T) {
 }
 
 func TestPhase8CollabHostLifecycleVsWriteGatedPath(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeCollaborative
@@ -725,6 +726,7 @@ func TestPhase8CollabStagedCheckpointsAndDiagnosisIterations(t *testing.T) {
 }
 
 func TestPhase8CollabWorkflowCoordinationAndReReviewPlanText(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	sessionsDir := t.TempDir()
@@ -934,6 +936,7 @@ func TestPhase8CollabWorkflowCoordinationAndReReviewPlanText(t *testing.T) {
 }
 
 func TestPhase8CollabFrictionFixes(t *testing.T) {
+	t.Parallel()
 	// 1. "outside_workspace" normalization maps cleanly to consequentialReasonScopeExpansion.
 	if got := normalizeConfirmationCategory("outside_workspace"); got != consequentialReasonScopeExpansion {
 		t.Fatalf("normalizeConfirmationCategory(outside_workspace) = %q, want %q", got, consequentialReasonScopeExpansion)
@@ -1027,6 +1030,7 @@ func TestPhase8CollabFrictionFixes(t *testing.T) {
 }
 
 func TestPhase8CollabF005UnchangedWorkspaceNoCodeModified(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Autonomy.Mode = config.AutonomyModeAutonomous

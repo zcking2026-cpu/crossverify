@@ -17,6 +17,7 @@ import (
 )
 
 func TestReadWorkspaceBytesAndHashWorkspaceFile(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")
 	if err := os.MkdirAll(filepath.Join(ws, "sub"), 0o755); err != nil {
@@ -221,6 +222,7 @@ func TestReadWorkspaceBytesAndHashWorkspaceFile(t *testing.T) {
 }
 
 func TestEffectiveDenyGlobsAndDenyPolicyDigest(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 
 	sb1, err := New(ws, nil, []string{"  Custom_Private/** ", "*.SECRET_EXT", "custom_private/**", ".ENV", "", "   "})
@@ -294,6 +296,7 @@ func TestEffectiveDenyGlobsAndDenyPolicyDigest(t *testing.T) {
 }
 
 func TestWalkWorkspaceFilesFilteringSortingAndTruncation(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -407,6 +410,7 @@ func TestWalkWorkspaceFilesFilteringSortingAndTruncation(t *testing.T) {
 }
 
 func TestLoadSimpleGitIgnoreHardening(t *testing.T) {
+	t.Parallel()
 	t.Run("regular_gitignore_loaded", func(t *testing.T) {
 		ws := t.TempDir()
 		if err := os.WriteFile(filepath.Join(ws, ".gitignore"), []byte("# header\n\n!keep\ndist/\ntmp_cache\n"), 0o600); err != nil {
@@ -754,6 +758,7 @@ func TestWalkWorkspaceFilesErrorPropagation(t *testing.T) {
 }
 
 func TestValidateDenyGlob(t *testing.T) {
+	t.Parallel()
 	validPatterns := []string{
 		"*.pem",
 		".env*",
@@ -845,6 +850,7 @@ func TestValidateDenyGlob(t *testing.T) {
 }
 
 func TestMatchGlobRecursiveMultiSegmentAndWalk(t *testing.T) {
+	t.Parallel()
 	// Ensure ValidateDenyGlob accepts multi-segment recursive suffixes.
 	for _, pat := range []string{"**/config/internal-rates.yaml", "services/**/config/*.yaml"} {
 		if err := ValidateDenyGlob(pat); err != nil {
@@ -1044,6 +1050,7 @@ func TestMatchGlobRecursiveMultiSegmentAndWalk(t *testing.T) {
 }
 
 func TestEscapedRecursiveDenyGlobValidationWalkAndRead(t *testing.T) {
+	t.Parallel()
 	escapedPatterns := []string{
 		`**/config/\[internal\].yaml`,
 		`\[secret\].txt`,
@@ -1339,6 +1346,7 @@ func TestWalkWorkspaceFilesSkipsTransientCrossVerifyAtomicTempFiles(t *testing.T
 }
 
 func TestWalkWorkspaceFilesWithStats(t *testing.T) {
+	t.Parallel()
 	t.Run("denied_files_only_without_subtree_prune", func(t *testing.T) {
 		ws := t.TempDir()
 		files := map[string]string{

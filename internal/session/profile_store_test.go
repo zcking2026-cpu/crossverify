@@ -22,6 +22,7 @@ func almostEqualFloat(a, b, tol float64) bool {
 }
 
 func TestProfileStoreAbsentReadZeroOrphans(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ps := NewProfileStore(sessionsDir)
 
@@ -51,6 +52,7 @@ func TestProfileStoreAbsentReadZeroOrphans(t *testing.T) {
 }
 
 func TestProfileStoreRecordOutcomeAndWilsonMath(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ps := NewProfileStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
@@ -206,6 +208,7 @@ func TestProfileStoreRecordOutcomeAndWilsonMath(t *testing.T) {
 }
 
 func TestProfileStoreScoreCandidateColdStartFair(t *testing.T) {
+	t.Parallel()
 	nilScore := ScoreCandidateColdStartFair(nil)
 	zeroScore := ScoreCandidateColdStartFair(&types.ReviewerPerformanceProfile{ModelAlias: "brand-new"})
 	if nilScore <= 0 || nilScore >= 0.6 {
@@ -308,6 +311,7 @@ func TestProfileStoreScoreCandidateColdStartFair(t *testing.T) {
 }
 
 func TestProfileStoreSchemaVersionFailClosed(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -352,6 +356,7 @@ func TestProfileStoreSchemaVersionFailClosed(t *testing.T) {
 }
 
 func TestProfileStoreSymlinkRefusal(t *testing.T) {
+	t.Parallel()
 	t.Run("non_dir_profiles_path_refused", func(t *testing.T) {
 		sessionsDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(sessionsDir, "profiles"), []byte("not-a-dir"), 0o600); err != nil {
@@ -445,6 +450,7 @@ func TestProfileStoreSymlinkRefusal(t *testing.T) {
 }
 
 func TestProfileStoreConcurrentRecordOutcomeRace(t *testing.T) {
+	t.Parallel()
 	ps := NewProfileStore(t.TempDir())
 	aliases := []string{"claude-opus", "codex-gpt", "gemini-pro"}
 	const workers = 12

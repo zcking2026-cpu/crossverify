@@ -881,15 +881,31 @@ func TestPhase10HookStopTimeoutHandoffAndClaudeDeferredPostToolDelivery_F018(t *
 		"}",
 	}, "\n")+"\n")
 
-	var reqCount atomic.Int32
+	var (
+		reqCount        atomic.Int32
+		stopPhaseDone   atomic.Bool
+		stopArrivedOnce sync.Once
+		stopArrived     = make(chan struct{})
+		stopReleaseOnce sync.Once
+		stopRelease     = make(chan struct{})
+	)
+	releaseStopHandler := func() {
+		stopReleaseOnce.Do(func() { close(stopRelease) })
+	}
+
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := reqCount.Add(1)
-		if n == 1 {
-			// First call (from Stop hook) stalls until context cancels so Stop deterministically times out.
+		reqCount.Add(1)
+		if !stopPhaseDone.Load() {
+			// Signal Stop request arrival and stall until Stop timeout cancels r.Context()
+			// or the test releases the handler after runHookStop returns.
+			stopArrivedOnce.Do(func() { close(stopArrived) })
 			select {
 			case <-r.Context().Done():
 				return
-			case <-time.After(3 * time.Second):
+			case <-stopRelease:
+				return
+			case <-time.After(5 * time.Second):
+				return
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -912,6 +928,7 @@ func TestPhase10HookStopTimeoutHandoffAndClaudeDeferredPostToolDelivery_F018(t *
 		})
 	}))
 	defer slowSrv.Close()
+	defer releaseStopHandler()
 
 	sessDir := t.TempDir()
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -946,15 +963,36 @@ func TestPhase10HookStopTimeoutHandoffAndClaudeDeferredPostToolDelivery_F018(t *
 	}
 	savePhase10TestRawConfig(t, cfgPath, rawCfg)
 
-	// Tighten Stop wait hook duration to 150ms for fast deterministic tests.
+	// Preserve stopHookWaitDurationHook across step 6's inline-completion override.
 	origWaitFn := stopHookWaitDurationHook
-	stopHookWaitDurationHook = func(waitSeconds int) time.Duration {
-		if waitSeconds <= 0 {
-			return 0
-		}
-		return 150 * time.Millisecond
-	}
 	t.Cleanup(func() { stopHookWaitDurationHook = origWaitFn })
+
+	// Drive the Stop handoff timeout strictly AFTER slowSrv signals Stop arrival
+	// (with a separate bounded cleanup fallback so slow -race runners never time out early or hang).
+	origTimerFn := stopHookWaitTimerHook
+	stopHookWaitTimerHook = func(waitDur time.Duration) (<-chan time.Time, func()) {
+		ch := make(chan time.Time, 1)
+		cancelWatch := make(chan struct{})
+		doneWatch := make(chan struct{})
+		var stopOnce sync.Once
+		go func() {
+			defer close(doneWatch)
+			fallback := time.NewTimer(5 * time.Second)
+			defer fallback.Stop()
+			select {
+			case <-stopArrived:
+				ch <- time.Now()
+			case <-fallback.C:
+				ch <- time.Now()
+			case <-cancelWatch:
+			}
+		}()
+		return ch, func() {
+			stopOnce.Do(func() { close(cancelWatch) })
+			<-doneWatch
+		}
+	}
+	t.Cleanup(func() { stopHookWaitTimerHook = origTimerFn })
 
 	// Capture detached worker spawn arguments instead of launching external executable.
 	var spawnedMu sync.Mutex
@@ -971,7 +1009,7 @@ func TestPhase10HookStopTimeoutHandoffAndClaudeDeferredPostToolDelivery_F018(t *
 	}
 	t.Cleanup(func() { spawnDetachedWorkerHook = origSpawn })
 
-	// 1. Claude Stop hook times out at 150ms and hands off to detached worker (empty stdout, exit 0).
+	// 1. Claude Stop hook times out once request reaches slowSrv and hands off to detached worker (empty stdout, exit 0).
 	stopPayload, _ := json.Marshal(map[string]any{
 		"hook_event_name": "Stop",
 		"session_id":      "sess-claude-stop",
@@ -985,6 +1023,14 @@ func TestPhase10HookStopTimeoutHandoffAndClaudeDeferredPostToolDelivery_F018(t *
 		"--wait-seconds", "1",
 	}, bytes.NewReader(stopPayload), &stopOut, &stopErr); code != 0 {
 		t.Fatalf("Claude Stop hook failed: code=%d stderr=%s", code, stopErr.String())
+	}
+	stopPhaseDone.Store(true)
+	releaseStopHandler()
+	stopHookWaitTimerHook = origTimerFn
+	select {
+	case <-stopArrived:
+	default:
+		t.Fatalf("expected Stop hook request to reach slowSrv before handoff timeout")
 	}
 	if strings.TrimSpace(stopOut.String()) != "" {
 		t.Fatalf("timed-out Claude Stop must emit empty stdout, got: %q", stopOut.String())

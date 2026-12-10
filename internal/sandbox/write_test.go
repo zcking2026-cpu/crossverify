@@ -67,6 +67,7 @@ func createSymlinkOrSkip(t *testing.T, target, linkPath string) bool {
 }
 
 func TestValidateAndNormalizeFileEdits(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")
 	outside := filepath.Join(parent, "outside.txt")
@@ -200,6 +201,7 @@ func TestValidateAndNormalizeFileEdits(t *testing.T) {
 }
 
 func TestComputeBaseManifestAndStagedPatchSHA(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	origA := []byte("package p\nconst V = 1\n")
 	origB := []byte("package p\nconst Del = true\n")
@@ -288,6 +290,7 @@ func TestComputeBaseManifestAndStagedPatchSHA(t *testing.T) {
 }
 
 func TestStageWorkspaceForExecutionIsolationAndLiveUntouched(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")
 	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
@@ -376,6 +379,7 @@ func TestStageWorkspaceForExecutionIsolationAndLiveUntouched(t *testing.T) {
 }
 
 func TestAtomicPromotionVerifiedBackupAndRollbackWithConflicts(t *testing.T) {
+	t.Parallel()
 	t.Run("clean_apply_and_clean_rollback", func(t *testing.T) {
 		parent := t.TempDir()
 		ws := filepath.Join(parent, "ws")
@@ -616,6 +620,7 @@ func TestAtomicPromotionVerifiedBackupAndRollbackWithConflicts(t *testing.T) {
 }
 
 func TestClassifyAndRollbackDirectoryConflictPreservesDirectoryAndRestoresSiblings(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -1610,6 +1615,7 @@ func TestRunVerifyCommandConfined(t *testing.T) {
 }
 
 func TestValidateRealDirectoryReturnsCanonicalPath(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	want, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -1626,6 +1632,7 @@ func TestValidateRealDirectoryReturnsCanonicalPath(t *testing.T) {
 }
 
 func TestValidateRealDirectoryDarwinAliasesAndSymlinkRejection(t *testing.T) {
+	t.Parallel()
 	// Only the three exact Darwin system root aliases (/tmp, /var, /etc) are allowed.
 	for _, tc := range []struct {
 		goos string

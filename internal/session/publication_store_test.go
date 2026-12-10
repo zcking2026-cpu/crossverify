@@ -58,6 +58,7 @@ func makeSamplePublicationRecord(wsHash, receiptID, receiptDigest string, now ti
 }
 
 func TestPublicationStoreNilZeroLazyAndArtifactFree(t *testing.T) {
+	t.Parallel()
 	if got := (*PublicationStore)(nil).ActiveLockCount(); got != 0 {
 		t.Fatalf("(*PublicationStore)(nil).ActiveLockCount() = %d, want 0", got)
 	}
@@ -130,6 +131,7 @@ func TestPublicationStoreNilZeroLazyAndArtifactFree(t *testing.T) {
 }
 
 func TestPublicationStoreValidationReceiptSaveLoadVerifyTamperAndExpiry(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewPublicationStore(sessionsDir)
 
@@ -293,6 +295,7 @@ func TestPublicationStoreValidationReceiptSaveLoadVerifyTamperAndExpiry(t *testi
 }
 
 func TestPublicationStorePublicationRecordSaveLoadVerifyAndTamper(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewPublicationStore(sessionsDir)
 
@@ -484,6 +487,7 @@ func TestPublicationStorePublicationRecordSaveLoadVerifyAndTamper(t *testing.T) 
 }
 
 func TestPublicationStoreSymlinkRefusalAndINV1Exclusion(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewPublicationStore(sessionsDir)
 
@@ -543,6 +547,7 @@ func TestPublicationStoreSymlinkRefusalAndINV1Exclusion(t *testing.T) {
 }
 
 func TestPublicationStoreConcurrentRaceSafety(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewPublicationStore(sessionsDir)
 	wsHash := testPublicationWSHash("race-pub")
@@ -612,6 +617,7 @@ func TestPublicationStoreConcurrentRaceSafety(t *testing.T) {
 }
 
 func TestPublicationStoreShortAppendTailRecoveryAndRetry_F005(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store := NewPublicationStore(sessionsDir)
 	t0 := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)

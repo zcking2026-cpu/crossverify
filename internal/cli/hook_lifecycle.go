@@ -44,6 +44,10 @@ var (
 	stopHookWaitDurationHook           = func(waitSeconds int) time.Duration {
 		return time.Duration(waitSeconds) * time.Second
 	}
+	stopHookWaitTimerHook = func(waitDur time.Duration) (<-chan time.Time, func()) {
+		timer := time.NewTimer(waitDur)
+		return timer.C, func() { timer.Stop() }
+	}
 
 	opportunityTokenRegexp = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_-])(opp_[a-zA-Z0-9_-]+)`)
 )
@@ -826,15 +830,15 @@ func runHookStop(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	watcherWG.Add(1)
 	go func() {
 		defer watcherWG.Done()
-		timer := time.NewTimer(waitDur)
-		defer timer.Stop()
+		timeoutCh, stopTimer := stopHookWaitTimerHook(waitDur)
+		defer stopTimer()
 		select {
 		case <-doneCh:
 			return
 		case <-ctx.Done():
 			httpCancel()
 			return
-		case <-timer.C:
+		case <-timeoutCh:
 			timedOutFlag.Store(true)
 			_ = autoStore.ReleaseClaim(pol.WorkspaceHash, tok, true, time.Time{})
 			httpCancel()

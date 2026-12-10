@@ -2168,6 +2168,9 @@ func TestDouble(t *testing.T) {
 // =============================================================================
 
 func TestPhase72E2E_BenchmarkCohortsAndMCPCLIBoundary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy E2E/benchmark in -short mode; covered by linux-full & ci-full")
+	}
 	p72IsolateEnv(t)
 	ctx := context.Background()
 

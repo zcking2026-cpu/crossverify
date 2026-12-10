@@ -28,6 +28,7 @@ import (
 )
 
 func TestOrchestratorComponentFilesHaveZeroServiceDependencies(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	componentFiles := []string{
 		"jobs.go",
@@ -63,6 +64,7 @@ func TestOrchestratorComponentFilesHaveZeroServiceDependencies(t *testing.T) {
 }
 
 func TestServiceNewWiresComponentsWithoutServiceCycle(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "service.go", nil, 0)
 	if err != nil {
@@ -287,6 +289,7 @@ func TestServiceNewWiresComponentsWithoutServiceCycle(t *testing.T) {
 }
 
 func TestServiceTestSeamsObservedByComponentsAfterNew(t *testing.T) {
+	t.Parallel()
 	store, err := session.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -379,6 +382,7 @@ func TestServiceTestSeamsObservedByComponentsAfterNew(t *testing.T) {
 }
 
 func TestJobManagerAtomicSnapshotReserveCompleteAndFailedSaves(t *testing.T) {
+	t.Parallel()
 	jm := newJobManager()
 	if got := jm.ActiveCount(); got != 0 {
 		t.Fatalf("initial ActiveCount = %d, want 0", got)
@@ -484,6 +488,7 @@ func TestJobManagerAtomicSnapshotReserveCompleteAndFailedSaves(t *testing.T) {
 }
 
 func TestJobManagerAtomicSnapshotStateConcurrency(t *testing.T) {
+	t.Parallel()
 	jm := newJobManager()
 	const auditID = "aud_atomic_snap"
 	stop := make(chan struct{})
@@ -566,6 +571,7 @@ func TestJobManagerAtomicSnapshotStateConcurrency(t *testing.T) {
 }
 
 func TestRecoveryCoordinatorIsolatedWithoutService(t *testing.T) {
+	t.Parallel()
 	t.Run("finalize_interrupted_audit_and_idempotency", func(t *testing.T) {
 		store, err := session.NewStore(t.TempDir())
 		if err != nil {
@@ -734,6 +740,7 @@ func TestRecoveryCoordinatorIsolatedWithoutService(t *testing.T) {
 }
 
 func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
+	t.Parallel()
 	t.Run("round_dispatcher_isolated", func(t *testing.T) {
 		ws := t.TempDir()
 		initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Hello() {}\n"})
@@ -944,6 +951,7 @@ func TestRoundDispatcherAndCoordinatorIsolatedWithoutService(t *testing.T) {
 }
 
 func TestWorkstream3GateWiringBackfillMaxRoundsAndStagedDigestConsistency(t *testing.T) {
+	t.Parallel()
 	// 1. backfillLateWorker respects MaxRounds when invalidating completed PASS at maxRounds -> ESCALATE.
 	now := time.Now().UTC()
 	sessAtMax := &persistence.Session{
@@ -1283,6 +1291,7 @@ func TestStartAuditPreSaveReservationAndCtxCancel(t *testing.T) {
 }
 
 func TestFailedCancelSaveRecordsFailedSaveAndRecovers(t *testing.T) {
+	t.Parallel()
 	t.Run("prelaunch_cancel_save_failure_records_failed_save_and_recovers", func(t *testing.T) {
 		ws := t.TempDir()
 		initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Hello() {}\n"})
@@ -1453,6 +1462,7 @@ func TestFailedCancelSaveRecordsFailedSaveAndRecovers(t *testing.T) {
 }
 
 func TestTriageOnlyOnPriorPassRevokesPassBindingAndClearsLegacyVerifiedFields(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Hello() {}\n"})
 	sbTmp, err := sandbox.New(ws, nil, nil)
@@ -1583,6 +1593,7 @@ func TestTriageOnlyOnPriorPassRevokesPassBindingAndClearsLegacyVerifiedFields(t 
 }
 
 func TestFinalizeInterruptedAuditUpdatesProgress(t *testing.T) {
+	t.Parallel()
 	store, err := session.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -1631,6 +1642,7 @@ func TestFinalizeInterruptedAuditUpdatesProgress(t *testing.T) {
 }
 
 func TestDeterminismComputeCodeRevHashAndDriftedArtifactOrder(t *testing.T) {
+	t.Parallel()
 	t.Run("computeCodeRevHash_sorts_slices_without_mutating", func(t *testing.T) {
 		gc1 := &types.TrustedGitContext{
 			Available:         true,
@@ -1701,6 +1713,7 @@ func TestDeterminismComputeCodeRevHashAndDriftedArtifactOrder(t *testing.T) {
 }
 
 func TestJobManagerFailedSavesBoundedEvictionAndReclaim(t *testing.T) {
+	t.Parallel()
 	t.Run("cap_eviction_keeps_stuck_same_pid_pinned_and_reclaims_buckets", func(t *testing.T) {
 		store, err := session.NewStore(t.TempDir())
 		if err != nil {
@@ -1938,6 +1951,7 @@ func TestJobManagerFailedSavesBoundedEvictionAndReclaim(t *testing.T) {
 }
 
 func TestTwoServiceSamePIDCancelSaveFailureDoesNotPoisonNonOwnerReverify(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc OK() bool { return true }\n"})
 	sbTmp, err := sandbox.New(ws, nil, nil)
@@ -2042,6 +2056,7 @@ func TestTwoServiceSamePIDCancelSaveFailureDoesNotPoisonNonOwnerReverify(t *test
 }
 
 func TestRecoveryCancelPreSaveReservationLeavesNoOrphanFiles(t *testing.T) {
+	t.Parallel()
 	sessDir := t.TempDir()
 	store, err := session.NewStore(sessDir)
 	if err != nil {
@@ -2106,6 +2121,7 @@ func TestRecoveryCancelPreSaveReservationLeavesNoOrphanFiles(t *testing.T) {
 }
 
 func TestLateWorkerFailureUpdatesDirectDisagreements(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	newTwoModelPassSession := func(substantiveRound, maxRounds int) *persistence.Session {
 		return &persistence.Session{

@@ -66,6 +66,7 @@ func waitForSentinelFile(t *testing.T, path string, timeout time.Duration) {
 }
 
 func TestConcurrentDistinctAuditsDoNotBlockEachOther(t *testing.T) {
+	t.Parallel()
 	store, err := session.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -446,6 +447,7 @@ func runHelperSubprocess(t *testing.T, env map[string]string) *exec.Cmd {
 }
 
 func TestCrossProcessCancelNewAttemptAndLateWorkerPreserveNewerFailures(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 
 	// (a) External Cancel + newer Reverify recording a new failed command + late cancelled worker returning:
@@ -688,6 +690,7 @@ func TestCrossProcessCancelNewAttemptAndLateWorkerPreserveNewerFailures(t *testi
 }
 
 func TestCrossProcessCompetingReverifyAttemptClaim(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
@@ -793,6 +796,7 @@ func TestCrossProcessCompetingReverifyAttemptClaim(t *testing.T) {
 }
 
 func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 
 	// 1. Real Git repo StartAudit -> PASS produces v2 PassBinding and unlocks hook.CheckWorkspacePass.
@@ -908,6 +912,7 @@ func TestCodeDeliveryPassAndNonGitPassBindingContracts(t *testing.T) {
 }
 
 func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
 	normWS, _ := config.NormalizeWorkspacePath(ws)
@@ -1038,6 +1043,7 @@ func TestMultiModelFailingOnlyReevaluatesLegacyCachedReviewer(t *testing.T) {
 }
 
 func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
 	sessDir := t.TempDir()
@@ -1202,6 +1208,7 @@ func TestHumanApprovalIndependentBindingAndSupersession(t *testing.T) {
 }
 
 func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 
 	// (a) Unclaimed placeholder (attemptID == "") must affect ONLY local prep and never
@@ -1312,6 +1319,7 @@ func TestCancelStaleLocalAttemptDoesNotFinalizeNewerCrossProcessAttempt(t *testi
 }
 
 func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Hello() {}\n"})
 	normWS, _ := config.NormalizeWorkspacePath(ws)
@@ -1462,6 +1470,7 @@ func TestMultiModelFailingOnlyBackfilledReusedReviewerWithholdsPass(t *testing.T
 }
 
 func TestLegacyUntrackedSessionCurrentRoundFailedCmdNoSpuriousLateGateNote(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
 	normWS, _ := config.NormalizeWorkspacePath(ws)
@@ -1550,6 +1559,7 @@ func TestLegacyUntrackedSessionCurrentRoundFailedCmdNoSpuriousLateGateNote(t *te
 }
 
 func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
 	normWS, _ := config.NormalizeWorkspacePath(ws)
@@ -1728,6 +1738,7 @@ func TestLateWorkerFailureAfterTerminalPassInvalidatesPassAuthorization(t *testi
 }
 
 func TestMultiModelAllProvidersFailPreservesHumanApproval(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
 	store, _ := session.NewStore(t.TempDir())
@@ -1798,6 +1809,7 @@ func TestMultiModelAllProvidersFailPreservesHumanApproval(t *testing.T) {
 }
 
 func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\n"})
 	sessDir := t.TempDir()
@@ -1899,6 +1911,7 @@ func TestReverifyStepBSaveFailureSurfacesErrorAndRecovers(t *testing.T) {
 }
 
 func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
 	sb, err := sandbox.New(ws, nil, nil)
@@ -1974,6 +1987,7 @@ func TestCancelledUnclaimedReverifyDoesNotOverwriteCompletedPass(t *testing.T) {
 }
 
 func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
 	sb, err := sandbox.New(ws, nil, nil)
@@ -2073,6 +2087,7 @@ func TestNeedsHostEvidenceDeferralPreservesHumanApproval(t *testing.T) {
 }
 
 func TestLateWorkerPassRevocationPreservesHumanApprovalSnapshot(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	headSHA := initTestGitWorkspace(t, ws, map[string]string{"app.go": "package app\nfunc Ok() {}\n"})
 	normWS, _ := config.NormalizeWorkspacePath(ws)
@@ -2356,6 +2371,7 @@ func TestReverifyUsesCanonicalWorkspacePath(t *testing.T) {
 }
 
 func TestOrchestratorKeyedLocksEvictedAfterConcurrentAuditsReverifyAndCancel(t *testing.T) {
+	t.Parallel()
 	zeroSvc := &Service{locks: &session.KeyedMutex{}}
 	var zeroWG sync.WaitGroup
 	for g := 0; g < 8; g++ {

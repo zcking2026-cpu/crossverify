@@ -19,6 +19,7 @@ import (
 )
 
 func TestCollabStorePathValidationAndLoadAbsent(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	cs := NewCollabStore(sessionsDir)
 
@@ -65,6 +66,7 @@ func TestCollabStorePathValidationAndLoadAbsent(t *testing.T) {
 }
 
 func TestCollabStoreUpdateTxDeepCloneAndMonotonicRevision(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	now := t0
@@ -145,6 +147,7 @@ func TestCollabStoreUpdateTxDeepCloneAndMonotonicRevision(t *testing.T) {
 }
 
 func TestCollabStoreUpdateTxCASConflictAndRace(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 
 	// On absent file (revision 0), expecting 1 must fail with ErrRevisionMismatch without calling fn.
@@ -228,6 +231,7 @@ func TestCollabStoreUpdateTxCASConflictAndRace(t *testing.T) {
 }
 
 func TestCollabStoreConcurrentUpdateTxRace(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 	const auditID = "aud_collab_race"
 	const workers = 16
@@ -321,6 +325,7 @@ func TestCollabStoreConcurrentUpdateTxRace(t *testing.T) {
 }
 
 func TestCollabStoreSchemaVersionFailClosed(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	cs := NewCollabStore(sessionsDir)
 	collabDir := filepath.Join(sessionsDir, "collab")
@@ -354,6 +359,7 @@ func TestCollabStoreSchemaVersionFailClosed(t *testing.T) {
 }
 
 func TestCollabStoreBoundedAppliedOpIDsEviction(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 	baseTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	cs.now = func() time.Time { return baseTime }
@@ -429,6 +435,7 @@ func TestCollabStoreBoundedAppliedOpIDsEviction(t *testing.T) {
 }
 
 func TestCollabStoreConvenienceHelpersUpsertBindingAndCostLedger(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 	boundAt := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
 
@@ -496,6 +503,7 @@ func TestCollabStoreConvenienceHelpersUpsertBindingAndCostLedger(t *testing.T) {
 }
 
 func TestCollabStoreSymlinkRefusal(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	sessionsDir := filepath.Join(base, "sessions")
 	cs := NewCollabStore(sessionsDir)
@@ -532,6 +540,7 @@ func TestCollabStoreSymlinkRefusal(t *testing.T) {
 }
 
 func TestCollabStorePhase2DeepCloneIsolation(t *testing.T) {
+	t.Parallel()
 	if cloneCollabState(nil) != nil {
 		t.Fatalf("cloneCollabState(nil) must return nil")
 	}
@@ -724,6 +733,7 @@ func TestCollabStorePhase2DeepCloneIsolation(t *testing.T) {
 }
 
 func TestCollabStoreFinalizeInterruptedCollabIndependentOfCompletedSession(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	coreStore, err := NewStore(sessionsDir)
 	if err != nil {
@@ -965,6 +975,7 @@ func TestCollabStoreFinalizeInterruptedCollabIndependentOfCompletedSession(t *te
 }
 
 func TestCollabStoreClaimAndReleaseAttemptOwnershipAndRace(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	cs := NewCollabStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
@@ -1227,6 +1238,7 @@ func TestCollabStoreClaimAndReleaseAttemptOwnershipAndRace(t *testing.T) {
 }
 
 func TestCollabStorePhases3To6DeepCloneIsolation(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 	t0 := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
 	cs.now = func() time.Time { return t0 }
@@ -1447,6 +1459,7 @@ func TestCollabStorePhases3To6DeepCloneIsolation(t *testing.T) {
 }
 
 func TestCollabStoreBudgetCeilingAndOperationCaps(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	cs := NewCollabStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
@@ -1577,6 +1590,7 @@ func TestCollabStoreBudgetCeilingAndOperationCaps(t *testing.T) {
 }
 
 func TestCollabStoreConcurrentReserveBudgetContention(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 	const auditID = "aud_budget_race"
 	const ceiling = 1.0
@@ -1648,6 +1662,7 @@ func TestCollabStoreConcurrentReserveBudgetContention(t *testing.T) {
 }
 
 func TestCollabStoreSettleMarkUncertainAndReleaseBudget(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	cs := NewCollabStore(sessionsDir)
 	const auditID = "aud_budget_lifecycle"
@@ -1766,6 +1781,7 @@ func TestCollabStoreSettleMarkUncertainAndReleaseBudget(t *testing.T) {
 }
 
 func TestCollabStoreRecoverInterruptedBudgetAndAttemptIntegration(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	cs := NewCollabStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 19, 0, 0, 0, time.UTC)
@@ -2004,6 +2020,7 @@ func TestCollabStoreRecoverInterruptedBudgetAndAttemptIntegration(t *testing.T) 
 }
 
 func TestCollabStoreReserveBudgetCeilingActivatedGuardAndCheckClone(t *testing.T) {
+	t.Parallel()
 	cs := NewCollabStore(t.TempDir())
 	const auditID = "aud_ceiling_activation_guard"
 

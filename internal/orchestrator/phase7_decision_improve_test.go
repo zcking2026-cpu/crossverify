@@ -63,6 +63,7 @@ func seedPhase7AuditSession(t *testing.T, svc *Service, ws, auditID string, find
 }
 
 func TestPhase7DecisionBriefProposalDispositionsFeedbackAndImproveScan(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -428,6 +429,7 @@ func TestPhase7DecisionBriefProposalDispositionsFeedbackAndImproveScan(t *testin
 }
 
 func TestPhase7ProjectImproveStrictlyReadOnlyArtifactFree(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -559,6 +561,7 @@ func TestPhase7ProjectImproveStrictlyReadOnlyArtifactFree(t *testing.T) {
 }
 
 func TestPhase7DecideRejectsConflictingProposalDispositionKeysDeterministically(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f005disp\n\ngo 1.24\n"), 0o600); err != nil {
 		t.Fatalf("write go.mod: %v", err)
@@ -624,6 +627,7 @@ func TestPhase7DecideRejectsConflictingProposalDispositionKeysDeterministically(
 }
 
 func TestPhase7DecisionProposalDispositionsOnlyBaselineKGProjectionAndSupersession(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "orders"), 0o755); err != nil {
 		t.Fatalf("mkdir orders: %v", err)
@@ -731,6 +735,7 @@ func TestPhase7DecisionProposalDispositionsOnlyBaselineKGProjectionAndSupersessi
 }
 
 func TestPhase7DecideGetReportsSupersededByAndStale(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f011get\n\ngo 1.24\n"), 0o600); err != nil {
 		t.Fatalf("write go.mod: %v", err)
@@ -876,6 +881,7 @@ func assertProposalStatuses(t *testing.T, svc *Service, auditID string, want map
 }
 
 func TestPhase7DecisionSupersessionOwnershipCases(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("CaseA_SupersededDecisionDidNotGrantAcceptance", func(t *testing.T) {
@@ -1220,6 +1226,7 @@ func TestPhase7DecisionSupersessionOwnershipCases(t *testing.T) {
 }
 
 func TestPhase7ProjectImproveRefreshesInMemoryOnSourceOnlyChanges(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -1376,6 +1383,7 @@ func TestPhase7ProjectImproveRefreshesInMemoryOnSourceOnlyChanges(t *testing.T) 
 }
 
 func TestPhase7DecisionBriefIdenticalAcrossRecordReplayAndGet(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	auditID := "aud_f004_brief_parity"
 	svc, threadID, p1ID, _ := setupPhase7SupersessionTestEnv(t, auditID)
@@ -1506,6 +1514,7 @@ func TestPhase7DecisionBriefIdenticalAcrossRecordReplayAndGet(t *testing.T) {
 }
 
 func TestPhase7TradeoffComparisonNineDimensionsAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/tradeoff\n\ngo 1.24\n"), 0o600); err != nil {
@@ -1730,6 +1739,7 @@ func TestPhase7TradeoffComparisonNineDimensionsAndValidation(t *testing.T) {
 }
 
 func TestPhase7RejectedAlternativeReasonsAndAcceptedRecsIdempotencyAndBrief(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/reasons\n\ngo 1.24\n"), 0o600); err != nil {
@@ -1869,6 +1879,7 @@ func TestPhase7RejectedAlternativeReasonsAndAcceptedRecsIdempotencyAndBrief(t *t
 }
 
 func TestPhase7PolicyBoundSandboxStrictCaptureF008(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	writeWS := func(t *testing.T, ws, rel, body string) {
 		t.Helper()
@@ -2000,6 +2011,7 @@ func TestPhase7PolicyBoundSandboxStrictCaptureF008(t *testing.T) {
 }
 
 func TestPhase7FourLevelFreshnessDocSafeSpecAndUncitedCodeF007(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
@@ -2207,6 +2219,7 @@ func TestPhase7FourLevelFreshnessDocSafeSpecAndUncitedCodeF007(t *testing.T) {
 }
 
 func TestPhase7TaskSolutionJoinSuppressionRollbackQuarantineAndRecoveryF009(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
@@ -2597,6 +2610,7 @@ func TestPhase7TaskSolutionJoinSuppressionRollbackQuarantineAndRecoveryF009(t *t
 }
 
 func TestPhase7AmbiguousCaseInsensitiveAcceptedSolutionKeysRejectedF007(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
@@ -2730,6 +2744,7 @@ func TestPhase7AmbiguousCaseInsensitiveAcceptedSolutionKeysRejectedF007(t *testi
 }
 
 func TestPhase7RecoveryTaskVerifiedRestoresSuppressionAfterSourceChangeF006(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
@@ -3194,6 +3209,7 @@ func TestPhase7RecoveryTaskVerifiedRestoresSuppressionAfterSourceChangeF006(t *t
 }
 
 func TestPhase7RecoveryProofDocDriftCitedVsUncitedAndSpecReopenF006(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
@@ -3485,6 +3501,7 @@ func TestPhase7RecoveryProofDocDriftCitedVsUncitedAndSpecReopenF006(t *testing.T
 }
 
 func TestPhase7WorkspaceWideTaskReadPreservesDocTolerantRecoveryF003(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {

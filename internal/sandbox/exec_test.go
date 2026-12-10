@@ -119,6 +119,7 @@ func TestRunVerifyCommandConfinedRawOutputObserver(t *testing.T) {
 }
 
 func TestSanitizeVerifyEnvStripsHookAuthSecret(t *testing.T) {
+	t.Parallel()
 	rawEnv := []string{
 		"PATH=/usr/bin",
 		"CROSSVERIFY_HOST_FAMILY=google",

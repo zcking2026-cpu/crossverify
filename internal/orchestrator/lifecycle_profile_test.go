@@ -208,6 +208,9 @@ func captureQuiescenceSnapshot(t *testing.T, svc *Service, stores ...*session.St
 }
 
 func TestStress10000AuditLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy stress/scale test in -short mode; covered by linux-full & ci-full")
+	}
 	sessDir := t.TempDir()
 	ws := t.TempDir()
 

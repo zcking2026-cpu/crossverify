@@ -2,23 +2,13 @@ package eval
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
 	"crossverify/internal/types"
 )
 
 func TestPhase9WorkflowAccuracySuitePerLanguageAndRealWorldPatterns(t *testing.T) {
-	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("resolve repo root: %v", err)
-	}
-	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
-
-	rep, err := RunWorkflowAccuracySuite(indDir)
-	if err != nil {
-		t.Fatalf("RunWorkflowAccuracySuite: %v", err)
-	}
+	rep := sharedWorkflowAccuracyReport(t)
 	if rep == nil {
 		t.Fatal("expected non-nil WorkflowAccuracyReport")
 	}

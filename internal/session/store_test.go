@@ -17,6 +17,7 @@ import (
 )
 
 func TestAtomicSaveLoadAndConcurrentSafety(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -77,6 +78,7 @@ func TestAtomicSaveLoadAndConcurrentSafety(t *testing.T) {
 }
 
 func TestStalePIDMarksInFlightSessionInterrupted(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -111,6 +113,7 @@ func TestStalePIDMarksInFlightSessionInterrupted(t *testing.T) {
 }
 
 func TestCancelMarkerLifecycle(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -142,6 +145,7 @@ func TestCancelMarkerLifecycle(t *testing.T) {
 }
 
 func TestComputeInlineRevHashAndDiff(t *testing.T) {
+	t.Parallel()
 	v1 := "# Design\nLine A\nLine B\n"
 	rev1 := ComputeInlineRev(1, "", v1)
 	if rev1.SHA256 == "" || !rev1.Changed {
@@ -164,6 +168,7 @@ func TestComputeInlineRevHashAndDiff(t *testing.T) {
 }
 
 func TestStoreLoadNonexistentLeavesNoLockAndClearCancelMarkerValidatesID(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -195,6 +200,7 @@ func TestStoreLoadNonexistentLeavesNoLockAndClearCancelMarkerValidatesID(t *test
 }
 
 func TestStoreReadOnlySessionsDirLoadAndListSessions(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	dir := filepath.Join(base, "sessions")
 	store, err := NewStore(dir)
@@ -327,6 +333,7 @@ func TestStoreReadOnlySessionsDirLoadAndListSessions(t *testing.T) {
 }
 
 func TestStoreListAuthCandidatesProjection(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -397,6 +404,7 @@ func TestStoreListAuthCandidatesProjection(t *testing.T) {
 }
 
 func TestStoreApproveAuditAndCollectUnresolvedFindings(t *testing.T) {
+	t.Parallel()
 	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
@@ -510,6 +518,7 @@ func TestStoreApproveAuditAndCollectUnresolvedFindings(t *testing.T) {
 }
 
 func TestStoreNonexistentSessionAndCancelMarkerLeaveNoOrphanLocks(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -613,6 +622,7 @@ func TestStoreNonexistentSessionAndCancelMarkerLeaveNoOrphanLocks(t *testing.T) 
 }
 
 func TestStoreSymlinkSessionAndCancelMarkerRefusedWithoutCreatingLock(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	dir := filepath.Join(base, "sessions")
 	store, err := NewStore(dir)
@@ -664,6 +674,7 @@ func TestStoreSymlinkSessionAndCancelMarkerRefusedWithoutCreatingLock(t *testing
 }
 
 func TestStoreMarkerOnlyAuditLeavesNoOrphanLock(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -726,6 +737,7 @@ func TestStoreMarkerOnlyAuditLeavesNoOrphanLock(t *testing.T) {
 }
 
 func TestStoreSaveNewCreateIfAbsentAndConcurrentRace(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {

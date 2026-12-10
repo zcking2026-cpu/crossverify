@@ -139,6 +139,7 @@ func savePhase9TaskApproval(
 }
 
 func TestPhase9AdjudicationFailClosedProposalAnchors(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase8ImproveWorkspace(t)
 	sb, err := sandbox.New(ws, nil, nil)
 	if err != nil {
@@ -203,6 +204,7 @@ func TestPhase9AdjudicationFailClosedProposalAnchors(t *testing.T) {
 }
 
 func TestPhase9ImproveMergeTenDimensionsFilteredAndSuggestedTasks(t *testing.T) {
+	t.Parallel()
 	ws := setupPhase8ImproveWorkspace(t)
 	sb, err := sandbox.New(ws, nil, nil)
 	if err != nil {
@@ -333,6 +335,7 @@ func TestPhase9ImproveMergeTenDimensionsFilteredAndSuggestedTasks(t *testing.T) 
 }
 
 func TestPhase9TaskCreateFingerprintLegacyParityAndConflict(t *testing.T) {
+	t.Parallel()
 	baseReq := transport.TasksRequest{
 		Action:           "create",
 		AuditID:          "aud_fp_1",
@@ -461,6 +464,7 @@ func TestPhase9TaskCreateFingerprintLegacyParityAndConflict(t *testing.T) {
 }
 
 func TestPhase9AuthoritativeTaskLineageAndStrictestRestrictionWins(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cfg := testConfig()
 	svc, _, _, _, auditID, decAcceptID, decRejectID := setupPhase9TaskWorkspaceAndAudit(t, cfg, nil)
@@ -2317,6 +2321,7 @@ func TestPhase9F003CrossProcessLockSerializationAndErrorSurfacing(t *testing.T) 
 }
 
 func TestPhase9F001CommandFreeDeclaredScopeGateExecuteAndResume(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	cases := []struct {

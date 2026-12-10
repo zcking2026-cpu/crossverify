@@ -16,6 +16,7 @@ import (
 )
 
 func TestRedactSecretsAllPatternsAndPlaceholders(t *testing.T) {
+	t.Parallel()
 	sentinels := []struct {
 		name     string
 		input    string
@@ -193,6 +194,7 @@ func TestRedactSecretsAllPatternsAndPlaceholders(t *testing.T) {
 }
 
 func TestRedactLinesWithRangesPEMAndContiguousMerging(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"package auth",
 		"const AppName = \"demo\"",
@@ -242,6 +244,7 @@ func TestRedactLinesWithRangesPEMAndContiguousMerging(t *testing.T) {
 }
 
 func TestExpandedDefaultDenyPatterns(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	sensitiveFiles := []string{
 		"id_ed25519",
@@ -526,6 +529,7 @@ func TestDualPlaneEgressRedactionHelperProcess(t *testing.T) {
 }
 
 func TestSanitizeVerifyEnvPatterns(t *testing.T) {
+	t.Parallel()
 	rawEnv := []string{
 		"PATH=/usr/bin",
 		"GOPATH=/go",
@@ -553,6 +557,7 @@ func TestSanitizeVerifyEnvPatterns(t *testing.T) {
 }
 
 func TestGitStatusMasksSensitiveFilenames(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
@@ -603,6 +608,7 @@ func TestGitStatusMasksSensitiveFilenames(t *testing.T) {
 }
 
 func TestExtractDiffStagedPathsAndDigestsRedactionTruncationAndMetadata(t *testing.T) {
+	t.Parallel()
 	// (a) Staged file with 1 visible changed line + 1 redacted changed line -> EXCLUDED!
 	mixedRedacted := strings.Join([]string{
 		"diff --git a/mixed_secret.go b/mixed_secret.go",

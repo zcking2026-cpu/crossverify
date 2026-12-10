@@ -479,9 +479,7 @@ git_policy:
 	// - Delete-scoped override with wrong ExpectedRemoteOID MUST be DENIED when remote tip differs.
 	// - Delete-scoped override with exact ExpectedRemoteOID ALLOWS deleting main, AND MUST be DENIED for normal push updates!
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := session.InitHumanOverrideAuth(authPath, "test-override-passphrase", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, authPath)
 	fp, err := session.LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -667,7 +665,8 @@ git_policy:
 }
 
 func TestAdvisoryModeStillBlocksSelfApproval(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 	cfgPath := writeTestOperatorConfig(t, t.TempDir(), "git_policy:\n  mode: advisory\n")
 	opts := HookOptions{
@@ -719,7 +718,8 @@ func TestAdvisoryModeStillBlocksSelfApproval(t *testing.T) {
 }
 
 func TestTasksApproveConfirmBlockedUnconditionally(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 
 	// 1. Parser classification across direct invocations, wrappers, flags, and read-only forms.
@@ -1018,7 +1018,8 @@ func TestPolicySeparateTTLs(t *testing.T) {
 }
 
 func TestPowerShellPredicateExprParser(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	const baseDir = "/repo"
 
 	positiveCmds := []string{
@@ -1085,7 +1086,8 @@ func TestPowerShellPredicateExprParser(t *testing.T) {
 }
 
 func TestCustomSessionsDirIgnoresSiblingConfig(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	root := t.TempDir()
 	sessDir := filepath.Join(root, "sessions")
 	if err := os.MkdirAll(sessDir, 0o700); err != nil {
@@ -1103,11 +1105,8 @@ func TestCustomSessionsDirIgnoresSiblingConfig(t *testing.T) {
 }
 
 func TestProtectedModeMirrorAndPruneFailClosed(t *testing.T) {
-	clearPolicyEnv(t)
-	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
-	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
-	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 
 	repo := initTestRepo(t)
 	bareRemote := t.TempDir()
@@ -1241,9 +1240,7 @@ git_policy:
 
 	// Valid delete-scoped override unlocks non-protected delete in strict mode; wrong OID still denies.
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := session.InitHumanOverrideAuth(authPath, "strict-del-passphrase", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, authPath)
 	fp, err := session.LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -1312,11 +1309,8 @@ git_policy:
 }
 
 func TestPolicyTagReplacementIsNonFastForward(t *testing.T) {
-	clearPolicyEnv(t)
-	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
-	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
-	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 
 	repo := initTestRepo(t)
 	mainSHA := runGitTestCmd(t, repo, nil, "rev-parse", "HEAD")
@@ -1374,11 +1368,8 @@ git_policy:
 }
 
 func TestPolicyProtectedRefPatternsGateCommitAndMerge(t *testing.T) {
-	clearPolicyEnv(t)
-	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
-	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
-	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 
 	repo := initTestRepo(t)
 	runGitTestCmd(t, repo, nil, "checkout", "-b", "other-feat")
@@ -1512,9 +1503,7 @@ func TestPolicyDeleteCanonicalAndVerifiedRemoteOID(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := session.InitHumanOverrideAuth(authPath, "del-verify-passphrase", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, authPath)
 	fp, err := session.LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -1756,11 +1745,8 @@ git_policy:
 }
 
 func TestPolicyMappedForcedPushRefspec(t *testing.T) {
-	clearPolicyEnv(t)
-	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
-	_ = os.WriteFile(globalCfg, []byte(""), 0o600)
-	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 
 	repo := initTestRepo(t)
 	bareRemote := t.TempDir()
@@ -1885,7 +1871,8 @@ git_policy:
 }
 
 func TestDefaultProtectedPolicyAllowsFeatureBranchCommitAndPush(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 
 	repo := initTestRepo(t)
 	bareRemote := filepath.Join(t.TempDir(), "remote.git")
@@ -1926,7 +1913,8 @@ func TestDefaultProtectedPolicyAllowsFeatureBranchCommitAndPush(t *testing.T) {
 }
 
 func TestProtectedModeShouldGateMergeConsistentWithCommitOnDetachedHEAD(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 
 	pol := EffectiveHookPolicy{
 		Mode:              config.GitPolicyModeProtected,
@@ -2051,7 +2039,8 @@ func TestProtectedModeShouldGateMergeConsistentWithCommitOnDetachedHEAD(t *testi
 }
 
 func TestEvalHumanAttestBlockedUnconditionally(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 
 	// 1. Parser classification across direct, Windows .exe, quoted, global-flag, go run,
@@ -2296,7 +2285,8 @@ func TestEvalHumanAttestBlockedUnconditionally(t *testing.T) {
 }
 
 func TestEvalLiveCodingAllowedAndAttestStillBlocked(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 
 	for _, tc := range []struct {
@@ -2474,7 +2464,8 @@ func TestEvalLiveCodingAllowedAndAttestStillBlocked(t *testing.T) {
 }
 
 func TestEvalHumanAttestWhitespacePaddedSubcommandsF006(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 
 	for _, tc := range []struct {
@@ -2625,7 +2616,8 @@ func TestEvalHumanAttestWhitespacePaddedSubcommandsF006(t *testing.T) {
 }
 
 func TestPhase10PreToolSelfIssuanceBlockedUnconditionally(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 
 	// 1. Parser classification across direct, .exe, quoted/whitespace-padded, unknown-flag,
@@ -2976,7 +2968,8 @@ func TestPhase10PreToolSelfIssuanceBlockedUnconditionally(t *testing.T) {
 }
 
 func TestInitInteractiveBlockedAndExplicitFalseAllowedAcrossAllModes(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 
 	for _, tc := range []struct {
@@ -3220,7 +3213,8 @@ func TestInitInteractiveBlockedAndExplicitFalseAllowedAcrossAllModes(t *testing.
 }
 
 func TestAuthorizeStatusReadOnlyAllowlistAcrossAllModes(t *testing.T) {
-	clearPolicyEnv(t)
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	repo := initTestRepo(t)
 
 	for _, tc := range []struct {

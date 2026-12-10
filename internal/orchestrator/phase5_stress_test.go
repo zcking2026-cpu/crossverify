@@ -25,6 +25,9 @@ import (
 )
 
 func TestPhase5SustainedMultiSessionEngineeringIntelligenceStress(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy stress/scale test in -short mode; covered by linux-full & ci-full")
+	}
 	ctx := context.Background()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)

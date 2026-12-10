@@ -9,6 +9,7 @@ import (
 )
 
 func TestLifecycleProtocolDecodeAntigravity(t *testing.T) {
+	t.Parallel()
 	t.Run("pre_invocation_turn_start_auto_detect", func(t *testing.T) {
 		payload := `{
 			"conversationId": "conv-ag-123",
@@ -174,6 +175,7 @@ func TestLifecycleProtocolDecodeAntigravity(t *testing.T) {
 }
 
 func TestLifecycleProtocolDecodeClaudeAndCodex(t *testing.T) {
+	t.Parallel()
 	t.Run("claude_user_prompt_submit", func(t *testing.T) {
 		payload := `{
 			"hook_event_name": "UserPromptSubmit",
@@ -307,6 +309,7 @@ func TestLifecycleProtocolDecodeClaudeAndCodex(t *testing.T) {
 }
 
 func TestLifecycleProtocolFormatAdvisoryOutput(t *testing.T) {
+	t.Parallel()
 	t.Run("antigravity_strict_protojson_contract", func(t *testing.T) {
 		// PostToolUse MUST ALWAYS return {} (never overwriteResult or unknown keys).
 		for _, tc := range []struct {
@@ -406,6 +409,7 @@ func TestLifecycleProtocolFormatAdvisoryOutput(t *testing.T) {
 }
 
 func TestLifecycleProtocolSupportedHostCapabilities(t *testing.T) {
+	t.Parallel()
 	caps := SupportedHostCapabilities()
 	if len(caps) != 3 {
 		t.Fatalf("len(SupportedHostCapabilities) = %d, want 3", len(caps))

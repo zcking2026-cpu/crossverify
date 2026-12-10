@@ -95,6 +95,7 @@ func assertNoLockFilesUnder(t *testing.T, root string) {
 }
 
 func TestKnowledgeStoreValidationNilAndLazyNoArtifacts(t *testing.T) {
+	t.Parallel()
 	validHash := testWorkspaceHash("ws-valid")
 	for _, bad := range []string{
 		"",
@@ -233,6 +234,7 @@ func TestKnowledgeStoreValidationNilAndLazyNoArtifacts(t *testing.T) {
 }
 
 func TestKnowledgeStoreCommitGraphCASDeepCloneAndSchemaFailClosed(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ks := NewKnowledgeStore(sessionsDir)
 	t0 := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
@@ -329,6 +331,7 @@ func TestKnowledgeStoreCommitGraphCASDeepCloneAndSchemaFailClosed(t *testing.T) 
 }
 
 func TestKnowledgeStoreCommitGraphCASConcurrentTwoInstances(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	// Two separate KnowledgeStore instances share the same sessionsDir (distinct in-process mutexes,
 	// so cross-instance serialization exercises the OS file lock + CAS together).
@@ -473,6 +476,7 @@ func TestKnowledgeStoreCommitGraphCASConcurrentTwoInstances(t *testing.T) {
 }
 
 func TestKnowledgeStoreInvalidateGraphFirstSyncFenceAndPartial(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ks := NewKnowledgeStore(sessionsDir)
 	wsHash := testWorkspaceHash("repo-fence")
@@ -568,6 +572,7 @@ func TestKnowledgeStoreInvalidateGraphFirstSyncFenceAndPartial(t *testing.T) {
 }
 
 func TestKnowledgeStoreBillingLifecycleAndCostLedgerPreservation(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ks := NewKnowledgeStore(sessionsDir)
 	t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
@@ -829,6 +834,7 @@ func TestKnowledgeStoreBillingLifecycleAndCostLedgerPreservation(t *testing.T) {
 }
 
 func TestArtifactFreeCrossSessionReads(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	collabDir := filepath.Join(sessionsDir, "collab")
 	if err := os.MkdirAll(collabDir, 0o700); err != nil {
@@ -967,6 +973,7 @@ func TestArtifactFreeCrossSessionReads(t *testing.T) {
 }
 
 func TestKnowledgeStoreLoadPopulatedWithoutLockCreatesZeroArtifacts(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	knowledgeDir := filepath.Join(sessionsDir, "knowledge")
 	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
@@ -1098,6 +1105,7 @@ func TestKnowledgeStoreLoadPopulatedWithoutLockCreatesZeroArtifacts(t *testing.T
 }
 
 func TestKnowledgeStoreOpenReadHandleAndReplaceRetryWindow(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ks := NewKnowledgeStore(sessionsDir)
 	wsHash := testWorkspaceHash("open-handle-replace")

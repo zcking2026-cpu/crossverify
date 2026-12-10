@@ -15,6 +15,7 @@ import (
 )
 
 func TestPathJailSymlinkEscapeAndSensitiveDenylist(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")
 	if err := os.MkdirAll(filepath.Join(ws, "模块"), 0o755); err != nil {
@@ -84,6 +85,7 @@ func TestPathJailSymlinkEscapeAndSensitiveDenylist(t *testing.T) {
 }
 
 func TestListGlobGrepRespectNoiseExclusions(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	for _, p := range []string{
 		".git/config",
@@ -139,6 +141,7 @@ func TestListGlobGrepRespectNoiseExclusions(t *testing.T) {
 }
 
 func TestGitToolsInRepoAndNonGitAndUnbornHead(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Non-git directory returns Available=false without error
@@ -207,14 +210,23 @@ func TestGitToolsInRepoAndNonGitAndUnbornHead(t *testing.T) {
 	}
 }
 
+func TestHelperSleep(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_SANDBOX_HELPER_SLEEP") != "1" {
+		return
+	}
+	time.Sleep(15 * time.Second)
+}
+
 func TestRunVerifyCommandAllowlistUnavailableAndTimeoutKill(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()
 
-	sleepCmd := []string{"sleep", "15"}
-	if runtime.GOOS == "windows" {
-		sleepCmd = []string{"powershell", "-NoProfile", "-Command", "Start-Sleep -Seconds 15"}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
+	t.Setenv("CROSSVERIFY_SANDBOX_HELPER_SLEEP", "1")
+	sleepCmd := []string{exe, "-test.run=^TestHelperSleep$"}
 
 	sb, err := New(ws, map[string]types.VerifyCommand{
 		"ok":      {Cmd: []string{"go", "version"}, TimeoutSeconds: 15},
@@ -256,6 +268,7 @@ func TestRunVerifyCommandAllowlistUnavailableAndTimeoutKill(t *testing.T) {
 }
 
 func TestGrepSearchBlocksSymlinkEscapeAndSecretSymlink(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -303,6 +316,7 @@ func TestGrepSearchBlocksSymlinkEscapeAndSecretSymlink(t *testing.T) {
 }
 
 func TestGitSensitiveFileBypassBlockedAndUTF8Safe(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := t.TempDir()
 	runGit := func(args ...string) {
@@ -1308,6 +1322,7 @@ func TestShadowGitSplitIndexIsolationAndUntouchedLiveFiles(t *testing.T) {
 }
 
 func TestShadowGitRelativeIndexOrderedSymlinkCSteps(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	repoA := filepath.Join(root, "repoA")

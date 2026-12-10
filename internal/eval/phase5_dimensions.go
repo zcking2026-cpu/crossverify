@@ -53,13 +53,15 @@ func RunPhase5EngineeringQualityBenchmark(ctx context.Context, benchmarksDir str
 		return nil, fmt.Errorf("part A replay benchmark: benchmarks dir %q unavailable: %w", benchmarksDir, err)
 	}
 
+	sem := newEvalSem()
+
 	// Optional Part F: Independent multi-language real-world intelligence benchmark (when present).
 	// Run early so malformed independent manifests or live-codebase errors fail fast before multi-minute replay suites.
 	var indReport *IndependentIntelligenceReport
 	indDir := filepath.Join(filepath.Dir(benchmarksDir), "benchmarks_independent")
 	if info, serr := os.Stat(indDir); serr == nil && info.IsDir() {
 		liveRepoDir := filepath.Dir(filepath.Dir(benchmarksDir))
-		r, ierr := RunIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir)
+		r, ierr := runIndependentWithSem(ctx, indDir, liveRepoDir, IndependentBenchmarkOptions{}, sem)
 		if ierr != nil {
 			return nil, fmt.Errorf("part F independent intelligence benchmark: %w", ierr)
 		}
@@ -68,17 +70,136 @@ func RunPhase5EngineeringQualityBenchmark(ctx context.Context, benchmarksDir str
 		return nil, fmt.Errorf("stat independent benchmarks dir %q: %w", indDir, serr)
 	}
 
-	// Part A1: Existing 7-archetype deterministic CI replay (preserved 100% compatible).
-	replayReport, err := RunDeterministicReplayBenchmark(ctx, benchmarksDir)
-	if err != nil {
-		return nil, fmt.Errorf("part A replay benchmark: %w", err)
-	}
+	// After Part F succeeds, launch Part A1 coordinator (holding 0 permits) concurrently
+	// with leaf tasks Part A2 (12D fixture) and Parts B..E (each acquiring 1 leaf permit).
+	fix12D := buildPhase512DFixture()
+	var (
+		replayReport    BenchmarkReport
+		comp12D         ArchetypeComparison
+		observed12DIDs  []string
+		discDetails     DiscoveryBenchmarkDetails
+		discDims        map[EngineeringDimension][]string
+		impactDetails   ImpactBenchmarkDetails
+		impactDims      map[EngineeringDimension][]string
+		conflictDetails ConflictBenchmarkDetails
+		staleDetails    StaleEvidenceBenchmarkDetails
+		errs            = make([]error, 6)
+	)
+
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+
+	// Part A1: Existing 7-archetype deterministic CI replay (coordinator holds 0 permits).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r, err := runDeterministicReplayWithSem(childCtx, benchmarksDir, sem)
+		if err != nil {
+			errs[0] = fmt.Errorf("part A replay benchmark: %w", err)
+			cancel()
+			return
+		}
+		replayReport = r
+	}()
 
 	// Part A2: Independently labeled 12-dimension multi-module fixture through real orchestrator.Service.
-	fix12D := buildPhase512DFixture()
-	comp12D, observed12DIDs, err := runPhase5Fixture12D(ctx, fix12D)
-	if err != nil {
-		return nil, fmt.Errorf("part A 12-dimension fixture: %w", err)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if aerr := sem.acquire(childCtx); aerr != nil {
+			errs[1] = fmt.Errorf("part A 12-dimension fixture: %w", aerr)
+			return
+		}
+		defer sem.release()
+		c, obs, err := runPhase5Fixture12D(childCtx, fix12D)
+		if err != nil {
+			errs[1] = fmt.Errorf("part A 12-dimension fixture: %w", err)
+			cancel()
+			return
+		}
+		comp12D = c
+		observed12DIDs = obs
+	}()
+
+	// Part B: Discovery usefulness & zero-ungrounded benchmark.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if aerr := sem.acquire(childCtx); aerr != nil {
+			errs[2] = fmt.Errorf("part B discovery benchmark: %w", aerr)
+			return
+		}
+		defer sem.release()
+		d, dims, err := runPhase5DiscoveryBenchmark(childCtx)
+		if err != nil {
+			errs[2] = fmt.Errorf("part B discovery benchmark: %w", err)
+			cancel()
+			return
+		}
+		discDetails = d
+		discDims = dims
+	}()
+
+	// Part C: Impact blast-radius recall & precision benchmark.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if aerr := sem.acquire(childCtx); aerr != nil {
+			errs[3] = fmt.Errorf("part C impact benchmark: %w", aerr)
+			return
+		}
+		defer sem.release()
+		imp, dims, err := runPhase5ImpactBenchmark(childCtx)
+		if err != nil {
+			errs[3] = fmt.Errorf("part C impact benchmark: %w", err)
+			cancel()
+			return
+		}
+		impactDetails = imp
+		impactDims = dims
+	}()
+
+	// Part D: Multi-model conflict detection recall benchmark via orchestrator -> gate.SynthesizeMultiModelWithFacts.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if aerr := sem.acquire(childCtx); aerr != nil {
+			errs[4] = fmt.Errorf("part D conflict benchmark: %w", aerr)
+			return
+		}
+		defer sem.release()
+		conf, err := runPhase5ConflictBenchmark(childCtx)
+		if err != nil {
+			errs[4] = fmt.Errorf("part D conflict benchmark: %w", err)
+			cancel()
+			return
+		}
+		conflictDetails = conf
+	}()
+
+	// Part E: Stale evidence rejection benchmark via VerifyEvidenceRefs, ReplayAuditState & RevalidatePositivePaths.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if aerr := sem.acquire(childCtx); aerr != nil {
+			errs[5] = fmt.Errorf("part E stale evidence benchmark: %w", aerr)
+			return
+		}
+		defer sem.release()
+		st, err := runPhase5StaleEvidenceBenchmark(childCtx)
+		if err != nil {
+			errs[5] = fmt.Errorf("part E stale evidence benchmark: %w", err)
+			cancel()
+			return
+		}
+		staleDetails = st
+	}()
+
+	wg.Wait()
+	if firstErr := selectDeterministicError(ctx, errs); firstErr != nil {
+		return nil, firstErr
 	}
 
 	pooledA := AggregateMetrics([]ConfigRunMetrics{replayReport.ConfigA, comp12D.ConfigA})
@@ -87,30 +208,6 @@ func RunPhase5EngineeringQualityBenchmark(ctx context.Context, benchmarksDir str
 	pooledA.ConfigName = "Config A (Primary Alone — Pooled 8 Suites)"
 	pooledB.ConfigName = "Config B (Single-Round Review — Pooled 8 Suites)"
 	pooledC.ConfigName = "Config C (Full 10X Role-Partitioned — Pooled 8 Suites)"
-
-	// Part B: Discovery usefulness & zero-ungrounded benchmark.
-	discDetails, discDims, err := runPhase5DiscoveryBenchmark(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("part B discovery benchmark: %w", err)
-	}
-
-	// Part C: Impact blast-radius recall & precision benchmark.
-	impactDetails, impactDims, err := runPhase5ImpactBenchmark(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("part C impact benchmark: %w", err)
-	}
-
-	// Part D: Multi-model conflict detection recall benchmark via orchestrator -> gate.SynthesizeMultiModelWithFacts.
-	conflictDetails, err := runPhase5ConflictBenchmark(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("part D conflict benchmark: %w", err)
-	}
-
-	// Part E: Stale evidence rejection benchmark via VerifyEvidenceRefs, ReplayAuditState & RevalidatePositivePaths.
-	staleDetails, err := runPhase5StaleEvidenceBenchmark(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("part E stale evidence benchmark: %w", err)
-	}
 
 	dimCoverage, coveredDims := computePhase5DimensionCoverage(fix12D, observed12DIDs, discDims, impactDims, conflictDetails, staleDetails)
 

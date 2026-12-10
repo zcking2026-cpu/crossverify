@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,8 +20,46 @@ import (
 	"crossverify/internal/types"
 )
 
+type progressNotifyingBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	once  sync.Once
+	ready chan struct{}
+}
+
+func newProgressNotifyingBuffer() *progressNotifyingBuffer {
+	return &progressNotifyingBuffer{ready: make(chan struct{})}
+}
+
+func (b *progressNotifyingBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	nonEmpty := b.buf.Len() > 0
+	b.mu.Unlock()
+	if nonEmpty {
+		b.once.Do(func() { close(b.ready) })
+	}
+	return n, err
+}
+
+func (b *progressNotifyingBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *progressNotifyingBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestPhase9CLIFocusPathsAndDeepModeFlags(t *testing.T) {
 	isolateCLIGCOperatorEnv(t)
+
+	origProgressInterval := cliProgressMinInterval
+	cliProgressMinInterval = 10 * time.Millisecond
+	t.Cleanup(func() { cliProgressMinInterval = origProgressInterval })
 
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/phase9cli\n\ngo 1.24\n"), 0o600); err != nil {
@@ -30,11 +69,18 @@ func TestPhase9CLIFocusPathsAndDeepModeFlags(t *testing.T) {
 		t.Fatalf("write pkg_app.go: %v", err)
 	}
 
+	defErr := newProgressNotifyingBuffer()
+
 	var httpCalls atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpCalls.Add(1)
-		// Slight delay so CLI progress ticker (250ms) visibly emits a progress update on stderr!
-		time.Sleep(320 * time.Millisecond)
+		// Synchronize on stderr progress emission with a bounded fallback timeout instead of blind sleeping.
+		select {
+		case <-defErr.ready:
+		case <-r.Context().Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
 		w.Header().Set("Content-Type", "application/json")
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -168,10 +214,10 @@ models:
 	}
 
 	// 4. Omitted --deep under defaults.deep_improve_default=true runs Deep Improvement AND emits progress on stderr!
-	var defOut, defErr bytes.Buffer
+	var defOut bytes.Buffer
 	defCode := runProject(context.Background(), []string{
 		"improve", "-w", ws, "--sessions-dir", sessDir, "--config", cfgPath,
-	}, &defOut, &defErr)
+	}, &defOut, defErr)
 	if defCode != 0 {
 		t.Fatalf("default deep improve failed: code=%d err=%s", defCode, defErr.String())
 	}

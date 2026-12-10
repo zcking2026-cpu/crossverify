@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,24 +42,104 @@ func runPhase10Git(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
+var (
+	phase10GoGitSeedOnce sync.Once
+	phase10GoGitSeedDir  string
+	phase10GoGitSeedErr  error
+)
+
+func runPhase10SeedGit(dir string, args ...string) error {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git %v in %s failed: %w\n%s", args, dir, err, string(out))
+	}
+	return nil
+}
+
+func ensurePhase10GoGitSeed() (string, error) {
+	phase10GoGitSeedOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "crossverify-p10pub-seed-*")
+		if err != nil {
+			phase10GoGitSeedErr = fmt.Errorf("mkdirtemp phase10 seed: %w", err)
+			return
+		}
+		registerSeedTempDir(dir)
+
+		for _, args := range [][]string{
+			{"init", "-b", "main"},
+			{"config", "user.name", "CrossVerify Test"},
+			{"config", "user.email", "test@crossverify.local"},
+			{"config", "commit.gpgsign", "false"},
+			{"config", "gc.auto", "0"},
+			{"config", "maintenance.auto", "false"},
+		} {
+			if err := runPhase10SeedGit(dir, args...); err != nil {
+				phase10GoGitSeedErr = err
+				return
+			}
+		}
+
+		seedFiles := []struct {
+			rel     string
+			content string
+		}{
+			{"go.mod", "module example.com/p10pub\n\ngo 1.22\n"},
+			{"helper.go", "package p10pub\n\nfunc Value() int { return 1 }\n"},
+			{"app.go", "package p10pub\n\nfunc Compute() int { return Value() }\n"},
+			{"app_test.go", "package p10pub\n\nimport \"testing\"\n\nfunc TestCompute(t *testing.T) {\n\tif got := Compute(); got != 1 {\n\t\tt.Fatalf(\"got %d, want 1\", got)\n\t}\n}\n"},
+		}
+		for _, f := range seedFiles {
+			full := filepath.Join(dir, filepath.FromSlash(f.rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				phase10GoGitSeedErr = fmt.Errorf("mkdir %s: %w", full, err)
+				return
+			}
+			if err := os.WriteFile(full, []byte(f.content), 0o644); err != nil {
+				phase10GoGitSeedErr = fmt.Errorf("write %s: %w", full, err)
+				return
+			}
+		}
+
+		if err := runPhase10SeedGit(dir, "add", "."); err != nil {
+			phase10GoGitSeedErr = err
+			return
+		}
+		if err := runPhase10SeedGit(dir, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "initial commit"); err != nil {
+			phase10GoGitSeedErr = err
+			return
+		}
+		phase10GoGitSeedDir = dir
+	})
+	return phase10GoGitSeedDir, phase10GoGitSeedErr
+}
+
 func initPhase10GoGitRepo(t *testing.T, branch string) string {
 	t.Helper()
+	seedDir, err := ensurePhase10GoGitSeed()
+	if err != nil {
+		t.Fatalf("init phase10 seed git repo: %v", err)
+	}
 	dir := t.TempDir()
-	runPhase10Git(t, dir, "init", "-b", "main")
-	runPhase10Git(t, dir, "config", "user.name", "CrossVerify Test")
-	runPhase10Git(t, dir, "config", "user.email", "test@crossverify.local")
-	runPhase10Git(t, dir, "config", "commit.gpgsign", "false")
-
-	writePhase10PubFile(t, dir, "go.mod", "module example.com/p10pub\n\ngo 1.22\n")
-	writePhase10PubFile(t, dir, "helper.go", "package p10pub\n\nfunc Value() int { return 1 }\n")
-	writePhase10PubFile(t, dir, "app.go", "package p10pub\n\nfunc Compute() int { return Value() }\n")
-	writePhase10PubFile(t, dir, "app_test.go", "package p10pub\n\nimport \"testing\"\n\nfunc TestCompute(t *testing.T) {\n\tif got := Compute(); got != 1 {\n\t\tt.Fatalf(\"got %d, want 1\", got)\n\t}\n}\n")
-
-	runPhase10Git(t, dir, "add", ".")
-	runPhase10Git(t, dir, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "initial commit")
-
+	if err := copyDirTree(seedDir, dir); err != nil {
+		t.Fatalf("copy phase10 seed git repo: %v", err)
+	}
+	branch = strings.TrimSpace(branch)
 	if branch != "" && branch != "main" {
-		runPhase10Git(t, dir, "checkout", "-b", branch)
+		mainRefPath := filepath.Join(dir, ".git", "refs", "heads", "main")
+		if mainRef, rerr := os.ReadFile(mainRefPath); rerr == nil && len(bytes.TrimSpace(mainRef)) > 0 {
+			targetRefPath := filepath.Join(dir, ".git", "refs", "heads", filepath.FromSlash(branch))
+			if err := os.MkdirAll(filepath.Dir(targetRefPath), 0o755); err != nil {
+				t.Fatalf("mkdir branch ref %s: %v", branch, err)
+			}
+			if err := os.WriteFile(targetRefPath, mainRef, 0o644); err != nil {
+				t.Fatalf("write branch ref %s: %v", branch, err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/"+branch+"\n"), 0o644); err != nil {
+				t.Fatalf("write HEAD for branch %s: %v", branch, err)
+			}
+		} else {
+			runPhase10Git(t, dir, "checkout", "-b", branch)
+		}
 	}
 	return dir
 }
@@ -147,7 +229,54 @@ func newPhase10TestSandboxWrapper(t *testing.T, markerPath string) []string {
 	return []string{scriptPath, "{staging_dir}", "{staging_tmp}"}
 }
 
-func newPhase10PublishService(t *testing.T, repo string, gp config.GitPolicyConfig) (*Service, string) {
+func TestPhase10HelperVerify(t *testing.T) {
+	if os.Getenv("CROSSVERIFY_P10_PUBLISH_HELPER") != "1" {
+		return
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "getwd error: %v\n", err)
+		os.Exit(2)
+	}
+	if liveWS := os.Getenv("CROSSVERIFY_P10_PUBLISH_LIVE_WS"); liveWS != "" {
+		normLive, _ := filepath.EvalSymlinks(liveWS)
+		if normLive == "" {
+			normLive = filepath.Clean(liveWS)
+		}
+		normCWD, _ := filepath.EvalSymlinks(cwd)
+		if normCWD == "" {
+			normCWD = filepath.Clean(cwd)
+		}
+		if strings.EqualFold(normLive, normCWD) {
+			fmt.Fprintf(os.Stderr, "expected materialized staging dir, got live workspace %s\n", cwd)
+			os.Exit(3)
+		}
+	}
+	if os.Getenv("NO_PROXY") != "*" {
+		fmt.Fprintf(os.Stderr, "expected confined NO_PROXY=*, got %q\n", os.Getenv("NO_PROXY"))
+		os.Exit(4)
+	}
+	goMod, err := os.ReadFile(filepath.Join(cwd, "go.mod"))
+	if err != nil || !strings.Contains(string(goMod), "module example.com/p10pub") {
+		fmt.Fprintf(os.Stderr, "staged go.mod missing or invalid: err=%v\n", err)
+		os.Exit(5)
+	}
+	for _, name := range []string{"app.go", "helper.go"} {
+		raw, rerr := os.ReadFile(filepath.Join(cwd, name))
+		if rerr != nil || !strings.Contains(string(raw), "package p10pub") {
+			fmt.Fprintf(os.Stderr, "staged %s missing or invalid: err=%v\n", name, rerr)
+			os.Exit(6)
+		}
+	}
+	if _, serr := os.Stat(filepath.Join(cwd, ".crossverify_fail_verify")); serr == nil {
+		fmt.Fprintln(os.Stderr, "controlled staged failure marker .crossverify_fail_verify present")
+		os.Exit(7)
+	}
+	fmt.Fprintln(os.Stdout, "phase10 publish helper verify ok")
+	os.Exit(0)
+}
+
+func newPhase10PublishServiceWithCmd(t *testing.T, repo string, gp config.GitPolicyConfig, verifyCmd []string) (*Service, string) {
 	t.Helper()
 	sessDir := t.TempDir()
 	store, err := session.NewStore(sessDir)
@@ -162,7 +291,7 @@ func newPhase10PublishService(t *testing.T, repo string, gp config.GitPolicyConf
 		repo: {
 			VerifyCommands: map[string]types.VerifyCommand{
 				"go_test": {
-					Cmd:            []string{"go", "test", "./..."},
+					Cmd:            verifyCmd,
 					TimeoutSeconds: 60,
 					ExecutionSafe:  true,
 				},
@@ -171,6 +300,30 @@ func newPhase10PublishService(t *testing.T, repo string, gp config.GitPolicyConf
 	}
 	svc := New(cfg, store, engine.NewRegistry(), prompts.NewBuilder(""))
 	return svc, sessDir
+}
+
+func newPhase10PublishService(t *testing.T, repo string, gp config.GitPolicyConfig) (*Service, string) {
+	t.Helper()
+	return newPhase10PublishServiceWithCmd(t, repo, gp, []string{"go", "test", "./..."})
+}
+
+func newPhase10PublishServiceWithHelper(t *testing.T, repo string, gp config.GitPolicyConfig) (*Service, string) {
+	t.Helper()
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("CROSSVERIFY_P10_PUBLISH_HELPER", "1")
+	t.Setenv("CROSSVERIFY_P10_PUBLISH_LIVE_WS", repo)
+	existingGoRace := strings.TrimSpace(os.Getenv("GORACE"))
+	if !strings.Contains(existingGoRace, "atexit_sleep_ms=") {
+		if existingGoRace == "" {
+			t.Setenv("GORACE", "atexit_sleep_ms=0")
+		} else {
+			t.Setenv("GORACE", existingGoRace+" atexit_sleep_ms=0")
+		}
+	}
+	return newPhase10PublishServiceWithCmd(t, repo, gp, []string{exePath, "-test.run", "^TestPhase10HelperVerify$"})
 }
 
 func TestPhase10PublishMaterializedTreeValidation_F008(t *testing.T) {
@@ -277,7 +430,7 @@ func TestPhase10PublishStrictIsolatedIndexGate_F017(t *testing.T) {
 	t.Setenv("CROSSVERIFY_PROTECTED_BRANCHES", "")
 
 	repo := initPhase10GoGitRepo(t, "feat/f017")
-	svc, sessDir := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	svc, sessDir := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                      config.GitPolicyModeStrict,
 		AutoCommitFeatureBranches: true,
 		AllowedBranchPatterns:     []string{"feat/*"},
@@ -387,7 +540,7 @@ func TestPhase10PublishLiveIndexReconciliation_F015(t *testing.T) {
 	runPhase10Git(t, repo, "add", "script.sh", "unrelated.go")
 	runPhase10Git(t, repo, "commit", "-m", "add script and unrelated")
 
-	svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                      config.GitPolicyModeProtected,
 		AutoCommitFeatureBranches: true,
 		AllowedBranchPatterns:     []string{"feat/*"},
@@ -471,7 +624,7 @@ func TestPhase10PublishSingleRefPushAndProtectedRef_F009(t *testing.T) {
 	writePhase10PubFile(t, repo, "app.go", "package p10pub\n\n// f009 change\nfunc Compute() int { return Value() }\n")
 
 	// 1. Default opt-out fails closed.
-	defaultSvc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	defaultSvc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode: config.GitPolicyModeProtected,
 	})
 	if _, err := defaultSvc.PublishFeatureBranch(context.Background(), PublishFeatureBranchRequest{
@@ -483,7 +636,7 @@ func TestPhase10PublishSingleRefPushAndProtectedRef_F009(t *testing.T) {
 	}
 
 	// 2. Enabled single-ref push MUST push ONLY refs/heads/feat/f009 and NOT push tag v9.9.9!
-	svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                      config.GitPolicyModeProtected,
 		AutoCommitFeatureBranches: true,
 		AutoPushFeatureBranches:   true,
@@ -539,7 +692,7 @@ func TestPhase10PublishSingleRefPushAndProtectedRef_F009(t *testing.T) {
 	}
 
 	// 3. Local feature branch targeting refs/heads/main MUST fail closed EVEN IN ADVISORY MODE!
-	advSvc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	advSvc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                      config.GitPolicyModeAdvisory,
 		AutoCommitFeatureBranches: true,
 		AutoPushFeatureBranches:   true,
@@ -1353,7 +1506,7 @@ func TestPhase10PublishPreVerifiedReconcileAndPostRefFailure_Batch3_F003(t *test
 	//      MUST fail BEFORE moving HEAD and preserve staged "item" intact!
 	t.Run("ancestor_conflict_aborts_before_head_move", func(t *testing.T) {
 		repo := initPhase10GoGitRepo(t, "feat/f003-anc")
-		svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+		svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 			Mode:                      config.GitPolicyModeProtected,
 			AutoCommitFeatureBranches: true,
 			AllowedBranchPatterns:     []string{"feat/*"},
@@ -1402,7 +1555,7 @@ func TestPhase10PublishPreVerifiedReconcileAndPostRefFailure_Batch3_F003(t *test
 		runPhase10Git(t, repo, "add", "dir/kept.go")
 		runPhase10Git(t, repo, "commit", "-m", "add dir/kept.go")
 
-		svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+		svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 			Mode:                      config.GitPolicyModeProtected,
 			AutoCommitFeatureBranches: true,
 			AllowedBranchPatterns:     []string{"feat/*"},
@@ -1438,7 +1591,7 @@ func TestPhase10PublishPreVerifiedReconcileAndPostRefFailure_Batch3_F003(t *test
 	//      MUST fail BEFORE moving HEAD and preserve staged "dir/kept.go" intact!
 	t.Run("descendant_conflict_aborts_before_head_move", func(t *testing.T) {
 		repo := initPhase10GoGitRepo(t, "feat/f003-desc")
-		svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+		svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 			Mode:                      config.GitPolicyModeProtected,
 			AutoCommitFeatureBranches: true,
 			AllowedBranchPatterns:     []string{"feat/*"},
@@ -1484,7 +1637,7 @@ func TestPhase10PublishPreVerifiedReconcileAndPostRefFailure_Batch3_F003(t *test
 		if err != nil {
 			t.Fatalf("WorkspaceIdentity: %v", err)
 		}
-		svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+		svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 			Mode:                      config.GitPolicyModeProtected,
 			AutoCommitFeatureBranches: true,
 			AllowedBranchPatterns:     []string{"feat/*"},
@@ -1540,7 +1693,7 @@ func TestPhase10PublishPreVerifiedReconcileAndPostRefFailure_Batch3_F003(t *test
 		if err != nil {
 			t.Fatalf("WorkspaceIdentity: %v", err)
 		}
-		svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+		svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 			Mode:                      config.GitPolicyModeProtected,
 			AutoCommitFeatureBranches: true,
 			AllowedBranchPatterns:     []string{"feat/*"},
@@ -1638,7 +1791,7 @@ func TestPhase10PublishPreVerifiedReconcileAndPostRefFailure_Batch3_F003(t *test
 		missingBareRemote := filepath.Join(t.TempDir(), "does-not-exist.git")
 		runPhase10Git(t, repo, "remote", "add", "origin", missingBareRemote)
 
-		svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+		svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 			Mode:                      config.GitPolicyModeProtected,
 			AutoCommitFeatureBranches: true,
 			AutoPushFeatureBranches:   true,
@@ -1689,7 +1842,7 @@ func TestPhase10WorkflowStatusReceiptFreshnessConservative_Batch3_F006(t *testin
 	if err != nil {
 		t.Fatalf("WorkspaceIdentity: %v", err)
 	}
-	svc, sessDir := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	svc, sessDir := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                      config.GitPolicyModeProtected,
 		AutoCommitFeatureBranches: true,
 		AllowedBranchPatterns:     []string{"feat/*"},
@@ -1866,7 +2019,7 @@ func TestPhase10PublishDisablesSubmodulePushRecursion_Batch3_F008(t *testing.T) 
 
 	writePhase10PubFile(t, repo, "app.go", "package p10pub\n\n// f008 superproject edit\nfunc Compute() int { return Value() }\n")
 
-	svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                      config.GitPolicyModeProtected,
 		AutoCommitFeatureBranches: true,
 		AutoPushFeatureBranches:   true,
@@ -1973,7 +2126,7 @@ func TestPhase10PublishBranchSwitchDuringValidationAbortsCleanly_Batch3_F009(t *
 		wrapperCmd = []string{scriptPath, "{staging_dir}", "{staging_tmp}"}
 	}
 
-	svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                      config.GitPolicyModeProtected,
 		AutoCommitFeatureBranches: true,
 		AllowedBranchPatterns:     []string{"feat/*"},
@@ -2023,7 +2176,7 @@ func TestPhase10PublishBranchSwitchDuringValidationAbortsCleanly_Batch3_F009(t *
 		runPhase10Git(t, repo, "remote", "add", "origin", bareOrigin)
 		liveBefore := runPhase10Git(t, repo, "ls-files", "--stage")
 
-		svcPush, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+		svcPush, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 			Mode:                      config.GitPolicyModeProtected,
 			AutoCommitFeatureBranches: false,
 			AutoPushFeatureBranches:   true,
@@ -2076,7 +2229,7 @@ func TestPhase10PublishPushOnlyPersistErrorReturnsPopulatedResult_F003(t *testin
 	runPhase10Git(t, bareOrigin, "init", "--bare")
 	runPhase10Git(t, repo, "remote", "add", "origin", bareOrigin)
 
-	svc, _ := newPhase10PublishService(t, repo, config.GitPolicyConfig{
+	svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
 		Mode:                    config.GitPolicyModeProtected,
 		AutoPushFeatureBranches: true,
 		AllowedRemoteNames:      []string{"origin"},
@@ -2118,5 +2271,33 @@ func TestPhase10PublishPushOnlyPersistErrorReturnsPopulatedResult_F003(t *testin
 	}
 	if res == nil || !res.Pushed || res.CommitSHA == "" {
 		t.Fatalf("F-003: expected populated result with Pushed=true & CommitSHA alongside persistence error, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestPhase10PublishHelperVerifyFailsOnMarker(t *testing.T) {
+	t.Setenv("CROSSVERIFY_HOOK_MODE", "")
+	t.Setenv("CROSSVERIFY_STRICT_COMMIT_GATE", "")
+	t.Setenv("CROSSVERIFY_PROTECTED_BRANCHES", "")
+
+	repo := initPhase10GoGitRepo(t, "feat/helper-marker-fail")
+	svc, _ := newPhase10PublishServiceWithHelper(t, repo, config.GitPolicyConfig{
+		Mode:                      config.GitPolicyModeProtected,
+		AutoCommitFeatureBranches: true,
+		AllowedBranchPatterns:     []string{"feat/*"},
+	})
+	_, wsHash, err := config.WorkspaceIdentity(repo)
+	if err != nil {
+		t.Fatalf("WorkspaceIdentity: %v", err)
+	}
+	writePhase10PubFile(t, repo, ".crossverify_fail_verify", "fail\n")
+
+	if _, err := svc.ValidateProspectiveTree(context.Background(), ValidateProspectiveTreeRequest{
+		WorkspacePath: repo,
+		Paths:         []string{".crossverify_fail_verify"},
+	}); err == nil || (!strings.Contains(err.Error(), "exit 7") && !strings.Contains(err.Error(), "exit status 7") && !strings.Contains(err.Error(), ".crossverify_fail_verify")) {
+		t.Fatalf("expected failure marker error (exit 7 / .crossverify_fail_verify), got: %v", err)
+	}
+	if rec, lerr := svc.PublicationStore().LoadValidationReceiptArtifactFree(wsHash); !errors.Is(lerr, os.ErrNotExist) || rec != nil {
+		t.Fatalf("failed marker validation must not persist receipt: rec=%+v err=%v", rec, lerr)
 	}
 }

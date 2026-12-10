@@ -17,6 +17,7 @@ import (
 )
 
 func TestPhase7LegacyV1SavedGraphUpgradesOnBothOrchestratorEntryPoints(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "web"), 0o755); err != nil {
 		t.Fatalf("mkdir web: %v", err)
@@ -105,6 +106,7 @@ func TestPhase7LegacyV1SavedGraphUpgradesOnBothOrchestratorEntryPoints(t *testin
 }
 
 func TestPhase7ResolutionManifestDriftDetectedInBothAutoLoadPaths(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()

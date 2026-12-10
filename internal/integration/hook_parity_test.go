@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,34 +40,173 @@ type parityEnv struct {
 	normGitDir string
 }
 
+var (
+	paritySeedOnce      sync.Once
+	paritySeedDir       string
+	paritySeedBareDir   string
+	paritySeedRepoDir   string
+	paritySeedErr       error
+	parityAuthSeedOnce  sync.Once
+	parityAuthSeedBytes []byte
+	parityAuthSeedErr   error
+)
+
+func ensureParitySeedRepos(t *testing.T) (bareDir, repoDir string) {
+	t.Helper()
+	paritySeedOnce.Do(func() {
+		root, err := os.MkdirTemp("", "crossverify-parity-seed-*")
+		if err != nil {
+			paritySeedErr = fmt.Errorf("mkdirtemp parity seed: %w", err)
+			return
+		}
+		paritySeedDir = root
+		seedBare := filepath.Join(root, "remote.git")
+		seedRepo := filepath.Join(root, "repo")
+		seedSess := filepath.Join(root, "sessions")
+		for _, d := range []string{seedBare, seedRepo, seedSess} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				paritySeedErr = fmt.Errorf("mkdir %s: %w", d, err)
+				return
+			}
+		}
+		gitSteps := [][]string{
+			{seedBare, "init", "--bare"},
+			{seedRepo, "init", "-b", "main"},
+			{seedRepo, "config", "user.name", "Parity Tester"},
+			{seedRepo, "config", "user.email", "parity@example.com"},
+			{seedRepo, "remote", "add", "origin", seedBare},
+		}
+		for _, step := range gitSteps {
+			if out, err := runGitCmd(step[0], seedSess, nil, step[1:]...); err != nil {
+				paritySeedErr = fmt.Errorf("seed git %v failed: %w\n%s", step[1:], err, out)
+				return
+			}
+		}
+		appPath := filepath.Join(seedRepo, "app.go")
+		if err := os.WriteFile(appPath, []byte("package app\nfunc Base() int { return 1 }\n"), 0o600); err != nil {
+			paritySeedErr = fmt.Errorf("write seed app.go: %w", err)
+			return
+		}
+		for _, step := range [][]string{
+			{seedRepo, "add", "app.go"},
+			{seedRepo, "commit", "-m", "base"},
+		} {
+			if out, err := runGitCmd(step[0], seedSess, nil, step[1:]...); err != nil {
+				paritySeedErr = fmt.Errorf("seed git %v failed: %w\n%s", step[1:], err, out)
+				return
+			}
+		}
+		// Remove unused git *.sample hook templates from the seed repos so each
+		// per-test copy avoids ~26 unnecessary file writes and cleanup ops.
+		for _, hooksDir := range []string{filepath.Join(seedBare, "hooks"), filepath.Join(seedRepo, ".git", "hooks")} {
+			entries, rerr := os.ReadDir(hooksDir)
+			if rerr != nil {
+				continue
+			}
+			for _, ent := range entries {
+				if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".sample") {
+					_ = os.Remove(filepath.Join(hooksDir, ent.Name()))
+				}
+			}
+		}
+		paritySeedBareDir = seedBare
+		paritySeedRepoDir = seedRepo
+	})
+	if paritySeedErr != nil {
+		t.Fatalf("%v", paritySeedErr)
+	}
+	return paritySeedBareDir, paritySeedRepoDir
+}
+
+func ensureParitySeedOverrideAuth(t *testing.T) []byte {
+	t.Helper()
+	parityAuthSeedOnce.Do(func() {
+		tmpDir, err := os.MkdirTemp("", "crossverify-parity-auth-*")
+		if err != nil {
+			parityAuthSeedErr = fmt.Errorf("mkdirtemp parity auth seed: %w", err)
+			return
+		}
+		defer os.RemoveAll(tmpDir)
+		seedAuthPath := filepath.Join(tmpDir, "override_auth.json")
+		if err := session.InitHumanOverrideAuth(seedAuthPath, "parity-passphrase-1", time.Now().UTC().Truncate(time.Second)); err != nil {
+			parityAuthSeedErr = fmt.Errorf("seed InitHumanOverrideAuth: %w", err)
+			return
+		}
+		raw, err := os.ReadFile(seedAuthPath)
+		if err != nil {
+			parityAuthSeedErr = fmt.Errorf("read seed override_auth.json: %w", err)
+			return
+		}
+		parityAuthSeedBytes = raw
+	})
+	if parityAuthSeedErr != nil {
+		t.Fatalf("%v", parityAuthSeedErr)
+	}
+	return parityAuthSeedBytes
+}
+
+func copyDirRecursive(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := dst
+		if rel != "." {
+			target = filepath.Join(dst, rel)
+		}
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(linkTarget, target)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		// Ensure owner-writable bit so copied git objects remain removable on all OSes
+		// while preserving 0600 on source files and 0755 on executable files.
+		perm := info.Mode().Perm() | 0o200
+		return os.WriteFile(target, data, perm)
+	})
+}
+
 func newParityEnv(t *testing.T, withOverrideAuth bool) *parityEnv {
 	t.Helper()
 	testBin, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
+	seedBareDir, seedRepoDir := ensureParitySeedRepos(t)
+
 	root := t.TempDir()
 	bareDir := filepath.Join(root, "remote.git")
 	repoDir := filepath.Join(root, "repo")
 	sessDir := filepath.Join(root, "sessions")
 	authPath := filepath.Join(root, "override_auth.json")
-	for _, d := range []string{bareDir, repoDir, sessDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
-		}
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", sessDir, err)
 	}
-	mustGit(t, bareDir, sessDir, nil, "init", "--bare")
-	mustGit(t, repoDir, sessDir, nil, "init", "-b", "main")
-	mustGit(t, repoDir, sessDir, nil, "config", "user.name", "Parity Tester")
-	mustGit(t, repoDir, sessDir, nil, "config", "user.email", "parity@example.com")
-	mustGit(t, repoDir, sessDir, nil, "remote", "add", "origin", bareDir)
-
-	appPath := filepath.Join(repoDir, "app.go")
-	if err := os.WriteFile(appPath, []byte("package app\nfunc Base() int { return 1 }\n"), 0o600); err != nil {
-		t.Fatalf("write app.go: %v", err)
+	if err := copyDirRecursive(seedBareDir, bareDir); err != nil {
+		t.Fatalf("copy seed bare repo: %v", err)
 	}
-	mustGit(t, repoDir, sessDir, nil, "add", "app.go")
-	mustGit(t, repoDir, sessDir, nil, "commit", "-m", "base")
+	if err := copyDirRecursive(seedRepoDir, repoDir); err != nil {
+		t.Fatalf("copy seed work repo: %v", err)
+	}
+	// Explicitly rebind private origin remote so pushes never touch any shared seed remote.
+	mustGit(t, repoDir, sessDir, nil, "remote", "set-url", "origin", bareDir)
 
 	installHelperGitHooks(t, filepath.Join(repoDir, ".git", "hooks"), testBin, authPath)
 
@@ -74,8 +215,9 @@ func newParityEnv(t *testing.T, withOverrideAuth bool) *parityEnv {
 		t.Fatalf("NewStore: %v", err)
 	}
 	if withOverrideAuth {
-		if err := session.InitHumanOverrideAuth(authPath, "parity-passphrase-1", time.Now().UTC().Truncate(time.Second)); err != nil {
-			t.Fatalf("InitHumanOverrideAuth: %v", err)
+		seedAuth := ensureParitySeedOverrideAuth(t)
+		if err := os.WriteFile(authPath, seedAuth, 0o600); err != nil {
+			t.Fatalf("write private override_auth.json: %v", err)
 		}
 	}
 	normRepo, err := config.NormalizeWorkspacePath(repoDir)

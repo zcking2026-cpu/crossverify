@@ -26,6 +26,7 @@ func sha256HexString(s string) string {
 }
 
 func TestComputeWorkspaceFingerprintV2GitDirtyStagedUntrackedDeletedSensitivity(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	runGitTestCmd(t, repo, "init", "-b", "main")
 	runGitTestCmd(t, repo, "config", "user.name", "test")
@@ -190,6 +191,10 @@ func TestComputeWorkspaceFingerprintV2GitDirtyStagedUntrackedDeletedSensitivity(
 }
 
 func TestComputeWorkspaceFingerprintV2LargeGitRepo5100FilesOver100MiB(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy 5100-file/105MiB scale test in -short mode; covered by linux-full & ci-full")
+	}
+	t.Parallel()
 	startTotal := time.Now()
 	repo := t.TempDir()
 	runGitTestCmd(t, repo, "init", "-b", "main")
@@ -325,6 +330,7 @@ func TestComputeWorkspaceFingerprintV2LargeGitRepo5100FilesOver100MiB(t *testing
 }
 
 func TestComputeWorkspaceFingerprintV2NonGitStreamingAndExcludeSensitive(t *testing.T) {
+	t.Parallel()
 	t.Run("non_git_over_2100_files_exceeds_v1_limit", func(t *testing.T) {
 		ws := t.TempDir()
 		const totalFiles = 2150
@@ -733,6 +739,7 @@ func runGitTestOutput(t *testing.T, dir string, args ...string) string {
 }
 
 func TestComputeWorkspaceFileSnapshotV2SubmoduleMetadataSeparation(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	subRepo := filepath.Join(parent, "sub_upstream")
 	mainRepo := filepath.Join(parent, "main_repo")
@@ -837,6 +844,7 @@ func TestComputeWorkspaceFileSnapshotV2SubmoduleMetadataSeparation(t *testing.T)
 }
 
 func TestComputeWorkspaceFileSnapshotV2SparseCheckoutMetadataSeparation(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	runGitTestCmd(t, repo, "init", "-b", "main")
 	runGitTestCmd(t, repo, "config", "user.name", "test")
@@ -926,6 +934,7 @@ func TestComputeWorkspaceFileSnapshotV2SparseCheckoutMetadataSeparation(t *testi
 }
 
 func TestComputeWorkspaceFileSnapshotV2GitSymlinkMetadataSeparation(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	runGitTestCmd(t, repo, "init", "-b", "main")
 	runGitTestCmd(t, repo, "config", "user.name", "test")

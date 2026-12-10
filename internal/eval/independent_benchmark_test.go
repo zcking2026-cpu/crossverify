@@ -17,6 +17,9 @@ import (
 )
 
 func TestIndependentRealWorldIntelligenceBenchmark(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
@@ -488,7 +491,8 @@ func TestIndependentPropagatesLiveGoError(t *testing.T) {
 	// 1. A directory that is NOT a Go module (no go.mod) is cleanly skipped (10 fixture projects:
 	// 5 curated synthetic + 5 pinned external MIT/BSD OSS slices, no error, and neither internal Go slice).
 	emptyLive := t.TempDir()
-	report, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, emptyLive)
+	fastIndOpts := IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true}
+	report, err := RunIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, emptyLive, fastIndOpts)
 	if err != nil {
 		t.Fatalf("expected non-Go liveRepoDir to skip cleanly, got err=%v", err)
 	}
@@ -541,7 +545,7 @@ func TestIndependentPropagatesLiveGoError(t *testing.T) {
 		t.Fatalf("write corrupt pathutil file: %v", err)
 	}
 
-	if _, err := RunIndependentIntelligenceBenchmark(context.Background(), indDir, brokenLive); err == nil {
+	if _, err := RunIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, brokenLive, fastIndOpts); err == nil {
 		t.Fatalf("expected error when live production codebase evaluation fails, got nil")
 	} else if !strings.Contains(err.Error(), "live production codebase") {
 		t.Fatalf("expected live production codebase error context, got %v", err)

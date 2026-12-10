@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,17 +19,32 @@ import (
 	"crossverify/internal/types"
 )
 
-func TestPhase8BusinessWorkflowAccuracySuiteAndExternalOSS(t *testing.T) {
+var (
+	sharedWorkflowAccuracyOnce sync.Once
+	sharedWorkflowAccuracyRep  *BusinessWorkflowAccuracyReport
+	sharedWorkflowAccuracyErr  error
+)
+
+// sharedWorkflowAccuracyReport caches the standalone workflow accuracy suite across
+// read-only workflow accuracy tests without initializing Phase 5 or CodingTaskQuality.
+func sharedWorkflowAccuracyReport(t *testing.T) *BusinessWorkflowAccuracyReport {
+	t.Helper()
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 	indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
-
-	rep, err := RunBusinessWorkflowAccuracyBenchmark(indDir)
-	if err != nil {
-		t.Fatalf("RunBusinessWorkflowAccuracyBenchmark: %v", err)
+	sharedWorkflowAccuracyOnce.Do(func() {
+		sharedWorkflowAccuracyRep, sharedWorkflowAccuracyErr = RunWorkflowAccuracySuite(indDir)
+	})
+	if sharedWorkflowAccuracyErr != nil {
+		t.Fatalf("RunWorkflowAccuracySuite: %v", sharedWorkflowAccuracyErr)
 	}
+	return sharedWorkflowAccuracyRep
+}
+
+func TestPhase8BusinessWorkflowAccuracySuiteAndExternalOSS(t *testing.T) {
+	rep := sharedWorkflowAccuracyReport(t)
 	if rep == nil {
 		t.Fatal("expected non-nil BusinessWorkflowAccuracyReport")
 	}
@@ -377,7 +393,7 @@ func TestPhase8ThreeArmComparisonStrictQualificationAndIntersections(t *testing.
 			},
 		}
 
-		rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), filepath.Join(tmpRoot, "ind"), "", cfg, 5.0)
+		rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), filepath.Join(tmpRoot, "ind"), "", cfg, 5.0, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 		if err != nil {
 			t.Fatalf("RunLiveIndependentIntelligenceBenchmark (3-arm): %v", err)
 		}
@@ -454,7 +470,7 @@ func TestPhase8ThreeArmComparisonStrictQualificationAndIntersections(t *testing.
 			{Alias: "m-openai", Family: "openai", Provider: "mock", Model: "gpt-secondary-fail", Pricing: &types.ModelPricing{InputPer1M: 1, OutputPer1M: 1, FixedPerCallUSD: 0.01}},
 		}
 
-		rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), filepath.Join(tmpRoot, "ind"), "", cfg, 5.0)
+		rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), filepath.Join(tmpRoot, "ind"), "", cfg, 5.0, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 		if err != nil {
 			t.Fatalf("RunLiveIndependentIntelligenceBenchmark degraded test: %v", err)
 		}
@@ -481,7 +497,7 @@ func TestPhase8ThreeArmComparisonStrictQualificationAndIntersections(t *testing.
 			{Alias: "m-oai-1", Family: "openai", Provider: "mock", Model: "gpt-1", Pricing: &types.ModelPricing{InputPer1M: 1, OutputPer1M: 1, FixedPerCallUSD: 0.01}},
 			{Alias: "m-oai-2", Family: "codex", Provider: "mock", Model: "gpt-2", Pricing: &types.ModelPricing{InputPer1M: 1, OutputPer1M: 1, FixedPerCallUSD: 0.01}},
 		}
-		repSame, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), filepath.Join(tmpRoot, "ind"), "", cfgSame, 5.0)
+		repSame, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), filepath.Join(tmpRoot, "ind"), "", cfgSame, 5.0, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 		if err != nil {
 			t.Fatalf("RunLiveIndependentIntelligenceBenchmark same-family test: %v", err)
 		}
@@ -1012,6 +1028,9 @@ func TestPhase8AntiFabricationHumanEvaluationHarness(t *testing.T) {
 }
 
 func TestPhase8IndependentReportNewMetricsAndAntiFabricationDisclosures(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
 	report := sharedPhase7IndependentReport(t)
 	if len(report.Projects) != 12 {
 		t.Fatalf("expected 12 independent projects, got %d", len(report.Projects))

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -228,10 +229,75 @@ func loadSingleFixture(name, archDir string) (BenchmarkFixture, error) {
 	}, nil
 }
 
+// evalSem is a bounded leaf-only semaphore shared across offline benchmark workers.
+// Coordinators NEVER hold a permit while waiting on child goroutines so nested
+// deadlocks are structurally impossible.
+type evalSem chan struct{}
+
+func newEvalSem() evalSem {
+	n := runtime.NumCPU()
+	if n < 2 {
+		n = 2
+	}
+	if n > 4 {
+		n = 4
+	}
+	return make(evalSem, n)
+}
+
+func (s evalSem) acquire(ctx context.Context) error {
+	if s == nil {
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s <- struct{}{}:
+		return nil
+	}
+}
+
+func (s evalSem) release() {
+	if s == nil {
+		return
+	}
+	<-s
+}
+
+// selectDeterministicError picks the lowest-index root-cause error from a parallel
+// worker error slice. When the parent context was not cancelled, cancellation
+// casualties caused by sibling cancel() calls are skipped in favor of real errors.
+func selectDeterministicError(parentCtx context.Context, errs []error) error {
+	parentCanceled := parentCtx != nil && parentCtx.Err() != nil
+	var fallback error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if fallback == nil {
+			fallback = err
+		}
+		if !parentCanceled && errors.Is(err, context.Canceled) {
+			continue
+		}
+		return err
+	}
+	return fallback
+}
+
 // RunDeterministicReplayBenchmark executes Config A, Config B, and Config C across
 // all curated archetype fixtures using isolated temp Git repositories and real
 // orchestrator.Service workflows backed by a deterministic fixture-driven engine.
 func RunDeterministicReplayBenchmark(ctx context.Context, benchmarksDir string) (BenchmarkReport, error) {
+	return runDeterministicReplayWithSem(ctx, benchmarksDir, newEvalSem())
+}
+
+// runDeterministicReplayWithSem coordinates the 7 archetype workers without holding
+// a semaphore permit itself; each archetype leaf acquires 1 permit from sem.
+func runDeterministicReplayWithSem(ctx context.Context, benchmarksDir string, sem evalSem) (BenchmarkReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -240,35 +306,60 @@ func RunDeterministicReplayBenchmark(ctx context.Context, benchmarksDir string) 
 		return BenchmarkReport{}, err
 	}
 
-	var (
-		perArch []ArchetypeComparison
-		allA    []ConfigRunMetrics
-		allB    []ConfigRunMetrics
-		allC    []ConfigRunMetrics
-	)
+	n := len(fixtures)
+	perArch := make([]ArchetypeComparison, n)
+	allA := make([]ConfigRunMetrics, n)
+	allB := make([]ConfigRunMetrics, n)
+	allC := make([]ConfigRunMetrics, n)
+	errs := make([]error, n)
 
-	for _, fix := range fixtures {
-		mA := runConfigA(fix)
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-		mB, err := runConfigB(ctx, fix)
-		if err != nil {
-			return BenchmarkReport{}, fmt.Errorf("archetype %s config B: %w", fix.Archetype, err)
-		}
+	var wg sync.WaitGroup
+	for i, fix := range fixtures {
+		wg.Add(1)
+		go func(idx int, f BenchmarkFixture) {
+			defer wg.Done()
+			if aerr := sem.acquire(childCtx); aerr != nil {
+				errs[idx] = aerr
+				return
+			}
+			defer sem.release()
 
-		mC, err := runConfigC(ctx, fix)
-		if err != nil {
-			return BenchmarkReport{}, fmt.Errorf("archetype %s config C: %w", fix.Archetype, err)
-		}
+			mA := runConfigA(f)
 
-		perArch = append(perArch, ArchetypeComparison{
-			Archetype: fix.Archetype,
-			ConfigA:   mA,
-			ConfigB:   mB,
-			ConfigC:   mC,
-		})
-		allA = append(allA, mA)
-		allB = append(allB, mB)
-		allC = append(allC, mC)
+			// Use childCtx only to stop admission of queued leaves; admitted audits run under
+			// caller ctx so their deferred workspace cleanup never races a detached background run.
+			mB, berr := runConfigB(ctx, f)
+			if berr != nil {
+				errs[idx] = fmt.Errorf("archetype %s config B: %w", f.Archetype, berr)
+				cancel()
+				return
+			}
+
+			mC, cerr := runConfigC(ctx, f)
+			if cerr != nil {
+				errs[idx] = fmt.Errorf("archetype %s config C: %w", f.Archetype, cerr)
+				cancel()
+				return
+			}
+
+			perArch[idx] = ArchetypeComparison{
+				Archetype: f.Archetype,
+				ConfigA:   mA,
+				ConfigB:   mB,
+				ConfigC:   mC,
+			}
+			allA[idx] = mA
+			allB[idx] = mB
+			allC[idx] = mC
+		}(i, fix)
+	}
+	wg.Wait()
+
+	if firstErr := selectDeterministicError(ctx, errs); firstErr != nil {
+		return BenchmarkReport{}, firstErr
 	}
 
 	report := BenchmarkReport{

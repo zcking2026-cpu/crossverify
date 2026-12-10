@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -20,30 +19,19 @@ import (
 	"crossverify/internal/types"
 )
 
-var (
-	phase7IndReportOnce sync.Once
-	phase7IndReport     *IndependentIntelligenceReport
-	phase7IndReportErr  error
-)
-
 func sharedPhase7IndependentReport(t *testing.T) *IndependentIntelligenceReport {
 	t.Helper()
-	phase7IndReportOnce.Do(func() {
-		repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
-		if err != nil {
-			phase7IndReportErr = err
-			return
-		}
-		indDir := filepath.Join(repoRoot, "testdata", "benchmarks_independent")
-		phase7IndReport, phase7IndReportErr = RunIndependentIntelligenceBenchmark(context.Background(), indDir, repoRoot)
-	})
-	if phase7IndReportErr != nil {
-		t.Fatalf("RunIndependentIntelligenceBenchmark: %v", phase7IndReportErr)
+	p5 := sharedPhase5Report(t)
+	if p5 == nil || p5.Independent == nil {
+		t.Fatalf("sharedPhase5Report returned nil Independent report")
 	}
-	return phase7IndReport
+	return p5.Independent
 }
 
 func TestPhase7ExternalOSSSlicesCrossLanguageAndZeroDenominatorRule(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
 	report := sharedPhase7IndependentReport(t)
 	if len(report.Projects) != 12 {
 		t.Fatalf("expected 12 independent projects (5 synthetic + 5 external MIT/BSD OSS + 2 live internal Go), got %d", len(report.Projects))
@@ -243,7 +231,7 @@ func TestPhase7LiveBenchmarkSuiteBudgetCeilingAndPairedDelta(t *testing.T) {
 	// Budget cap $0.085 admits slice 1 (bound ~$0.046..$0.055 <= $0.085, actual ~$0.04075)
 	// and MUST stop fail-closed before slice 2 (remaining ~$0.044 < worst-case bound)!
 	budgetCap := 0.085
-	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, budgetCap)
+	rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", cfg, budgetCap, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err != nil {
 		t.Fatalf("RunLiveIndependentIntelligenceBenchmark: %v", err)
 	}
@@ -344,7 +332,7 @@ func TestPhase7LiveBenchmarkFailsClosedWhenAllModelCallsFail(t *testing.T) {
 		},
 	}
 
-	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 5.0)
+	rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", cfg, 5.0, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err == nil {
 		t.Fatalf("expected non-nil error when every live model attempt fails with HTTP 500, got nil (report=%+v)", rep)
 	}
@@ -439,7 +427,7 @@ func TestPhase7LiveBenchmarkPairedPerspectiveParity(t *testing.T) {
 		},
 	}
 
-	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 1.0)
+	rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", cfg, 1.0, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err != nil {
 		t.Fatalf("RunLiveIndependentIntelligenceBenchmark: %v", err)
 	}
@@ -569,7 +557,7 @@ func TestPhase7LiveBenchmarkProviderBillingBoundViolation(t *testing.T) {
 		},
 	}
 
-	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 0.50)
+	rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", cfg, 0.50, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err != nil {
 		t.Fatalf("expected structured provider_billing_bound_violated report without error, got err=%v", err)
 	}
@@ -602,6 +590,9 @@ func TestPhase7LiveBenchmarkProviderBillingBoundViolation(t *testing.T) {
 }
 
 func TestPhase7DisjointCohortsApplicabilityAndDisclosures(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
 	report := sharedPhase7IndependentReport(t)
 
 	if report.CuratedFixtures == nil || report.ExternalRepos == nil || report.LiveInternalRepos == nil {
@@ -1107,7 +1098,7 @@ func TestPhase7LiveBenchmarkRequestCapDenialContinuesUnderSuiteBudgetF005(t *tes
 	}
 
 	suiteBudgetCap := 1.00
-	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, suiteBudgetCap)
+	rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", cfg, suiteBudgetCap, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err != nil {
 		t.Fatalf("expected live benchmark to continue past per-request denial on p1 and succeed on p2, got err=%v", err)
 	}
@@ -1208,7 +1199,7 @@ func TestPhase7LiveBenchmarkAllRequestCapDeniedFailsClosedWithDiagnosticF005(t *
 		},
 	}
 
-	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, 5.00)
+	rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", cfg, 5.00, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err == nil {
 		t.Fatalf("expected fail-closed error when every project is denied by per-request cap, got nil (report=%+v)", rep)
 	}
@@ -1390,7 +1381,7 @@ func TestPhase7LiveBenchmarkOversizedFirstProjectContinuesToAffordableSecondF002
 	}
 
 	suiteBudgetCap := 0.20
-	rep, err := RunLiveIndependentIntelligenceBenchmark(context.Background(), indDir, "", cfg, suiteBudgetCap)
+	rep, err := RunLiveIndependentIntelligenceBenchmarkWithOptions(context.Background(), indDir, "", cfg, suiteBudgetCap, IndependentBenchmarkOptions{SkipWorkflowAccuracy: true, SkipCodingTaskQuality: true})
 	if err != nil {
 		t.Fatalf("expected live benchmark to deny oversized p1 via request cap and continue to affordable p2, got err=%v", err)
 	}

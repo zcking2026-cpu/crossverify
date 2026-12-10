@@ -27,6 +27,7 @@ import (
 )
 
 func TestV11OptionSelectionReadOnlyCandidateHashAndRemovedOptionArchive(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "design.md"), []byte("# Options v1\nOption A vs B"), 0o600)
 	_ = os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\nfunc Run() {}\n"), 0o600)
@@ -273,6 +274,7 @@ func (b *blockingCancelEngine) RunRound(ctx context.Context, req engine.RoundReq
 }
 
 func TestV11Round2FixesInPlaceArtifactEditSlowCancelAndAliasParity(t *testing.T) {
+	t.Parallel()
 	// 1. F-005: Editing an option_selection disk artifact in place between Round 1 and Round 2
 	// without re-passing artifact_paths or cold_start MUST force re-reading the revised artifact!
 	ws := t.TempDir()
@@ -549,6 +551,7 @@ func (s *scriptedVerifyCmdEngine) RunRound(ctx context.Context, req engine.Round
 
 // Standalone test so symlink/junction privilege skips can never skip Cancel or FailedVerifyCmds assertions.
 func TestV11WorkspaceSymlinkAliasParity(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0o600)
 	aliasParent := t.TempDir()
@@ -592,6 +595,7 @@ func TestV11WorkspaceSymlinkAliasParity(t *testing.T) {
 }
 
 func TestV11DeliveryModePreCommitTrustedHarnessContext(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -680,6 +684,7 @@ func TestV11DeliveryModePreCommitTrustedHarnessContext(t *testing.T) {
 }
 
 func TestV11MidRoundDeletionNotWhitelistedNeedsHostDriftInvalidationAndAsyncSaveError(t *testing.T) {
+	t.Parallel()
 	// 1. F-002: A tracked file deleted MID-ROUND (after pre-round git snapshot) MUST NOT enter VerifiedDeletedFiles on PASS!
 	repo := t.TempDir()
 	runGit := func(args ...string) {
@@ -889,6 +894,7 @@ func TestV11MidRoundDeletionNotWhitelistedNeedsHostDriftInvalidationAndAsyncSave
 }
 
 func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevInvalidation(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 	wait := 10
 
@@ -1325,6 +1331,7 @@ func TestV11Round2CommittedMidRoundMutationNonGitMidRoundFingerprintAndCodeRevIn
 }
 
 func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndReservedOptions(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 	wait := 15
 
@@ -1633,6 +1640,7 @@ func TestV11Round3FixesPreCommitEditRevertCommittedHeadAdvanceDeletionNonGitAndR
 }
 
 func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplace(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 	wait := 15
 
@@ -2148,6 +2156,7 @@ func TestV11Round4FixesOptionArtifactMidRoundDriftPersistedHeadDeltaAndGitReplac
 }
 
 func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not in PATH")
 	}
@@ -2681,6 +2690,7 @@ func TestV11Round2FixesF002F003F004F006F008(t *testing.T) {
 }
 
 func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not in PATH")
 	}
@@ -3072,6 +3082,7 @@ func TestV11Round3FixesF003DelF012PrepCancelF013Repl(t *testing.T) {
 }
 
 func TestV11CancelDoesNotClobberNewerReverifyAttempt(t *testing.T) {
+	t.Parallel()
 	// F-003: If Attempt A exits while Cancel() is waiting and a concurrent Reverify (Attempt B)
 	// persists Status=JobRunning + ActiveAttempt=B BEFORE Cancel() acquires finalizeMu, Cancel()
 	// MUST NOT finalize Attempt B as cancelled, and Attempt B's eventual result MUST persist cleanly!
@@ -3224,6 +3235,7 @@ func TestV11CancelDoesNotClobberNewerReverifyAttempt(t *testing.T) {
 }
 
 func TestV11CleanFilteredStagedFileRequiresStagedDiffInspectionAndPersistsVerifiedStagedHash(t *testing.T) {
+	t.Parallel()
 	// F-004 end-to-end: A staged file transformed by a non-LFS clean filter (index blob != working tree)
 	// MUST be disclosed in Trusted Harness Context, MUST fail PASS when git_diff(base="staged") was NOT
 	// inspected, and MUST PASS and persist VerifiedStagedFileHashes once git_diff(base="staged") IS inspected!
@@ -3353,6 +3365,7 @@ func TestV11CleanFilteredStagedFileRequiresStagedDiffInspectionAndPersistsVerifi
 }
 
 func TestV11TriageOnlyReverifyAndMinimalFixPropagation(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 	wait := 25
 
@@ -3515,6 +3528,7 @@ func TestV11TriageOnlyReverifyAndMinimalFixPropagation(t *testing.T) {
 }
 
 func TestV11ReverifyUnchangedImplementedStage1AndFailedTranscriptSaved(t *testing.T) {
+	t.Parallel()
 	pb := prompts.NewBuilder("")
 	wait := 25
 
@@ -3647,6 +3661,7 @@ func TestV11ReverifyUnchangedImplementedStage1AndFailedTranscriptSaved(t *testin
 }
 
 func TestRule2RevertedPriorStage1CitationBlocksStalePass(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
@@ -3788,6 +3803,7 @@ func TestRule2RevertedPriorStage1CitationBlocksStalePass(t *testing.T) {
 }
 
 func TestRule2FailedPartialReadCitationNotReusableOnNextRound(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
@@ -3920,6 +3936,7 @@ func TestRule2FailedPartialReadCitationNotReusableOnNextRound(t *testing.T) {
 }
 
 func TestCompactSummarySuggestedFixGroupsAndDynamicNextAction(t *testing.T) {
+	t.Parallel()
 	// 1. Module grouping normalization checks
 	groupCases := []struct {
 		loc  string

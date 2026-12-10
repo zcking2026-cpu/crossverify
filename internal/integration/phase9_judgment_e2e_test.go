@@ -1331,6 +1331,9 @@ func MarkPaid(o *Order)            { o.Status = StatusPaid }
 // =============================================================================
 
 func TestPhase9E2EScenario3LiveCodingAgent10StagesBudgetAndConfinement(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy E2E/benchmark in -short mode; covered by linux-full & ci-full")
+	}
 	p9IsolateEnv(t)
 	ctx := context.Background()
 

@@ -74,6 +74,7 @@ func addTrustedVerifyCmdsForWS(t *testing.T, cfg *config.Config, ws string, cmds
 }
 
 func TestPhase3DecisionLedgerAndZeroGateBypass(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -255,6 +256,7 @@ func TestPhase3DecisionLedgerAndZeroGateBypass(t *testing.T) {
 }
 
 func TestPhase4StandalonePreAuditBaselineAndAdoption(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -1147,6 +1149,7 @@ func TestPhase6ImprovementTaskServerVerifiedClosureAndDrift(t *testing.T) {
 }
 
 func TestPhase6F005F006ReReviewScopeSnapshotAndRevisionHardening(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -1591,6 +1594,7 @@ func extractTestPromptTaskID(prompt string) string {
 }
 
 func TestPhase5F004LiveSnapshotHashFailureFailsClosed(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {
@@ -1708,6 +1712,7 @@ func TestPhase5F004LiveSnapshotHashFailureFailsClosed(t *testing.T) {
 }
 
 func TestPhase6F005StrictReviewerAcceptanceBindingCounterexample(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := session.NewStore(sessionsDir)
 	if err != nil {

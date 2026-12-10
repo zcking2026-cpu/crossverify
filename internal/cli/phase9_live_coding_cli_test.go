@@ -414,6 +414,9 @@ func TestPhase9LiveCodingCLIFailClosedAdmissionGates(t *testing.T) {
 }
 
 func TestPhase9LiveCodingCLIEndToEndControlledHTTP(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
 	isolateCLIGCOperatorEnv(t)
 	ctx := context.Background()
 

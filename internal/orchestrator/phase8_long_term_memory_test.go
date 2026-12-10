@@ -24,6 +24,7 @@ import (
 )
 
 func TestPhase8LongTermMemoryBaselineFourOutcomesAndLeaseCounterexample(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, body string) {
 		p := filepath.Join(ws, filepath.FromSlash(rel))
@@ -172,6 +173,7 @@ func TestPhase8LongTermMemoryBaselineFourOutcomesAndLeaseCounterexample(t *testi
 }
 
 func TestPhase8LongTermMemoryReasonsFailuresBaselinesAndBackfill(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, body string) {
 		p := filepath.Join(ws, filepath.FromSlash(rel))
@@ -533,6 +535,7 @@ func TestPhase8LongTermMemoryReasonsFailuresBaselinesAndBackfill(t *testing.T) {
 }
 
 func TestPhase8AlignedDeveloperSummaryAcrossActions(t *testing.T) {
+	t.Parallel()
 	uResp := &transport.ProjectResponse{
 		Action: transport.ProjectActionUnderstand,
 		Understanding: &types.ProjectUnderstanding{
@@ -610,6 +613,7 @@ func TestPhase8AlignedDeveloperSummaryAcrossActions(t *testing.T) {
 }
 
 func TestPhase8LongTermMemoryBaselineDeclarationOnlyStubsRejected(t *testing.T) {
+	t.Parallel()
 	reqRefund := types.BaselineRequirementItem{
 		ID:                 "REQ-REFUND-1",
 		Title:              "Process customer refund",

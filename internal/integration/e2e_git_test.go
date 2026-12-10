@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,18 +55,38 @@ var blockedE2EEnvVars = map[string]bool{
 	"GIT_CONFIG_NOSYSTEM":              true,
 }
 
+var (
+	cachedCrossverifyBinOnce sync.Once
+	cachedCrossverifyBinDir  string
+	cachedCrossverifyBinPath string
+	cachedCrossverifyBinErr  error
+)
+
 func buildCrossverifyBinary(t *testing.T) string {
 	t.Helper()
-	exeName := "crossverify"
-	if runtime.GOOS == "windows" {
-		exeName += ".exe"
+	cachedCrossverifyBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "crossverify-int-bin-*")
+		if err != nil {
+			cachedCrossverifyBinErr = fmt.Errorf("mkdirtemp crossverify binary dir: %w", err)
+			return
+		}
+		cachedCrossverifyBinDir = dir
+		exeName := "crossverify"
+		if runtime.GOOS == "windows" {
+			exeName += ".exe"
+		}
+		binPath := filepath.Join(dir, exeName)
+		cmd := exec.Command("go", "build", "-o", binPath, "../../cmd/crossverify")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			cachedCrossverifyBinErr = fmt.Errorf("go build cmd/crossverify failed: %w\n%s", err, string(out))
+			return
+		}
+		cachedCrossverifyBinPath = binPath
+	})
+	if cachedCrossverifyBinErr != nil {
+		t.Fatalf("%v", cachedCrossverifyBinErr)
 	}
-	binPath := filepath.Join(t.TempDir(), exeName)
-	cmd := exec.Command("go", "build", "-o", binPath, "../../cmd/crossverify")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/crossverify failed: %v\n%s", err, string(out))
-	}
-	return binPath
+	return cachedCrossverifyBinPath
 }
 
 func sanitizedGitEnv(sessDir string, extra ...string) []string {

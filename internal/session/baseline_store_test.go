@@ -62,6 +62,7 @@ func makeTestBaselineRecord(id, normWS string, createdAt time.Time) *persistence
 }
 
 func TestBaselineStorePathValidationAndLoadAbsent(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	bs := NewBaselineStore(sessionsDir)
 
@@ -139,6 +140,7 @@ func TestBaselineStorePathValidationAndLoadAbsent(t *testing.T) {
 }
 
 func TestBaselineStoreSaveNewCreateIfAbsentAndLoad(t *testing.T) {
+	t.Parallel()
 	bs := NewBaselineStore(t.TempDir())
 	t0 := time.Date(2026, 12, 4, 16, 10, 0, 0, time.UTC)
 	bs.now = func() time.Time { return t0 }
@@ -188,6 +190,7 @@ func TestBaselineStoreSaveNewCreateIfAbsentAndLoad(t *testing.T) {
 }
 
 func TestBaselineStoreSchemaVersionAndIDFailClosed(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	bs := NewBaselineStore(sessionsDir)
 	baselinesDir := filepath.Join(sessionsDir, "baselines")
@@ -262,6 +265,7 @@ func TestBaselineStoreSchemaVersionAndIDFailClosed(t *testing.T) {
 }
 
 func TestBaselineStoreListForWorkspaceFilteringAndOrder(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	bs := NewBaselineStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
@@ -348,6 +352,7 @@ func TestBaselineStoreListForWorkspaceFilteringAndOrder(t *testing.T) {
 }
 
 func TestBaselineStoreSymlinkRefusal(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	sessionsDir := filepath.Join(base, "sessions")
 	bs := NewBaselineStore(sessionsDir)
@@ -433,6 +438,7 @@ func TestBaselineStoreSymlinkRefusal(t *testing.T) {
 }
 
 func TestBaselineStoreIdempotencyReplayConflictAndBoundedEviction(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	bs := NewBaselineStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -545,6 +551,7 @@ func TestBaselineStoreIdempotencyReplayConflictAndBoundedEviction(t *testing.T) 
 }
 
 func TestBaselineStoreConcurrentRace(t *testing.T) {
+	t.Parallel()
 	bs := NewBaselineStore(t.TempDir())
 	t0 := time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
 
@@ -740,6 +747,7 @@ func TestBaselineStoreConcurrentRace(t *testing.T) {
 }
 
 func TestBaselineStoreIdempotencyIntentProtocol(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	bs := NewBaselineStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
@@ -985,6 +993,7 @@ func TestBaselineStoreIdempotencyIntentProtocol(t *testing.T) {
 }
 
 func TestBaselineStoreIntentProtocolConcurrentRace(t *testing.T) {
+	t.Parallel()
 	bs := NewBaselineStore(t.TempDir())
 	t0 := time.Date(2026, 12, 4, 21, 0, 0, 0, time.UTC)
 	bs.now = func() time.Time { return t0 }
@@ -1070,6 +1079,7 @@ func TestBaselineStoreIntentProtocolConcurrentRace(t *testing.T) {
 }
 
 func TestBaselineStoreListReadOnlyArtifactFreeNoLocksOrSidecars(t *testing.T) {
+	t.Parallel()
 	// 1. Completely absent baselines directory -> returns nil without creating directory or files.
 	absentSessionsDir := t.TempDir()
 	absentBS := NewBaselineStore(absentSessionsDir)

@@ -366,6 +366,10 @@ func runEvalHuman(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		}
 
 		indDir, liveRepoDir := resolveEvalIndependentDirs(benchmarksDir)
+		exportOpts := eval.IndependentBenchmarkOptions{
+			SkipWorkflowAccuracy:  true,
+			SkipCodingTaskQuality: true,
+		}
 		var (
 			report    *eval.IndependentIntelligenceReport
 			trustOpts eval.HumanEvalTrustOptions
@@ -389,14 +393,14 @@ func runEvalHuman(ctx context.Context, args []string, stdin io.Reader, stdout, s
 				Config:                    cfg,
 				CandidateOperatorStateDir: strings.TrimSpace(*operatorStateDirFlag),
 			}
-			report, err = eval.RunLiveIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir, cfg, budgetUSD)
+			report, err = eval.RunLiveIndependentIntelligenceBenchmarkWithOptions(ctx, indDir, liveRepoDir, cfg, budgetUSD, exportOpts)
 		} else {
 			trustOpts, err = loadHumanEvalTrustOptions(*cfgPathFlag, cfgVisited, *operatorStateDirFlag)
 			if err != nil {
 				writeRedactedErrf(stderr, "eval human export error: %v\n", err)
 				return 1
 			}
-			report, err = eval.RunIndependentIntelligenceBenchmark(ctx, indDir, liveRepoDir)
+			report, err = eval.RunIndependentIntelligenceBenchmarkWithOptions(ctx, indDir, liveRepoDir, exportOpts)
 		}
 		if err != nil {
 			writeRedactedErrf(stderr, "eval human export error: %v\n", err)

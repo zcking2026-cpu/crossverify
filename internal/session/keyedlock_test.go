@@ -10,6 +10,7 @@ import (
 )
 
 func TestKeyedMutexMutualExclusion(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		km   *KeyedMutex
@@ -62,6 +63,7 @@ func TestKeyedMutexMutualExclusion(t *testing.T) {
 }
 
 func TestKeyedMutexDistinctKeysParallel(t *testing.T) {
+	t.Parallel()
 	km := NewKeyedMutex()
 
 	aLocked := make(chan struct{})
@@ -106,6 +108,7 @@ func TestKeyedMutexDistinctKeysParallel(t *testing.T) {
 }
 
 func TestKeyedMutexDoubleUnlockIdempotent(t *testing.T) {
+	t.Parallel()
 	t.Run("single_holder_repeated_and_concurrent_unlock", func(t *testing.T) {
 		km := NewKeyedMutex()
 		unlock := km.Lock("k-single")
@@ -218,6 +221,7 @@ func TestKeyedMutexDoubleUnlockIdempotent(t *testing.T) {
 }
 
 func TestKeyedMutexABAReacquireUnderRace(t *testing.T) {
+	t.Parallel()
 	km := &KeyedMutex{}
 	const key = "aba-hot-key"
 	const workers = 16
@@ -301,6 +305,7 @@ func TestKeyedMutexABAReacquireUnderRace(t *testing.T) {
 }
 
 func TestKeyedMutexStorm100x100(t *testing.T) {
+	t.Parallel()
 	km := NewKeyedMutex()
 	const numGoroutines = 100
 	const numKeys = 100
@@ -355,6 +360,7 @@ func TestKeyedMutexStorm100x100(t *testing.T) {
 }
 
 func TestKeyedMutexHighWaterReclamation(t *testing.T) {
+	t.Parallel()
 	km := NewKeyedMutex()
 	if got := km.ReclaimCount(); got != 0 {
 		t.Fatalf("initial ReclaimCount() = %d, want 0", got)

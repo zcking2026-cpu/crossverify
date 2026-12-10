@@ -27,6 +27,7 @@ import (
 )
 
 func TestIntelModelReasoningCrossFamilyMultiModelRebuttalAndNoveltyCache(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	writeFile := func(rel, content string) {
 		t.Helper()
@@ -288,6 +289,7 @@ func CreateOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestIntelModelReasoningDriftBypassesCacheAndPreservesLiveStaticScan(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	writeFile := func(rel, content string) {
 		t.Helper()
@@ -579,6 +581,7 @@ func HandleTask(id string) string {
 }
 
 func TestIntelModelReasoningExhaustedWorkspaceBudgetCeilingPreflight(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f002budget\n\ngo 1.24\n"), 0o600); err != nil {
 		t.Fatalf("write go.mod: %v", err)
@@ -712,6 +715,7 @@ func TestIntelModelReasoningExhaustedWorkspaceBudgetCeilingPreflight(t *testing.
 }
 
 func TestIntelModelReasoningRebuttalStrictPeerClaimValidation(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	writeFile := func(rel, content string) {
 		t.Helper()
@@ -886,6 +890,7 @@ func EmitInvoice(id string) string {
 }
 
 func TestIntelModelReasoningFailClosedCrossFamilyAutoSelection(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/f004failclosed\n\ngo 1.24\n"), 0o600); err != nil {
 		t.Fatalf("write go.mod: %v", err)
@@ -1003,6 +1008,7 @@ func TestIntelModelReasoningFailClosedCrossFamilyAutoSelection(t *testing.T) {
 }
 
 func TestAdaptiveTaskComplexityReasoningAcrossAllProfiles(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o700); err != nil {
 		t.Fatalf("mkdir pkg: %v", err)
@@ -1170,6 +1176,7 @@ func TestAdaptiveTaskComplexityReasoningAcrossAllProfiles(t *testing.T) {
 }
 
 func TestIntelModelReasoningPreservesPrunedLowValueCountF005(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "pkg", "app"), 0o755); err != nil {
 		t.Fatalf("mkdir pkg/app: %v", err)
@@ -1612,6 +1619,7 @@ func TestIntelModelReasoningPreservesPrunedLowValueCountF005(t *testing.T) {
 }
 
 func TestIntelModelReasoningPrunedCountOverlapAndDedupF003(t *testing.T) {
+	t.Parallel()
 	setupWorkspace := func(t *testing.T) string {
 		t.Helper()
 		ws := t.TempDir()
@@ -2618,6 +2626,7 @@ func TestIntelModelReasoningSameFamilyIndependenceAndModesF004(t *testing.T) {
 }
 
 func TestIntelModelReasoningFailoverRecordsUsedModelAcrossWorkersAndPreservesFailureDiagnostics(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
 		t.Fatalf("mkdir pkg: %v", err)
@@ -2812,6 +2821,7 @@ func TestIntelModelReasoningFailoverRecordsUsedModelAcrossWorkersAndPreservesFai
 }
 
 func TestIntelModelReasoningSkipCacheOnTransientLayerFailureAndPreservePolicySkips(t *testing.T) {
+	t.Parallel()
 	setupWS := func(t *testing.T) string {
 		t.Helper()
 		ws := t.TempDir()
@@ -3076,6 +3086,7 @@ func TestIntelModelReasoningSkipCacheOnTransientLayerFailureAndPreservePolicySki
 }
 
 func TestIntelModelReasoningSuiteLedgerTotalsPreflight(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
 		t.Fatalf("mkdir pkg: %v", err)
@@ -3148,6 +3159,7 @@ func TestIntelModelReasoningSuiteLedgerTotalsPreflight(t *testing.T) {
 }
 
 func TestIntelModelReasoningFailoverCacheIsolationAndTransientRecoveryF001(t *testing.T) {
+	t.Parallel()
 	setupWS := func(t *testing.T) string {
 		t.Helper()
 		ws := t.TempDir()

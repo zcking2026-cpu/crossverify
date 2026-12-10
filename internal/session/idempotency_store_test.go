@@ -18,6 +18,7 @@ import (
 )
 
 func TestIdempotencyStoreCommittedReplayAndConflict(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	is := NewIdempotencyStore(sessionsDir)
 	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
@@ -79,6 +80,7 @@ func TestIdempotencyStoreCommittedReplayAndConflict(t *testing.T) {
 }
 
 func TestIdempotencyStorePendingRecoveryWhenSessionExists(t *testing.T) {
+	t.Parallel()
 	is := NewIdempotencyStore(t.TempDir())
 	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	now := t0
@@ -123,6 +125,7 @@ func TestIdempotencyStorePendingRecoveryWhenSessionExists(t *testing.T) {
 }
 
 func TestIdempotencyStorePendingRecoveryDeadPIDAndExpiredLease(t *testing.T) {
+	t.Parallel()
 	t.Run("dead_pid_reclaims_same_audit_and_attempt_id", func(t *testing.T) {
 		is := NewIdempotencyStore(t.TempDir())
 		t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
@@ -219,6 +222,7 @@ func TestIdempotencyStorePendingRecoveryDeadPIDAndExpiredLease(t *testing.T) {
 }
 
 func TestIdempotencyStoreLiveSaveNewFailureReconcileBothSides(t *testing.T) {
+	t.Parallel()
 	is := NewIdempotencyStore(t.TempDir())
 	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	is.now = func() time.Time { return t0 }
@@ -264,6 +268,7 @@ func TestIdempotencyStoreLiveSaveNewFailureReconcileBothSides(t *testing.T) {
 }
 
 func TestIdempotencyStoreExecuteStartIntentAndWithStartIntentLock(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -382,6 +387,7 @@ func TestIdempotencyStoreExecuteStartIntentAndWithStartIntentLock(t *testing.T) 
 }
 
 func TestIdempotencyStoreSchemaFailClosedAndEviction(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	is := NewIdempotencyStore(sessionsDir)
 	idemDir := filepath.Join(sessionsDir, "idempotency")
@@ -507,6 +513,7 @@ func TestIdempotencyStoreSchemaFailClosedAndEviction(t *testing.T) {
 }
 
 func TestIdempotencyStoreConcurrentRace(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	store, err := NewStore(sessionsDir)
 	if err != nil {
@@ -689,6 +696,7 @@ func TestIdempotencyStoreConcurrentRace(t *testing.T) {
 }
 
 func TestIdempotencyStoreExecuteStartIntentPreClaimCheck(t *testing.T) {
+	t.Parallel()
 	// 1. Already-canceled caller aborts before acquiring ledger.lock and creates zero dirs/files.
 	t.Run("pre_lock_cancel_creates_no_idempotency_dir", func(t *testing.T) {
 		sessionsDir := t.TempDir()

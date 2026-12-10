@@ -25,6 +25,7 @@ import (
 )
 
 func TestNilStderrPreCommitAndPrePushSafety(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 	authPath := filepath.Join(t.TempDir(), "override_auth.json")
@@ -58,6 +59,7 @@ func TestNilStderrPreCommitAndPrePushSafety(t *testing.T) {
 }
 
 func TestChainedMutationDenialCodeConsistency(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	runGitTestCmd(t, repo, nil, "checkout", "-b", "feat")
 	if err := os.WriteFile(filepath.Join(repo, "feat.go"), []byte("package app\nfunc Feat() {}\n"), 0o600); err != nil {
@@ -74,9 +76,7 @@ func TestChainedMutationDenialCodeConsistency(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := session.InitHumanOverrideAuth(authPath, "test-secret", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, authPath)
 	fp, err := session.LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -341,9 +341,7 @@ func TestSingleResolveRepoContextAcrossMultipleTargets(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	if err := session.InitHumanOverrideAuth(authPath, "test-multi-target-secret", now); err != nil {
-		t.Fatalf("InitHumanOverrideAuth: %v", err)
-	}
+	seedOverrideAuthFile(t, authPath)
 	fp, err := session.LoadOverrideAuthFingerprint(authPath)
 	if err != nil {
 		t.Fatalf("LoadOverrideAuthFingerprint: %v", err)
@@ -630,6 +628,7 @@ func TestParseCommandDefaultZeroGitSubprocess(t *testing.T) {
 }
 
 func TestHookInternalLayeringAndGuardInvariants(t *testing.T) {
+	t.Parallel()
 	hookDir, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("Getwd: %v", err)

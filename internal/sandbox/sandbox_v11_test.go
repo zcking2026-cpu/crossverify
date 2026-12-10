@@ -15,6 +15,7 @@ import (
 )
 
 func TestV11ReadFileLongLineAdvancingPaginationAndPastEOFNoCredit(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	// 40 KB single minified line followed by line 2.
 	minified := strings.Repeat("a", 40*1024) + "\nsecond line\n"
@@ -329,6 +330,7 @@ func TestV11GitHardeningDiffEvidenceAndGitShowNoCredit(t *testing.T) {
 }
 
 func TestV11TrustedGitContextRenameFailedDiffBaseCommittedAndPorcelainParser(t *testing.T) {
+	t.Parallel()
 	// F-012: ParseGitPorcelainLine decodes C-quoted paths (tabs/quotes/octal) and preserves literal " -> " on non-renames.
 	sc, oldP, newP, ok := ParseGitPorcelainLine(`D  "dir/a\tb \"q\".go"`)
 	if !ok || sc != "D " || oldP != "" || newP != "dir/a\tb \"q\".go" {
@@ -749,6 +751,7 @@ func TestV11TrustedGitContextRenameFailedDiffBaseCommittedAndPorcelainParser(t *
 }
 
 func TestV11GitFilterSubsectionWithEqualsAndPureDeletionHunk(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not in PATH")
 	}
@@ -923,6 +926,7 @@ func TestV11GitFilterSubsectionWithEqualsAndPureDeletionHunk(t *testing.T) {
 }
 
 func TestV11ShadowGitIsolationTOCTOUAndCommittedSubdirDirtySibling(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not in PATH")
 	}
@@ -1049,6 +1053,7 @@ func TestV11ShadowGitIsolationTOCTOUAndCommittedSubdirDirtySibling(t *testing.T)
 }
 
 func TestReadFileSpanDetailedVisibilityBoundaries(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 
 	// 1. Small complete file

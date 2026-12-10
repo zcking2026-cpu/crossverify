@@ -18,6 +18,7 @@ import (
 // preserving the old snapshot on the held handle and publishing the new snapshot for
 // subsequent readers without ERROR_ACCESS_DENIED.
 func TestWindowsPosixAtomicReplaceSucceedsWhileShareDeleteHandleHeld(t *testing.T) {
+	t.Parallel()
 	sessionsDir := t.TempDir()
 	ks := NewKnowledgeStore(sessionsDir)
 	wsHash := testWorkspaceHash("win-posix-replace")

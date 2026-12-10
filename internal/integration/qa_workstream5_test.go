@@ -519,8 +519,7 @@ func TestE2ECLIApproveUnlocksRealGitHooksAndInvalidatesOnEdit(t *testing.T) {
 }
 
 type blockingHelperEngine struct {
-	readyFile string
-	store     *session.Store
+	store *session.Store
 }
 
 func (b *blockingHelperEngine) Kind() string { return "magpie-api" }
@@ -535,7 +534,8 @@ func (b *blockingHelperEngine) RunRound(ctx context.Context, req engine.RoundReq
 	if sess.Status != types.JobRunning || sess.OwnerPID != os.Getpid() {
 		return engine.RoundOutcome{}, fmt.Errorf("expected JobRunning owned by pid %d, got status=%s pid=%d", os.Getpid(), sess.Status, sess.OwnerPID)
 	}
-	if err := os.WriteFile(b.readyFile, []byte(req.AuditID+"\n"), 0o600); err != nil {
+	// Signal deterministic readiness on stdout strictly AFTER confirming persisted JobRunning ownership on disk.
+	if _, err := fmt.Fprintf(os.Stdout, "READY:%s\n", req.AuditID); err != nil {
 		return engine.RoundOutcome{}, err
 	}
 	<-ctx.Done()
@@ -548,7 +548,6 @@ func TestHelperCrashAuditSubprocess(t *testing.T) {
 	}
 	sessDir := os.Getenv("CROSSVERIFY_TEST_CRASH_SESS_DIR")
 	ws := os.Getenv("CROSSVERIFY_TEST_CRASH_WS")
-	readyFile := os.Getenv("CROSSVERIFY_TEST_CRASH_READY")
 
 	store, err := session.NewStore(sessDir)
 	if err != nil {
@@ -560,7 +559,7 @@ func TestHelperCrashAuditSubprocess(t *testing.T) {
 	}
 	pb := prompts.NewBuilder("")
 	reg := engine.NewRegistry()
-	reg.Register(&blockingHelperEngine{readyFile: readyFile, store: store})
+	reg.Register(&blockingHelperEngine{store: store})
 	svc := orchestrator.New(cfg, store, reg, pb)
 
 	wait := 30
@@ -635,7 +634,6 @@ func (s *staticPassEngine) RunRound(ctx context.Context, req engine.RoundRequest
 func TestE2ERealSubprocessKillCrashRecovery(t *testing.T) {
 	sessDir := t.TempDir()
 	ws := t.TempDir()
-	readyFile := filepath.Join(t.TempDir(), "ready.txt")
 
 	mustGit(t, ws, sessDir, nil, "init", "-b", "main")
 	mustGit(t, ws, sessDir, nil, "config", "user.name", "Crash Test")
@@ -659,36 +657,80 @@ func TestE2ERealSubprocessKillCrashRecovery(t *testing.T) {
 		"CROSSVERIFY_TEST_CRASH_SUBPROC=1",
 		"CROSSVERIFY_TEST_CRASH_SESS_DIR="+sessDir,
 		"CROSSVERIFY_TEST_CRASH_WS="+ws,
-		"CROSSVERIFY_TEST_CRASH_READY="+readyFile,
 	)
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start crash subprocess: %v", err)
 	}
+
+	type readySignal struct {
+		auditID string
+		output  string
+		err     error
+	}
+	readyCh := make(chan readySignal, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		scanner := bufio.NewScanner(stdoutPipe)
+		var lines []string
+		found := false
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			lines = append(lines, line)
+			if !found && strings.HasPrefix(line, "READY:") {
+				id := strings.TrimSpace(strings.TrimPrefix(line, "READY:"))
+				if id != "" {
+					found = true
+					readyCh <- readySignal{auditID: id, output: strings.Join(lines, "\n")}
+				}
+			}
+		}
+		if !found {
+			readyCh <- readySignal{output: strings.Join(lines, "\n"), err: scanner.Err()}
+		}
+	}()
+
 	killed := false
 	t.Cleanup(func() {
 		if !killed && cmd.Process != nil {
 			_ = cmd.Process.Kill()
+			<-readerDone
 			_ = cmd.Wait()
 		}
 	})
 
 	var auditID string
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		raw, rerr := os.ReadFile(readyFile)
-		if rerr == nil && strings.TrimSpace(string(raw)) != "" {
-			auditID = strings.TrimSpace(string(raw))
-			break
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case sig := <-readyCh:
+		if sig.auditID == "" {
+			_ = cmd.Process.Kill()
+			<-readerDone
+			waitErr := cmd.Wait()
+			killed = true
+			t.Fatalf("crash subprocess exited before writing READY:<auditID> (scanErr=%v waitErr=%v output=%q)", sig.err, waitErr, sig.output)
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if auditID == "" {
-		t.Fatalf("crash subprocess never wrote readyFile %s", readyFile)
+		auditID = sig.auditID
+	case <-timer.C:
+		_ = cmd.Process.Kill()
+		<-readerDone
+		_ = cmd.Wait()
+		killed = true
+		t.Fatalf("crash subprocess never wrote READY:<auditID> within 10s")
 	}
 
 	if err := cmd.Process.Kill(); err != nil {
+		<-readerDone
+		_ = cmd.Wait()
+		killed = true
 		t.Fatalf("Process.Kill: %v", err)
 	}
+	<-readerDone
 	_ = cmd.Wait()
 	killed = true
 

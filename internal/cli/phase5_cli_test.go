@@ -514,6 +514,9 @@ func TestPhase5CLIGCCustomSessionsDirRetainsAuthOlderThan480mUnderOperatorPolicy
 }
 
 func TestPhase5CLIEvalOfflineReplayAnd12DJSON(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
 	ctx := context.Background()
 	benchDir := repoBenchmarksDir(t)
 
@@ -960,6 +963,9 @@ models:
 }
 
 func TestPhase7CLIEvalSeparatedCohortsTextAndLiveJSON(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy full-corpus benchmark/E2E in -short mode; covered by linux-full & ci-full")
+	}
 	ctx := context.Background()
 	benchDir := repoBenchmarksDir(t)
 

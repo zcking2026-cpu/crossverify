@@ -14,6 +14,7 @@ import (
 )
 
 func TestPhase1Adversarial_P0_01_RecursionAndQuadraticDoS(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// 1. Deep nested method call a.b(a.b(...)) and $a.b($a.b(...)) must fail closed cleanly in bounded time (no panic / stack overflow).
@@ -152,6 +153,7 @@ func TestPhase1Adversarial_P0_01_RecursionAndQuadraticDoS(t *testing.T) {
 }
 
 func TestPhase1Adversarial_P0_02_POSIXPipelineNegation(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 
@@ -209,6 +211,7 @@ func TestPhase1Adversarial_P0_02_POSIXPipelineNegation(t *testing.T) {
 }
 
 func TestPhase1Adversarial_P0_03_POSIXShellCOptions(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 
@@ -261,6 +264,7 @@ func TestPhase1Adversarial_P0_03_POSIXShellCOptions(t *testing.T) {
 }
 
 func TestPhase1Adversarial_P0_04_UnhandledWrappers(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 	store, _ := session.NewStore(sessDir)
@@ -405,6 +409,7 @@ func TestPhase1Adversarial_P0_04_UnhandledWrappers(t *testing.T) {
 }
 
 func TestPhase1Adversarial_P0_05_ProcessSubstitution(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 
@@ -446,6 +451,7 @@ func TestPhase1Adversarial_P0_05_ProcessSubstitution(t *testing.T) {
 }
 
 func TestPhase1Adversarial_P0_06_ScriptSourcing(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sessDir := t.TempDir()
 
@@ -861,6 +867,8 @@ func TestPhase1Adversarial_P0_08_GitFlagsControlFlowEnvRedactionAudit2(t *testin
 }
 
 func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
+	t.Parallel()
+	assertCleanHookTestEnv(t)
 	baseDir := t.TempDir()
 
 	// 1. Zsh spaceless function body `A(){git push origin main; }; A` / `A(){git push origin main}; A` must gate or fail closed across POSIX and Auto.
@@ -1040,7 +1048,6 @@ func TestPhase1FuzzDiscoveredRegressions(t *testing.T) {
 
 	// 10. Fuzz-discovered Start-Process extra positional arguments & dual-dialect `start` ambiguity.
 	t.Run("StartProcessAndDualDialectStart", func(t *testing.T) {
-		t.Setenv("CROSSVERIFY_HOOK_MODE", "legacy")
 		reviewedRepo := initTestRepo(t)
 		unrevRepo := initTestRepo(t)
 		_ = os.WriteFile(filepath.Join(unrevRepo, "dirty.go"), []byte("package app\n"), 0o600)

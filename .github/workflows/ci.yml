@@ -1,67 +1,125 @@
 name: CI
 
-on:
-  push:
-  pull_request:
-
 permissions:
   contents: read
+  pull-requests: read
+  actions: read
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-branch-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
 
 jobs:
-  test:
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  gate-trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Verify go.mod and go.sum are tidy
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          go mod tidy
-          git diff --exit-code go.mod go.sum
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test
-        run: go test -count=1 -timeout 40m ./...
-
-      - name: Test session with CGO_ENABLED=0
-        if: matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest'
+      - name: Decide whether push is already covered by a live PR run
+        id: check
+        shell: bash
         env:
-          CGO_ENABLED: "0"
-        run: go test -count=1 ./internal/session
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "push" ] || [ "${REF}" = "refs/heads/main" ] || [ "${REF}" = "refs/heads/master" ]; then
+            echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
 
-  test-race:
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.request
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+          repo = os.environ["REPO"]
+          ref_name = os.environ["REF_NAME"]
+          sha = os.environ["SHA"]
+          token = os.environ.get("GH_TOKEN", "")
+          out_path = os.environ["GITHUB_OUTPUT"]
 
-      - name: Test with race detector
-        run: go test -race -count=1 -timeout 60m ./...
+          def emit(val: str, reason: str) -> None:
+              print(f"gate-trigger: should_run={val} ({reason})")
+              with open(out_path, "a", encoding="utf-8") as f:
+                  f.write(f"should_run={val}\n")
 
-  cross-compile:
+          def api_get(url: str):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "crossverify-ci-gate",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  if resp.status != 200:
+                      raise RuntimeError(f"HTTP {resp.status}")
+                  return json.loads(resp.read().decode("utf-8"))
+
+          try:
+              pulls = api_get(f"https://api.github.com/repos/{repo}/commits/{sha}/pulls")
+              matching_prs = [
+                  pr for pr in pulls
+                  if pr.get("state") == "open"
+                  and (pr.get("head") or {}).get("repo", {}).get("full_name") == repo
+                  and (pr.get("head") or {}).get("ref") == ref_name
+                  and (pr.get("head") or {}).get("sha") == sha
+              ]
+              if not matching_prs:
+                  emit("true", "no open same-repo PR matches exact branch and SHA")
+                  raise SystemExit(0)
+
+              pr_numbers = {pr.get("number") for pr in matching_prs}
+              runs_url = (
+                  f"https://api.github.com/repos/{repo}/actions/workflows/ci.yml/runs"
+                  f"?event=pull_request&head_sha={sha}&per_page=20"
+              )
+              for attempt in range(2):
+                  data = api_get(runs_url)
+                  for run in data.get("workflow_runs") or []:
+                      run_prs = {p.get("number") for p in (run.get("pull_requests") or [])}
+                      same_pr = bool(run_prs & pr_numbers) or (
+                          run.get("head_branch") == ref_name
+                          and (run.get("head_repository") or {}).get("full_name") == repo
+                      )
+                      status = run.get("status")
+                      conclusion = run.get("conclusion")
+                      if same_pr and (
+                          status in ("queued", "in_progress")
+                          or (status == "completed" and conclusion == "success")
+                      ):
+                          emit(
+                              "false",
+                              f"matching pull_request CI run #{run.get('id')} is {status}/{conclusion}",
+                          )
+                          raise SystemExit(0)
+                  if attempt == 0:
+                      time.sleep(3)
+
+              emit("true", "matching open PR found but no verifiable queued/in_progress/success PR CI run")
+          except Exception as exc:
+              emit("true", f"fail-open on API lookup error: {exc}")
+          PY
+
+  fast-feedback:
+    name: Tier 1 Fast Feedback
+    needs: gate-trigger
+    if: needs.gate-trigger.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -72,6 +130,214 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Provision and verify Linux Bubblewrap confinement
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
+      - name: Check gofmt (cmd and internal)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted=$(gofmt -l ./cmd ./internal)
+          if [ -n "${unformatted}" ]; then
+            echo "Unformatted Go files (run 'gofmt -w ./cmd ./internal'):"
+            echo "${unformatted}"
+            exit 1
+          fi
+
+      - name: Verify go.mod and go.sum are tidy
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Base build
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o /tmp/crossverify ./cmd/crossverify
+          test -s /tmp/crossverify
+
+      - name: Unit, core integration, and Linux native tests (-short)
+        env:
+          CROSSVERIFY_REQUIRE_NATIVE_CONFINEMENT: "1"
+        run: go test -short -count=1 -timeout 10m ./...
+
+      - name: Core concurrency packages with race detector (-short)
+        run: >-
+          go test -race -short -count=1 -timeout 10m
+          ./internal/cli
+          ./internal/collab
+          ./internal/config
+          ./internal/engine
+          ./internal/gate
+          ./internal/hook
+          ./internal/intel
+          ./internal/mcp
+          ./internal/orchestrator
+          ./internal/sandbox
+          ./internal/session
+
+  linux-full:
+    name: Tier 2 Linux Full & Remaining Race
+    needs: fast-feedback
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Provision and verify Linux Bubblewrap confinement
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
+      - name: Full non-short test suite (Linux)
+        env:
+          CROSSVERIFY_REQUIRE_NATIVE_CONFINEMENT: "1"
+        run: go test -count=1 -timeout 25m ./...
+
+      - name: Test session with CGO_ENABLED=0
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./internal/session
+
+      - name: Remaining 8 packages with race detector (-short)
+        env:
+          CROSSVERIFY_REQUIRE_NATIVE_CONFINEMENT: "1"
+        run: >-
+          go test -race -short -count=1 -timeout 20m
+          ./internal/eval
+          ./internal/integration
+          ./internal/pathutil
+          ./internal/persistence
+          ./internal/prompts
+          ./internal/roles
+          ./internal/transport
+          ./internal/types
+
+  macos-verify:
+    name: Tier 2 macOS Verification
+    needs: fast-feedback
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Core & macOS native tests (-short)
+        env:
+          CROSSVERIFY_REQUIRE_NATIVE_CONFINEMENT: "1"
+        run: go test -short -count=1 -timeout 20m ./...
+
+      - name: Test session with CGO_ENABLED=0
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./internal/session
+
+      - name: POSIX core packages with race detector (-short)
+        run: >-
+          go test -race -short -count=1 -timeout 20m
+          ./internal/cli
+          ./internal/collab
+          ./internal/hook
+          ./internal/orchestrator
+          ./internal/sandbox
+          ./internal/session
+
+      - name: macOS native PTY, authorize, and confinement with race detector
+        env:
+          CROSSVERIFY_REQUIRE_NATIVE_CONFINEMENT: "1"
+        run: >-
+          go test -race -short -count=1 -timeout 15m
+          -run '^(TestRealTerminalHarnessTwoPrompts|TestPhase10E2E_RealOSConfinementBoundary|TestPhase10E2E_RealTerminalAuthorizeGrant)$'
+          ./internal/integration
+
+  windows-verify:
+    name: Tier 2 Windows Verification
+    needs: fast-feedback
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Core & Windows native tests (-short)
+        run: go test -short -count=1 -timeout 25m ./...
+
+      - name: Windows core packages with race detector (-short)
+        run: >-
+          go test -race -short -count=1 -timeout 20m
+          ./internal/cli
+          ./internal/collab
+          ./internal/engine
+          ./internal/hook
+          ./internal/mcp
+          ./internal/sandbox
+          ./internal/session
+
+      - name: Windows ConPTY and authorize with race detector
+        run: >-
+          go test -race -short -count=1 -timeout 15m
+          -run '^(TestRealTerminalHarnessTwoPrompts|TestPhase10E2E_RealTerminalAuthorizeGrant)$'
+          ./internal/integration
+
+  cross-compile:
+    name: Tier 2 Cross-Compile (6 Targets)
+    needs: fast-feedback
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
 
       - name: Cross-compile all 6 targets
         shell: bash

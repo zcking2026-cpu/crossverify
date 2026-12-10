@@ -12,6 +12,7 @@ import (
 )
 
 func TestCrossLayerJSONParityStartRequestAndPersistedAuditSpec(t *testing.T) {
+	t.Parallel()
 	waitZero := 0
 	wait25 := 25
 
@@ -143,6 +144,7 @@ func TestCrossLayerJSONParityStartRequestAndPersistedAuditSpec(t *testing.T) {
 }
 
 func TestCrossLayerJSONParityHumanApprovalAndApprovalSummary(t *testing.T) {
+	t.Parallel()
 	if approvalToSummary(nil) != nil {
 		t.Fatalf("approvalToSummary(nil) must return nil")
 	}
@@ -212,6 +214,7 @@ func TestCrossLayerJSONParityHumanApprovalAndApprovalSummary(t *testing.T) {
 }
 
 func TestReverifyRequestToPromptInput(t *testing.T) {
+	t.Parallel()
 	req := transport.ReverifyRequest{
 		AuditID:        "aud_123",
 		AuthorResponse: "fixed finding",
