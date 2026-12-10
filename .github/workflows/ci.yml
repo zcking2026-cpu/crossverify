@@ -177,18 +177,15 @@ jobs:
           CROSSVERIFY_REQUIRE_NATIVE_CONFINEMENT: "1"
         run: go test -short -count=1 -timeout 10m ./...
 
-      - name: Core concurrency packages with race detector (-short)
+      - name: Fast core concurrency packages with race detector (-short)
         run: >-
           go test -race -short -count=1 -timeout 10m
-          ./internal/cli
           ./internal/collab
           ./internal/config
           ./internal/engine
           ./internal/gate
           ./internal/hook
-          ./internal/intel
           ./internal/mcp
-          ./internal/orchestrator
           ./internal/sandbox
           ./internal/session
 
@@ -196,7 +193,7 @@ jobs:
     name: Tier 2 Linux Full & Remaining Race
     needs: fast-feedback
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -243,11 +240,34 @@ jobs:
           ./internal/transport
           ./internal/types
 
+  linux-heavy-race:
+    name: Tier 2 Linux Core Race (orchestrator/cli/intel)
+    needs: fast-feedback
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Heavy core packages with race detector (-short)
+        run: >-
+          go test -race -short -count=1 -timeout 20m
+          ./internal/cli
+          ./internal/intel
+          ./internal/orchestrator
+
   macos-verify:
-    name: Tier 2 macOS Verification
+    name: Tier 2 macOS Verification (-short)
     needs: fast-feedback
     runs-on: macos-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -269,6 +289,22 @@ jobs:
           CGO_ENABLED: "0"
         run: go test -count=1 ./internal/session
 
+  macos-race:
+    name: Tier 2 macOS Race & Native Confinement
+    needs: fast-feedback
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
       - name: POSIX core packages with race detector (-short)
         run: >-
           go test -race -short -count=1 -timeout 20m
@@ -288,10 +324,10 @@ jobs:
           ./internal/integration
 
   windows-verify:
-    name: Tier 2 Windows Verification
+    name: Tier 2 Windows Verification (-short)
     needs: fast-feedback
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -306,9 +342,25 @@ jobs:
       - name: Core & Windows native tests (-short)
         run: go test -short -count=1 -timeout 25m ./...
 
+  windows-race:
+    name: Tier 2 Windows Race & ConPTY
+    needs: fast-feedback
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
       - name: Windows core packages with race detector (-short)
         run: >-
-          go test -race -short -count=1 -timeout 20m
+          go test -race -short -count=1 -timeout 25m
           ./internal/cli
           ./internal/collab
           ./internal/engine

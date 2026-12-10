@@ -150,6 +150,33 @@ func runIndependentWithSem(
 		}
 	}
 
+	if liveModErr != nil {
+		return nil, liveModErr
+	}
+
+	type preparedLiveSlice struct {
+		manifest IndependentProjectManifest
+		packages []string
+		present  bool
+	}
+	livePlans := make([]preparedLiveSlice, len(liveGoProductionSlices))
+	if runLiveSlices {
+		// Preflight live Go slices sequentially in canonical slice order (06 before 07)
+		// so missing/malformed sibling oracle manifests report deterministic first-slice errors
+		// regardless of worker goroutine scheduling.
+		for i, loc := range liveGoProductionSlices {
+			manifest, pkgs, present, perr := preflightLiveGoSlice(liveRepoDir, oracleDir, loc)
+			if perr != nil {
+				return nil, fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, perr)
+			}
+			livePlans[i] = preparedLiveSlice{
+				manifest: manifest,
+				packages: pkgs,
+				present:  present,
+			}
+		}
+	}
+
 	projResults := make([]IndependentProjectResult, len(projectNames))
 	projErrs := make([]error, len(projectNames))
 	liveResults := make([]IndependentProjectResult, len(liveGoProductionSlices))
@@ -181,31 +208,40 @@ func runIndependentWithSem(
 	}
 
 	if runLiveSlices {
-		for i, loc := range liveGoProductionSlices {
+		for i, plan := range livePlans {
+			if !plan.present {
+				continue
+			}
 			wg.Add(1)
-			go func(idx int, sliceLoc liveGoSliceLocator) {
+			go func(idx int, p preparedLiveSlice) {
 				defer wg.Done()
 				if aerr := sem.acquire(childCtx); aerr != nil {
 					liveErrs[idx] = fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, aerr)
 					return
 				}
 				defer sem.release()
-				res, ok, serr := evaluateSingleLiveGoSlice(childCtx, liveRepoDir, goModPath, oracleDir, sliceLoc)
+				tmpDir, merr := materializeLiveGoSlice(liveRepoDir, goModPath, p.packages)
+				if merr != nil {
+					liveErrs[idx] = fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, merr)
+					cancel()
+					return
+				}
+				defer os.RemoveAll(tmpDir)
+				res, serr := evaluateMaterializedLiveGoSlice(childCtx, tmpDir, oracleDir, p.manifest)
 				if serr != nil {
 					liveErrs[idx] = fmt.Errorf("evaluate live production codebase %q: %w", liveRepoDir, serr)
 					cancel()
 					return
 				}
 				liveResults[idx] = res
-				liveOK[idx] = ok
-			}(i, loc)
+				liveOK[idx] = true
+			}(i, plan)
 		}
 	}
 	wg.Wait()
 
-	allErrs := make([]error, 0, len(projErrs)+1+len(liveErrs))
+	allErrs := make([]error, 0, len(projErrs)+len(liveErrs))
 	allErrs = append(allErrs, projErrs...)
-	allErrs = append(allErrs, liveModErr)
 	allErrs = append(allErrs, liveErrs...)
 	if firstErr := selectDeterministicError(ctx, allErrs); firstErr != nil {
 		return nil, firstErr
@@ -1134,32 +1170,40 @@ func materializeLiveGoSlice(liveRepoDir, goModPath string, packages []string) (s
 	return tmpDir, nil
 }
 
-func evaluateSingleLiveGoSlice(ctx context.Context, liveRepoDir, goModPath, oracleDir string, loc liveGoSliceLocator) (IndependentProjectResult, bool, error) {
+func preflightLiveGoSlice(liveRepoDir, oracleDir string, loc liveGoSliceLocator) (IndependentProjectManifest, []string, bool, error) {
 	manifest, merr := loadIndependentManifest(loc.projectID, oracleDir)
 	if merr != nil {
 		if !errors.Is(merr, os.ErrNotExist) {
-			return IndependentProjectResult{}, false, fmt.Errorf("load live slice manifest %s: %w", loc.projectID, merr)
+			return IndependentProjectManifest{}, nil, false, fmt.Errorf("load live slice manifest %s: %w", loc.projectID, merr)
 		}
 		present, perr := checkLivePackagesPresent(liveRepoDir, loc.defaultPackages)
 		if perr != nil {
-			return IndependentProjectResult{}, false, perr
+			return IndependentProjectManifest{}, nil, false, perr
 		}
 		if present {
-			return IndependentProjectResult{}, false, fmt.Errorf("missing sibling oracle manifest for live slice %s: %w", loc.projectID, merr)
+			return IndependentProjectManifest{}, nil, false, fmt.Errorf("missing sibling oracle manifest for live slice %s: %w", loc.projectID, merr)
 		}
-		return IndependentProjectResult{}, false, nil
+		return IndependentProjectManifest{}, nil, false, nil
 	}
 
 	packages := manifest.LivePackages
 	if len(packages) == 0 {
-		return IndependentProjectResult{}, false, fmt.Errorf("live slice manifest %s missing required live_packages", loc.projectID)
+		return IndependentProjectManifest{}, nil, false, fmt.Errorf("live slice manifest %s missing required live_packages", loc.projectID)
 	}
 	present, perr := checkLivePackagesPresent(liveRepoDir, packages)
 	if perr != nil {
-		return IndependentProjectResult{}, false, perr
+		return IndependentProjectManifest{}, nil, false, perr
 	}
 	if !present {
-		return IndependentProjectResult{}, false, nil
+		return IndependentProjectManifest{}, nil, false, nil
+	}
+	return manifest, packages, true, nil
+}
+
+func evaluateSingleLiveGoSlice(ctx context.Context, liveRepoDir, goModPath, oracleDir string, loc liveGoSliceLocator) (IndependentProjectResult, bool, error) {
+	manifest, packages, present, err := preflightLiveGoSlice(liveRepoDir, oracleDir, loc)
+	if err != nil || !present {
+		return IndependentProjectResult{}, false, err
 	}
 
 	tmpDir, err := materializeLiveGoSlice(liveRepoDir, goModPath, packages)
